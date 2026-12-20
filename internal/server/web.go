@@ -1,0 +1,767 @@
+package server
+
+import (
+	"fmt"
+	"html"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+)
+
+func esc(v any) string {
+	return html.EscapeString(fmt.Sprint(v))
+}
+
+func stateLabel(v string) string {
+	switch v {
+	case "running":
+		return "获取中"
+	case "error":
+		return "错误"
+	default:
+		return "空闲"
+	}
+}
+
+func conflictPolicyLabel(p string) string {
+	switch hubproto.NormalizeConflictPolicy(p) {
+	case hubproto.PolicyLatestWins:
+		return "最新操作优先"
+	case hubproto.PolicyExemptFirst:
+		return "免测名单优先"
+	default:
+		return "黑名单优先（默认）"
+	}
+}
+
+func listTypeLabel(t string) string {
+	if t == listTypeExempt {
+		return "免测名单"
+	}
+	return "黑名单"
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format("2006-01-02 15:04:05")
+}
+
+func (s *Server) renderLogin(w http.ResponseWriter, msg string, code int) {
+	alert := ""
+	if msg != "" {
+		alert = `<div class="msg err">` + esc(msg) + `</div>`
+	}
+	page := `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cfnat-hub 管理端 · 登录</title>
+<style>
+  :root{--bg:#f4f6fb;--card:#fff;--line:#dfe5ee;--primary:#1769e0;--text:#17202a;--muted:#64748b;}
+  *{box-sizing:border-box}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:18px;}
+  main{width:min(420px,100%);background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px;box-shadow:0 16px 40px rgba(15,23,42,.06);}
+  h1{margin:0 0 6px;font-size:24px;}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:20px;}
+  label{display:block;font-weight:600;font-size:13px;margin:12px 0 6px;}
+  input{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;font-size:14px;}
+  button{width:100%;border:0;border-radius:8px;background:var(--primary);color:#fff;padding:11px;font-size:14px;font-weight:600;margin-top:18px;cursor:pointer;}
+  .msg{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 12px;border-radius:8px;font-size:13px;margin-bottom:14px;}
+  .hint{color:var(--muted);font-size:12px;margin-top:16px;line-height:1.5;}
+  code{background:#eef2f6;border-radius:4px;padding:1px 5px;}
+</style>
+</head>
+<body>
+<main>
+  <h1>cfnat-hub 管理面板</h1>
+  <div class="sub">Shodan IP 分发中心 · 节点协同 · 分地区名单聚合</div>
+  ` + alert + `
+  <form method="post" action="/login">
+    <label>用户名</label>
+    <input name="username" autocomplete="username" placeholder="输入面板用户名" required>
+    <label>密码</label>
+    <input name="password" type="password" autocomplete="current-password" placeholder="输入面板密码" required>
+    <button type="submit">进入管理面板</button>
+  </form>
+  <p class="hint">配置目录：<code>` + esc(s.dataDir) + `</code><br>WebSocket 路径：<code>` + esc(hubproto.DefaultWSPath) + `</code></p>
+</main>
+</body>
+</html>`
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(page))
+}
+
+func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search string) {
+	if activeTab == "" {
+		activeTab = "overview"
+	}
+	cfg := s.cfgStore.get()
+	status := s.getStatus()
+	auth := s.hub.store.getAuth()
+	nodes := s.hub.store.listNodes()
+	onlineMap := s.hub.onlineIDs()
+	onlineCount := len(onlineMap)
+	regionGroups, blTotal, exTotal := s.hub.store.regionStats()
+	regionViews := s.hub.store.listRegionViews(search)
+
+	profileNames := sortedKeys(cfg.Profiles)
+	ipSum := 0
+	sharedCount := 0
+	for _, p := range cfg.Profiles {
+		ipSum += p.UniqueIPsWritten
+		if p.NodeShareEnabled {
+			sharedCount++
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(`<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cfnat-hub 管理面板</title>
+<style>
+  :root{--bg:#f4f6fb;--panel:#fff;--line:#dfe5ee;--muted:#64748b;--text:#17202a;--primary:#1769e0;--primary-soft:#eef4ff;--ok:#15803d;--ok-bg:#edf7ed;--warn:#b45309;--warn-bg:#fffbeb;--danger:#c7362f;--danger-bg:#fef2f2;}
+  *{box-sizing:border-box}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;background:var(--bg);color:var(--text);}
+  main{max-width:1240px;margin:0 auto;padding:22px 16px 48px;}
+  .topbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px;}
+  .topbar h1{margin:0;font-size:24px;display:flex;align-items:center;gap:10px;}
+  .ver{font-size:12px;font-weight:600;background:#e2e8f0;color:#334155;border-radius:99px;padding:2px 9px;}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px;background:#e9eef6;padding:5px;border-radius:10px;}
+  .tabs a{padding:8px 14px;border-radius:8px;text-decoration:none;color:#334155;font-size:14px;font-weight:600;}
+  .tabs a.active{background:#fff;color:var(--primary);box-shadow:0 2px 8px rgba(15,23,42,.08);}
+  section,dialog section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin:14px 0;box-shadow:0 6px 20px rgba(15,23,42,.03);}
+  h2{font-size:17px;margin:0 0 12px;}
+  h3{font-size:15px;margin:14px 0 8px;}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;}
+  .card{background:#f8fafc;border:1px solid #e5ebf3;border-radius:10px;padding:14px;}
+  .card .k{color:var(--muted);font-size:12px;margin-bottom:6px;}
+  .card .v{font-size:22px;font-weight:700;}
+  .card .s{color:var(--muted);font-size:12px;margin-top:4px;}
+  .msg{background:var(--ok-bg);border:1px solid #b9dfbc;color:#14532d;padding:11px 14px;border-radius:8px;margin-bottom:14px;font-size:14px;}
+  .badge{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;background:#e2e8f0;color:#334155;}
+  .badge.on{background:var(--ok-bg);color:var(--ok);}
+  .badge.off{background:var(--danger-bg);color:var(--danger);}
+  .badge.warn{background:var(--warn-bg);color:var(--warn);}
+  .badge.blue{background:var(--primary-soft);color:var(--primary);}
+  .profile-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:start;background:#f8fafc;border:1px solid #e5ebf3;border-radius:10px;padding:14px;margin-top:10px;}
+  .row-actions{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;align-items:center;}
+  .row-actions form,.inline-form{display:inline-block;margin:0;}
+  pre,code{background:#eef2f6;border-radius:6px;padding:2px 6px;font-size:12px;}
+  pre{padding:10px;overflow:auto;white-space:pre-wrap;margin:8px 0;max-height:140px;}
+  input,textarea,select{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:9px 10px;font-size:14px;background:#fff;}
+  input[type="checkbox"]{width:auto;}
+  textarea{min-height:70px;}
+  label{display:block;font-weight:600;font-size:13px;margin:10px 0 5px;}
+  .checkline{display:flex;align-items:center;gap:8px;font-weight:600;margin:8px 0;}
+  .hint{color:var(--muted);font-size:12px;line-height:1.5;margin-top:4px;}
+  .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center;}
+  button,.btn{border:0;border-radius:8px;background:var(--primary);color:#fff;padding:8px 13px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:4px;}
+  button.sm,.btn.sm{padding:5px 9px;font-size:12px;border-radius:6px;}
+  button.sec,.btn.sec{background:#526071;}
+  button.danger{background:var(--danger);}
+  button.ok{background:var(--ok);}
+  button.ghost,.btn.ghost{background:#eef2f6;color:#233044;}
+  button:disabled{opacity:.45;cursor:not-allowed;}
+  .table-wrap{overflow:auto;}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px;}
+  th,td{border-bottom:1px solid #e8edf3;padding:9px 8px;text-align:left;vertical-align:top;}
+  th{color:var(--muted);font-weight:600;background:#f8fafc;white-space:nowrap;}
+  .small{font-size:12px;color:var(--muted);}
+  details.group{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;margin:10px 0;padding:12px;}
+  details.group>summary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;}
+  .two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px;}
+  .ip-list{max-height:300px;overflow:auto;border:1px solid #e5ebf3;border-radius:8px;background:#fff;}
+  .ip-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px;}
+  .ip-item:last-child{border-bottom:0;}
+  .qr-box{display:flex;flex-wrap:wrap;gap:16px;align-items:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-top:10px;}
+  .modal{width:min(860px,calc(100vw - 24px));border:0;padding:0;background:transparent;}
+  .modal::backdrop{background:rgba(15,23,42,.45);}
+  .modal section{margin:0;max-height:88vh;overflow:auto;}
+  .modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}
+  @media (max-width:900px){.profile-row,.two-col{grid-template-columns:1fr;}.row-actions{justify-content:flex-start;}}
+</style>
+</head>
+<body>
+<main>
+  <div class="topbar">
+    <h1>cfnat-hub 管理面板 <span class="ver">` + esc(s.version) + `</span></h1>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <span class="small">WS 接口：<code>` + esc(hubproto.DefaultWSPath) + `</code></span>
+      <a class="btn ghost sm" href="/logout">退出登录</a>
+    </div>
+  </div>
+  <nav class="tabs">
+    <a href="/?tab=overview" class="` + tabClass(activeTab, "overview") + `">总览</a>
+    <a href="/?tab=profiles" class="` + tabClass(activeTab, "profiles") + `">Shodan 配置 (` + esc(len(profileNames)) + `)</a>
+    <a href="/?tab=nodes" class="` + tabClass(activeTab, "nodes") + `">节点管理 (` + esc(onlineCount) + `/` + esc(len(nodes)) + `)</a>
+    <a href="/?tab=lists" class="` + tabClass(activeTab, "lists") + `">黑名单/免测 (` + esc(blTotal+exTotal) + `)</a>
+    <a href="/?tab=auth" class="` + tabClass(activeTab, "auth") + `">对接口令</a>
+    <a href="/?tab=backup" class="` + tabClass(activeTab, "backup") + `">备份恢复</a>
+    <a href="/?tab=settings" class="` + tabClass(activeTab, "settings") + `">面板设置</a>
+  </nav>`)
+
+	if flash != "" {
+		b.WriteString(`<div class="msg">` + esc(flash) + `</div>`)
+	}
+
+	switch activeTab {
+	case "profiles":
+		s.writeProfilesTab(&b, cfg, profileNames)
+	case "nodes":
+		s.writeNodesTab(&b, nodes, onlineMap)
+	case "lists":
+		s.writeListsTab(&b, auth, regionViews, search)
+	case "auth":
+		s.writeAuthTab(&b, cfg, auth)
+	case "backup":
+		s.writeBackupTab(&b)
+	case "settings":
+		s.writeSettingsTab(&b, cfg)
+	default:
+		s.writeOverviewTab(&b, status, len(profileNames), sharedCount, ipSum, onlineCount, len(nodes), regionGroups, blTotal, exTotal, auth)
+	}
+
+	b.WriteString(`</main>
+<script>
+document.querySelectorAll('[data-copy]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    let val = btn.dataset.copy;
+    if (btn.dataset.abs === '1') val = new URL(val, window.location.origin).href;
+    try {
+      await navigator.clipboard.writeText(val);
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => btn.textContent = old, 1200);
+    } catch {
+      window.prompt('请手动复制', val);
+    }
+  });
+});
+</script>
+</body>
+</html>`)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func tabClass(cur, target string) string {
+	if cur == target {
+		return "active"
+	}
+	return ""
+}
+
+func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, sharedCount, ipSum, onlineCount, totalNodes, regionGroups, blTotal, exTotal int, auth HubAuthConfig) {
+	b.WriteString(`<section>
+  <h2>系统运行总览</h2>
+  <div class="grid">
+    <div class="card"><div class="k">Shodan 抓取状态</div><div class="v">` + esc(stateLabel(st.State)) + `</div><div class="s">最近成功：` + esc(orDash(st.LastSuccessAt)) + `</div></div>
+    <div class="card"><div class="k">Shodan 配置 / 共享</div><div class="v">` + esc(profCount) + ` / ` + esc(sharedCount) + `</div><div class="s">总 IP 数：` + esc(ipSum) + `</div></div>
+    <div class="card"><div class="k">在线节点 / 已对接</div><div class="v">` + esc(onlineCount) + ` / ` + esc(totalNodes) + `</div><div class="s">WebSocket 实时长连接</div></div>
+    <div class="card"><div class="k">已聚合地区</div><div class="v">` + esc(regionGroups) + `</div><div class="s">黑名单 ` + esc(blTotal) + ` · 免测 ` + esc(exTotal) + `</div></div>
+  </div>`)
+	if st.LastError != "" {
+		b.WriteString(`<h3>最近 Shodan 错误</h3><pre>` + esc(st.LastError) + `</pre>`)
+	}
+	authSummary := []string{}
+	if auth.FixedEnabled && auth.FixedPasscode != "" {
+		authSummary = append(authSummary, "固定口令")
+	}
+	if auth.TOTPEnabled && auth.TOTPVerified {
+		authSummary = append(authSummary, "Google Authenticator 轮动口令")
+	}
+	activeOTP := 0
+	now := time.Now()
+	for _, c := range auth.OneTimeCodes {
+		if !c.Used && now.Before(c.ExpiresAt) {
+			activeOTP++
+		}
+	}
+	if activeOTP > 0 {
+		authSummary = append(authSummary, fmt.Sprintf("一次性口令 (%d 个有效)", activeOTP))
+	}
+	authText := "未启用任何对接口令（请前往“对接口令”页签配置）"
+	if len(authSummary) > 0 {
+		authText = strings.Join(authSummary, " · ")
+	}
+	b.WriteString(`</section>
+<section>
+  <h2>节点协同与 CDN 接入提示</h2>
+  <p class="small"><strong>当前已启用口令：</strong>` + esc(authText) + `</p>
+  <p class="small"><strong>同地区名单冲突策略：</strong>` + esc(conflictPolicyLabel(auth.ConflictPolicy)) + `（<a href="/?tab=lists">前往切换</a>）</p>
+  <p class="small"><strong>端口直连模式：</strong>节点填写管理端 <code>IP/域名</code> + API 端口（当前 <code>` + esc(s.opts.Port) + `</code>）+ 口令。</p>
+  <p class="small"><strong>CDN 回源模式：</strong>节点只需填写管理端域名（不含 https）+ 口令；若使用 Cloudflare CDN，请确保开启 WebSocket 支持，并通过 Origin Rules 或 Nginx 反代将 443 流量回源至本机端口。</p>
+  <p class="small"><strong>未设置地区节点策略：</strong>不收集该节点的黑名单/免测名单，也不向其下发地区名单，但仍允许获取已开启共享的 Shodan IP 源。</p>
+</section>`)
+}
+
+func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string) {
+	b.WriteString(`<section>
+  <h2>Shodan 配置管理</h2>
+  <form method="post" action="/new_profile" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+    <div style="flex:1;min-width:220px;"><label style="margin-top:0;">新增配置名</label><input name="profile_name" placeholder="例如: sg-aws-cloudflare" required></div>
+    <button type="submit">新增配置</button>
+  </form>`)
+
+	var dialogs strings.Builder
+	for _, name := range names {
+		p := cfg.Profiles[name]
+		slug := ProfileSlug(name)
+		q := BuildQuery(p)
+		dlBtn := `<button type="button" class="ghost sm" disabled>未开启下载</button>`
+		dlState := "未开启"
+		if p.DownloadEnabled {
+			if _, err := os.Stat(s.profileDownloadPath(name)); err == nil {
+				dlURL := "/download/" + url.PathEscape(slug) + ".txt"
+				dlBtn = `<button type="button" class="sec sm" data-abs="1" data-copy="` + esc(dlURL) + `">复制下载链接</button>`
+				dlState = "已开启"
+			} else {
+				dlBtn = `<button type="button" class="ghost sm" disabled>未生成文件</button>`
+				dlState = "已开启（未生成）"
+			}
+		}
+		shareBadge := `<span class="badge">节点共享：未开启</span>`
+		shareBtnLabel := "开启共享"
+		shareBtnClass := "ghost sm"
+		if p.NodeShareEnabled {
+			shareBadge = `<span class="badge on">节点共享：已开启</span>`
+			shareBtnLabel = "关闭共享"
+			shareBtnClass = "ok sm"
+		}
+		delDisabled := ""
+		if len(names) <= 1 {
+			delDisabled = " disabled"
+		}
+		reported := 0
+		if p.ReportedTotal != nil {
+			reported = *p.ReportedTotal
+		}
+		b.WriteString(`<div class="profile-row">
+  <div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + shareBadge + `</div>
+    <div class="small" style="margin-top:4px;">最新：` + esc(orDash(p.LastSuccessAt)) + ` · IP：` + esc(p.UniqueIPsWritten) + ` · Shodan：` + esc(reported) + ` · 下载：` + esc(dlState) + `</div>
+    <pre>` + esc(orText(q, "未设置查询语法")) + `</pre>
+    <div class="small">定时：` + esc(scheduleSummary(p)) + `</div>
+  </div>
+  <div class="row-actions">
+    <button type="button" class="sm" onclick="document.getElementById('edit-` + esc(slug) + `').showModal()">编辑</button>
+    <form method="post" action="/toggle_node_share"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="` + shareBtnClass + `" type="submit">` + shareBtnLabel + `</button></form>
+    ` + dlBtn + `
+    <form method="post" action="/fetch"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="sm" type="submit">获取最新数据</button></form>
+    <form method="post" action="/delete_profile" onsubmit="return confirm('确认删除此配置？');"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="danger sm" type="submit"` + delDisabled + `>删除</button></form>
+  </div>
+</div>`)
+
+		dialogs.WriteString(`<dialog id="edit-` + esc(slug) + `" class="modal"><section>
+  <div class="modal-head"><h2>编辑配置：` + esc(name) + `</h2><button type="button" class="ghost sm" onclick="document.getElementById('edit-` + esc(slug) + `').close()">关闭</button></div>
+  <form method="post" action="/save">
+    <input type="hidden" name="profile_name" value="` + esc(name) + `">
+    <label>Shodan API Key</label>
+    <input name="api_key" value="` + esc(p.APIKey) + `" placeholder="例如: gaEIX...">
+    <div class="grid">
+      <div><label>Port（端口）</label><input name="ports" value="` + esc(p.Ports) + `" placeholder="443 或 443,8443"></div>
+      <div><label>Country（国家代码）</label><input name="countries" value="` + esc(p.Countries) + `" placeholder="SG 或 SG,US,JP"></div>
+      <div><label>ASN</label><input name="asns" value="` + esc(p.ASNs) + `" placeholder="AS16509 或 16509,AS13335"></div>
+      <div><label>IP 获取数量</label><input name="fetch_count" type="number" min="1" max="10000" value="` + esc(p.FetchCount) + `"></div>
+    </div>
+    <label>Keyword（关键词，每行一个）</label>
+    <textarea name="keywords">` + esc(p.Keywords) + `</textarea>
+    <label>Extra filters（额外 Shodan 过滤语法）</label>
+    <textarea name="extra_filters">` + esc(p.ExtraFilters) + `</textarea>
+    <label>Raw query（覆盖上方全部字段）</label>
+    <textarea name="raw_query">` + esc(p.RawQuery) + `</textarea>
+    <label class="checkline"><input type="checkbox" name="node_share_enabled" value="1"` + checked(p.NodeShareEnabled) + `> 是否被节点端获取（开启后已对接节点可在 IP 源中多选获取此配置）</label>
+    <label class="checkline"><input type="checkbox" name="download_enabled" value="1"` + checked(p.DownloadEnabled) + `> 开启公开 HTTP 下载链接</label>
+    <label class="checkline"><input type="checkbox" name="schedule_enabled" value="1"` + checked(p.ScheduleEnabled) + `> 开启定时获取</label>
+    <div class="grid">
+      <div><label>频率</label><select name="schedule_frequency">` +
+			opt("daily", "每日", p.ScheduleFrequency) +
+			opt("weekly", "每周", p.ScheduleFrequency) +
+			opt("monthly", "每月", p.ScheduleFrequency) + `</select></div>
+      <div><label>时间</label><input name="schedule_time" type="time" value="` + esc(p.ScheduleTime) + `"></div>
+      <div><label>每周</label><select name="schedule_weekday">` +
+			weekdayOpts(p.ScheduleWeekday) + `</select></div>
+      <div><label>每月日期</label><input name="schedule_monthday" type="number" min="1" max="31" value="` + esc(p.ScheduleMonthday) + `"></div>
+    </div>
+    <div class="actions"><button type="submit">保存配置</button></div>
+  </form>
+</section></dialog>`)
+	}
+	b.WriteString(`</section>`)
+	b.WriteString(dialogs.String())
+	b.WriteString(`<section>
+  <h2>填写格式速查</h2>
+  <table>
+    <tr><td>Port</td><td><code>443</code> 或 <code>443,8443</code></td></tr>
+    <tr><td>Country</td><td><code>SG</code> 或 <code>SG,US,JP</code></td></tr>
+    <tr><td>ASN</td><td><code>AS16509</code> 或 <code>16509,AS13335</code></td></tr>
+    <tr><td>Keyword</td><td><code>cloudflare</code> / <code>Forbidden</code>，每行一个</td></tr>
+    <tr><td>Extra filters</td><td><code>product:Cloudflare org:"Amazon.com" ssl:true</code></td></tr>
+    <tr><td>Raw query</td><td><code>port:443 country:SG asn:AS16509 "cloudflare" "Forbidden"</code></td></tr>
+  </table>
+</section>`)
+}
+
+func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online map[string]bool) {
+	b.WriteString(`<section>
+  <h2>已对接节点管理</h2>
+  <p class="hint">禁用或移除节点会立即断开 WebSocket 长连接并阻止其重连；可按节点单独控制「上报」「下发」「获取 IP 源」权限。</p>`)
+	if len(nodes) == 0 {
+		b.WriteString(`<p class="small" style="padding:18px 0;">暂无已对接节点。请先在“对接口令”中启用口令，然后在节点端 Web 界面发起对接。</p></section>`)
+		return
+	}
+	b.WriteString(`<div class="table-wrap"><table>
+    <tr>
+      <th>状态</th><th>设备名称 / ID</th><th>地区 / 运营商</th><th>连接方式 / IP</th><th>权限开关</th><th>订阅配置 / 贡献</th><th>最近在线</th><th>操作</th>
+    </tr>`)
+	for _, n := range nodes {
+		statusBadge := `<span class="badge">离线</span>`
+		if !n.Enabled {
+			statusBadge = `<span class="badge off">已禁用</span>`
+		} else if online[n.NodeID] {
+			statusBadge = `<span class="badge on">在线</span>`
+		}
+		regLabel := n.Region.DisplayLabel()
+		if !n.Region.IsSet() {
+			regLabel = `<span class="badge warn">未设置地区（不协同名单）</span>`
+		} else {
+			regLabel = esc(regLabel)
+		}
+		subs := "无"
+		if len(n.SubscribedProfiles) > 0 {
+			subs = strings.Join(n.SubscribedProfiles, ", ")
+		}
+		b.WriteString(`<tr>
+      <td>` + statusBadge + `</td>
+      <td><strong>` + esc(n.DeviceName) + `</strong><div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · v") + `</div></td>
+      <td>` + regLabel + `</td>
+      <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
+      <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +
+			toggleBtn(n.NodeID, "enabled", "启用", n.Enabled) +
+			toggleBtn(n.NodeID, "allow_upload", "上报", n.AllowUpload) +
+			toggleBtn(n.NodeID, "allow_download", "下发", n.AllowDownload) +
+			toggleBtn(n.NodeID, "allow_ip_sources", "IP源", n.AllowIPSources) + `</div></td>
+      <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
+      <td class="small">` + esc(fmtTime(n.LastSeenAt)) + `</td>
+      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">
+        <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
+        <form method="post" action="/hub/node/delete" class="inline-form" onsubmit="return confirm('确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
+      </div></td>
+    </tr>`)
+	}
+	b.WriteString(`</table></div></section>`)
+}
+
+func toggleBtn(nodeID, field, label string, active bool) string {
+	cls := "ghost sm"
+	prefix := "关"
+	if active {
+		cls = "ok sm"
+		prefix = "开"
+	}
+	return `<form method="post" action="/hub/node/toggle" class="inline-form"><input type="hidden" name="node_id" value="` + esc(nodeID) + `"><input type="hidden" name="field" value="` + esc(field) + `"><button class="` + cls + `" type="submit">` + esc(label) + `:` + prefix + `</button></form>`
+}
+
+func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search string) {
+	b.WriteString(`<section>
+  <h2>分地区黑名单 / 免测名单</h2>
+  <div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end;">
+    <form method="post" action="/hub/lists/policy" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+      <div>
+        <label style="margin-top:0;">同地区黑名单 / 免测冲突策略</label>
+        <select name="conflict_policy" style="min-width:210px;">` +
+		opt(hubproto.PolicyBlacklistFirst, "黑名单优先（默认）", auth.ConflictPolicy) +
+		opt(hubproto.PolicyLatestWins, "最新操作优先", auth.ConflictPolicy) +
+		opt(hubproto.PolicyExemptFirst, "免测名单优先", auth.ConflictPolicy) + `
+        </select>
+      </div>
+      <button type="submit">应用并广播</button>
+    </form>
+    <form method="get" action="/" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+      <input type="hidden" name="tab" value="lists">
+      <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:210px;"></div>
+      <button class="sec" type="submit">搜索</button>
+      <a class="btn ghost" href="/?tab=lists">重置</a>
+    </form>
+  </div>
+  <p class="hint">同地区多台节点上报的数据自动汇总去重；管理端手动删除会记录墓碑，防止离线节点重连后复活已删除 IP；未设置地区的节点不参与收集与下发。</p>`)
+
+	if len(groups) == 0 {
+		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)
+		return
+	}
+	for _, g := range groups {
+		b.WriteString(`<details class="group" open>
+  <summary>
+    <span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · v` + esc(g.Version) + `)</span></span>
+    <span><span class="badge off">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge on">免测 ` + esc(len(g.Exempt)) + `</span></span>
+  </summary>
+  <div class="two-col">
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong>黑名单（` + esc(len(g.Blacklist)) + `）</strong>
+        <div style="display:flex;gap:4px;">
+          <a class="btn ghost sm" href="/hub/lists/export?region_key=` + url.QueryEscape(g.Key) + `&list_type=blacklist">导出 TXT</a>
+          <form method="post" action="/hub/lists/clear" class="inline-form" onsubmit="return confirm('确认清空该地区黑名单？');"><input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="blacklist"><button class="danger sm" type="submit">清空</button></form>
+        </div>
+      </div>
+      <form method="post" action="/hub/lists/add" style="display:flex;gap:6px;margin-bottom:8px;">
+        <input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="blacklist">
+        <input name="ips" placeholder="手动添加 IP/CIDR，逗号分隔">
+        <button class="sm" type="submit">添加</button>
+      </form>
+      <div class="ip-list">`)
+		if len(g.Blacklist) == 0 {
+			b.WriteString(`<div class="ip-item"><span class="small">暂无记录</span></div>`)
+		}
+		for _, e := range g.Blacklist {
+			b.WriteString(renderIPItem(g.Key, e, listTypeExempt, "移至免测"))
+		}
+		b.WriteString(`</div></div>
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong>免测名单（` + esc(len(g.Exempt)) + `）</strong>
+        <div style="display:flex;gap:4px;">
+          <a class="btn ghost sm" href="/hub/lists/export?region_key=` + url.QueryEscape(g.Key) + `&list_type=exempt">导出 TXT</a>
+          <form method="post" action="/hub/lists/clear" class="inline-form" onsubmit="return confirm('确认清空该地区免测名单？');"><input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="exempt"><button class="danger sm" type="submit">清空</button></form>
+        </div>
+      </div>
+      <form method="post" action="/hub/lists/add" style="display:flex;gap:6px;margin-bottom:8px;">
+        <input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="exempt">
+        <input name="ips" placeholder="手动添加 IP/CIDR，逗号分隔">
+        <button class="sm" type="submit">添加</button>
+      </form>
+      <div class="ip-list">`)
+		if len(g.Exempt) == 0 {
+			b.WriteString(`<div class="ip-item"><span class="small">暂无记录</span></div>`)
+		}
+		for _, e := range g.Exempt {
+			b.WriteString(renderIPItem(g.Key, e, listTypeBlacklist, "移至黑名单"))
+		}
+		b.WriteString(`</div></div></div></details>`)
+	}
+	b.WriteString(`</section>`)
+}
+
+func renderIPItem(regionKey string, e *RegionIPEntry, moveTo, moveLabel string) string {
+	src := fmt.Sprintf("来源 %d", len(e.Sources))
+	if e.Manual {
+		src = "手动"
+	}
+	return `<div class="ip-item">
+  <div><code>` + esc(e.IP) + `</code> <span class="small">` + esc(src) + ` · ` + esc(fmtTime(e.UpdatedAt)) + `</span></div>
+  <div style="display:flex;gap:4px;">
+    <form method="post" action="/hub/lists/move" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><input type="hidden" name="to_type" value="` + esc(moveTo) + `"><button class="ghost sm" type="submit">` + esc(moveLabel) + `</button></form>
+    <form method="post" action="/hub/lists/delete" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><button class="danger sm" type="submit">删除</button></form>
+  </div>
+</div>`
+}
+
+func (s *Server) writeAuthTab(b *strings.Builder, cfg Config, auth HubAuthConfig) {
+	b.WriteString(`<section>
+  <h2>1. 固定口令（自定义长期配对口令）</h2>
+  <p class="hint">三种口令均仅用于节点<strong>首次对接</strong>。对接成功后管理端会签发独立 <code>node_token</code> 用于后续自动重连，因此即使轮动/一次性口令过期也不会影响已有节点重连。</p>
+  <form method="post" action="/hub/auth/fixed">
+    <label class="checkline"><input type="checkbox" name="fixed_enabled" value="1"` + checked(auth.FixedEnabled) + `> 启用固定口令</label>
+    <label>固定口令内容</label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input name="fixed_passcode" value="` + esc(auth.FixedPasscode) + `" placeholder="输入自定义强口令或点击随机生成" style="flex:1;min-width:220px;">
+      <button class="sec" type="submit" name="action" value="generate">随机生成并启用</button>
+      <button type="submit" name="action" value="save">保存</button>` +
+		copyBtnIf(auth.FixedPasscode, "复制口令") + `
+    </div>
+  </form>
+</section>`)
+
+	totpBadge := `<span class="badge">未绑定</span>`
+	if auth.TOTPVerified {
+		if auth.TOTPEnabled {
+			totpBadge = `<span class="badge on">已绑定并启用</span>`
+		} else {
+			totpBadge = `<span class="badge warn">已绑定（已暂停）</span>`
+		}
+	}
+	b.WriteString(`<section>
+  <h2>2. 轮动口令（Google Authenticator / TOTP） ` + totpBadge + `</h2>
+  <p class="hint">节点端对接时输入手机 Google Authenticator 上当前的 6 位动态验证码即可完成首次配对。</p>
+  <div class="actions">
+    <form method="post" action="/hub/auth/totp/generate" class="inline-form"><button type="submit">` + orText(condStr(auth.TOTPVerified, "重新生成绑定二维码", "生成绑定二维码"), "生成绑定二维码") + `</button></form>`)
+	if auth.TOTPVerified {
+		b.WriteString(`<form method="post" action="/hub/auth/totp/toggle" class="inline-form"><button class="sec" type="submit">` + condStr(auth.TOTPEnabled, "暂停使用", "重新启用") + `</button></form>
+    <form method="post" action="/hub/auth/totp/reset" class="inline-form" onsubmit="return confirm('确认解绑轮动口令？');"><button class="danger" type="submit">解绑重置</button></form>`)
+	}
+	b.WriteString(`</div>`)
+	if auth.TOTPPendingSecret != "" {
+		uri := BuildOTPAuthURI(cfg.PanelUsername, "cfnat-hub", auth.TOTPPendingSecret)
+		svg, _ := RenderQRSVG(uri)
+		b.WriteString(`<div class="qr-box">
+      <div>` + svg + `</div>
+      <div style="flex:1;min-width:240px;">
+        <div class="small"><strong>密钥（手动添加）：</strong><code>` + esc(auth.TOTPPendingSecret) + `</code></div>
+        <p class="hint">请使用 Google Authenticator / Microsoft Authenticator / 1Password 扫描左侧二维码，然后输入 App 显示的 6 位动态码以确认绑定：</p>
+        <form method="post" action="/hub/auth/totp/confirm" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input name="totp_code" maxlength="6" placeholder="输入 6 位验证码" style="width:170px;" required>
+          <button type="submit">确认绑定并启用</button>
+        </form>
+      </div>
+    </div>`)
+	}
+	b.WriteString(`</section>`)
+
+	b.WriteString(`<section>
+  <h2>3. 一次性口令（点击生成 · 有时效性 · 用后即焚）</h2>
+  <form method="post" action="/hub/auth/otp/create" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+    <div><label style="margin-top:0;">有效期</label><select name="ttl_minutes" style="width:160px;">
+      <option value="5">5 分钟</option><option value="10" selected>10 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option>
+    </select></div>
+    <button type="submit">生成一次性口令</button>
+  </form>
+  <table>
+    <tr><th>口令</th><th>状态</th><th>过期时间</th><th>使用信息</th><th>操作</th></tr>`)
+	if len(auth.OneTimeCodes) == 0 {
+		b.WriteString(`<tr><td colspan="5" class="small">暂无一次性口令记录。</td></tr>`)
+	}
+	now := time.Now()
+	for _, c := range auth.OneTimeCodes {
+		st := `<span class="badge on">有效</span>`
+		if c.Used {
+			st = `<span class="badge">已使用</span>`
+		} else if now.After(c.ExpiresAt) {
+			st = `<span class="badge off">已过期</span>`
+		}
+		usedInfo := "-"
+		if c.Used && c.UsedAt != nil {
+			usedInfo = c.UsedBy + " @ " + fmtTime(*c.UsedAt)
+		}
+		b.WriteString(`<tr>
+      <td><code>` + esc(c.Code) + `</code> ` + copyBtnIf(c.Code, "复制") + `</td>
+      <td>` + st + `</td>
+      <td class="small">` + esc(fmtTime(c.ExpiresAt)) + `</td>
+      <td class="small">` + esc(usedInfo) + `</td>
+      <td><form method="post" action="/hub/auth/otp/revoke" class="inline-form"><input type="hidden" name="otp_id" value="` + esc(c.ID) + `"><button class="ghost sm" type="submit">作废</button></form></td>
+    </tr>`)
+	}
+	b.WriteString(`</table></section>`)
+}
+
+func (s *Server) writeBackupTab(b *strings.Builder) {
+	b.WriteString(`<section>
+  <h2>备份与恢复</h2>
+  <p class="hint">备份包含：Shodan 配置、历史结果、对接口令设置、已对接节点、分地区黑名单/免测名单。</p>
+  <div class="actions"><form method="post" action="/backup/create"><button type="submit">立即创建备份</button></form></div>
+  <form method="post" action="/backup/import_restore" enctype="multipart/form-data" onsubmit="return confirm('确认导入并恢复此备份？当前数据会先自动备份一次。');" style="margin-top:14px;">
+    <label>上传并恢复备份（.tar.gz）</label>
+    <input name="backup_file" type="file" accept=".tar.gz,application/gzip,application/x-gzip">
+    <div class="actions"><button class="sec" type="submit">上传并恢复</button></div>
+  </form>
+  <table><tr><th>文件</th><th>时间</th><th>大小</th><th>下载</th><th>恢复</th></tr>`)
+	backups := s.listBackups()
+	if len(backups) == 0 {
+		b.WriteString(`<tr><td colspan="5" class="small">尚未建立备份。</td></tr>`)
+	}
+	for i, fi := range backups {
+		if i >= 15 {
+			break
+		}
+		kb := fi.Size() / 1024
+		if kb < 1 {
+			kb = 1
+		}
+		enc := url.PathEscape(fi.Name())
+		b.WriteString(`<tr>
+      <td>` + esc(fi.Name()) + `</td>
+      <td class="small">` + esc(fmtTime(fi.ModTime())) + `</td>
+      <td class="small">` + esc(kb) + ` KB</td>
+      <td><a class="btn ghost sm" href="/backup/download/` + enc + `" target="_blank">下载</a></td>
+      <td><form method="post" action="/backup/restore" class="inline-form" onsubmit="return confirm('确认恢复此备份？当前数据会先自动备份一次。');"><input type="hidden" name="backup_name" value="` + esc(fi.Name()) + `"><button class="sec sm" type="submit">恢复</button></form></td>
+    </tr>`)
+	}
+	b.WriteString(`</table></section>`)
+}
+
+func (s *Server) writeSettingsTab(b *strings.Builder, cfg Config) {
+	b.WriteString(`<section>
+  <h2>面板设置</h2>
+  <form method="post" action="/panel_settings" style="max-width:480px;">
+    <label>管理面板端口（同时用于节点端 API/WebSocket）</label>
+    <input name="panel_port" type="number" min="1" max="65535" value="` + esc(cfg.PanelPort) + `">
+    <div class="hint">修改端口后服务会自动重启，请使用新的端口打开管理面板，并更新直连节点配置。</div>
+    <label>管理员用户名</label>
+    <input name="panel_username" value="` + esc(cfg.PanelUsername) + `">
+    <label>新密码</label>
+    <input name="panel_password" type="password" value="" placeholder="留空表示不修改">
+    <div class="actions"><button type="submit">保存面板设置</button></div>
+  </form>
+</section>`)
+}
+
+func checked(v bool) string {
+	if v {
+		return " checked"
+	}
+	return ""
+}
+
+func opt(val, label, cur string) string {
+	sel := ""
+	if val == cur {
+		sel = " selected"
+	}
+	return `<option value="` + esc(val) + `"` + sel + `>` + esc(label) + `</option>`
+}
+
+func weekdayOpts(cur string) string {
+	days := []string{"周一", "周二", "周三", "周四", "周五", "周六", "周日"}
+	var sb strings.Builder
+	for i, label := range days {
+		sb.WriteString(opt(fmt.Sprint(i+1), label, cur))
+	}
+	return sb.String()
+}
+
+func orDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func orText(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func condStr(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
+func optNote(v, prefix string) string {
+	if v == "" {
+		return ""
+	}
+	return prefix + esc(v)
+}
+
+func copyBtnIf(val, label string) string {
+	if strings.TrimSpace(val) == "" {
+		return ""
+	}
+	return `<button type="button" class="ghost sm" data-copy="` + esc(val) + `">` + esc(label) + `</button>`
+}

@@ -1,0 +1,109 @@
+{
+  "config_version": 26,
+  "listen": "0.0.0.0:1234",
+  "ip_version": 4,
+  "ip_sources": [
+    "https://www.cloudflare.com/ips-v4"
+  ],
+  "ip_blacklist": [],
+  "random_ips": true,
+  "max_candidates": 2000,
+  "valid_ip_count": 20,
+  "pool_size": 10,
+  "min_healthy_count": 5,
+  "concurrency": 100,
+  "scan_probe_concurrency": 20,
+  "health_concurrency_enabled": true,
+  "health_concurrency": 20,
+  "recovery_concurrency_enabled": true,
+  "recovery_concurrency": 10,
+  "target_port": 443,
+  "tls": true,
+  "tls_server_name": "",
+  "insecure_skip_verify": false,
+  "availability_check_enabled": true,
+  "check_url": "https://cloudflare.com/cdn-cgi/trace",
+  "expected_status": 200,
+  "probe_mode": "http",
+  "scan_probe_mode": "http",
+  "health_probe_mode": "http",
+  "recovery_probe_mode": "http",
+  "max_latency": "800ms",
+  "dial_timeout": "3s",
+  "colos": [],
+  "scan_interval_enabled": true,
+  "scan_interval": "6h",
+  "latency_monitor_interval": "2s",
+  "health_interval": "60s",
+  "health_failures": 3,
+  "recovery_cooldown": "5m",
+  "recovery_successes": 2,
+  "state_file": "/var/lib/cfnat/state.json",
+  "source_cache_dir": "/var/lib/cfnat/ip-cache",
+  "log_level": "info",
+  "speed_test": {
+    "enabled": false,
+    "url": "https://speed.cloudflare.com/__down?bytes=50000000",
+    "min_mbps": 5,
+    "timeout": "10s",
+    "max_candidates": 50,
+    "concurrency": 3
+  },
+  "post_pool_speed_test": {
+    "enabled": false,
+    "min_mbps": 1,
+    "timeout": "5s",
+    "auto_blacklist": false,
+    "exempt_enabled": true,
+    "exempt_list": [],
+    "force_test_list": [],
+    "exempt_direct_pool_enabled": true,
+    "exempt_latency_filter_enabled": true,
+    "exempt_max_latency": "800ms",
+    "exempt_probe_mode": "tcp",
+    "exempt_latency_concurrency": 20,
+    "exempt_recovery_evict_enabled": true,
+    "exempt_recovery_window": "24h",
+    "exempt_recovery_max_ratio": 0.6,
+    "exempt_recovery_min_samples": 20
+  },
+  "blacklist_speed_test": {
+    "enabled": false,
+    "interval": "24h",
+    "timeout": "5s",
+    "concurrency": 3
+  },
+  "management": {
+    "password_enabled": false,
+    "password_sha256": ""
+  },
+  "update": {
+    "check_enabled": true,
+    "check_interval": "6h",
+    "auto_update_enabled": false,
+    "repository": "Jk-z-Box/cfnat-linux"
+  },
+  "web": {
+    "enabled": true,
+    "listen": "0.0.0.0:8787",
+    "username": "admin",
+    "password_sha256": "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918"
+  },
+  "shodan": {
+    "enabled": false,
+    "data_dir": "/var/lib/cfnat/shodan"
+  },
+  "cloudflare_dns": {
+    "enabled": false,
+    "zone_id": "",
+    "record_name": "best.example.com",
+    "record_type": "auto",
+    "sync_count": 1,
+    "ttl": 1,
+    "proxied": false,
+    "token_env": "CF_API_TOKEN",
+    "marker": "managed-by:cfnat-linux",
+    "latency_sync_enabled": false,
+    "latency_sync_interval": "5m"
+  }
+}

@@ -1,0 +1,851 @@
+package server
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+)
+
+// Options configures a management Server instance.
+type Options struct {
+	DataDir       string
+	Bind          string
+	Port          int
+	ServiceFile   string
+	TLSCertFile   string
+	TLSKeyFile    string
+	ShodanBaseURL string // defaults to https://api.shodan.io
+	DisableSched  bool
+	Version       string
+}
+
+type Server struct {
+	opts          Options
+	dataDir       string
+	serviceFile   string
+	shodanBaseURL string
+	version       string
+
+	cfgStore *configStore
+	sessions *sessionStore
+	hub      *wsHub
+
+	statusMu sync.Mutex
+	fetchMu  sync.Mutex
+
+	mux     *http.ServeMux
+	stopCh  chan struct{}
+	stopOne sync.Once
+}
+
+func New(opts Options) (*Server, error) {
+	if opts.DataDir == "" {
+		opts.DataDir = DefaultDataDir
+	}
+	if opts.Bind == "" {
+		opts.Bind = DefaultBind
+	}
+	if opts.Port < 1 || opts.Port > 65535 {
+		opts.Port = DefaultPort
+	}
+	if opts.ServiceFile == "" {
+		opts.ServiceFile = DefaultServiceFile
+	}
+	if opts.ShodanBaseURL == "" {
+		opts.ShodanBaseURL = "https://api.shodan.io"
+	}
+	if opts.Version == "" {
+		opts.Version = "dev"
+	}
+
+	s := &Server{
+		opts:          opts,
+		dataDir:       opts.DataDir,
+		serviceFile:   opts.ServiceFile,
+		shodanBaseURL: strings.TrimRight(opts.ShodanBaseURL, "/"),
+		version:       opts.Version,
+		cfgStore: &configStore{
+			path:    filepath.Join(opts.DataDir, "config.json"),
+			envPort: opts.Port,
+		},
+		sessions: newSessionStore(),
+		stopCh:   make(chan struct{}),
+	}
+	if err := s.ensureFiles(); err != nil {
+		return nil, err
+	}
+	s.hub = newWSHub(s, s.dataDir)
+	s.mux = http.NewServeMux()
+	s.registerRoutes()
+	if !opts.DisableSched {
+		go s.schedulerLoop(s.stopCh)
+	}
+	return s, nil
+}
+
+func (s *Server) ensureFiles() error {
+	for _, d := range []string{s.dataDir, s.resultsDir(), s.backupsDir()} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Stat(s.configPath()); os.IsNotExist(err) {
+		cfg := defaultConfig()
+		cfg.PanelPort = s.opts.Port
+		if err := writeJSONAtomic(s.configPath(), cfg); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Stat(s.statusPath()); os.IsNotExist(err) {
+		if err := writeJSONAtomic(s.statusPath(), Status{State: "idle"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Handler returns the HTTP handler (including WebSocket upgrade route /ws/node).
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+// Close stops background goroutines (scheduler).
+func (s *Server) Close() {
+	s.stopOne.Do(func() {
+		close(s.stopCh)
+	})
+}
+
+// ListenAndServe starts the HTTP (or HTTPS if TLS cert/key configured) server.
+func (s *Server) ListenAndServe() error {
+	addr := fmt.Sprintf("%s:%d", s.opts.Bind, s.opts.Port)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.mux,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	if s.opts.TLSCertFile != "" && s.opts.TLSKeyFile != "" {
+		fmt.Printf("cfnat-hub server listening on https://%s (ws path: %s)\n", addr, hubproto.DefaultWSPath)
+		return srv.ListenAndServeTLS(s.opts.TLSCertFile, s.opts.TLSKeyFile)
+	}
+	fmt.Printf("cfnat-hub server listening on http://%s (ws path: %s)\n", addr, hubproto.DefaultWSPath)
+	return srv.ListenAndServe()
+}
+
+func (s *Server) registerRoutes() {
+	m := s.mux
+	// WebSocket endpoint for nodes (same port as Web UI).
+	m.HandleFunc(hubproto.DefaultWSPath, s.hub.handleWS)
+	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+
+	// Public auth & Shodan download routes.
+	m.HandleFunc("/login", s.handleLogin)
+	m.HandleFunc("/logout", s.handleLogout)
+	m.HandleFunc("/download/", s.handleDownload)
+
+	// Main Web UI.
+	m.HandleFunc("/", s.handleIndex)
+
+	// Shodan profile routes.
+	m.HandleFunc("/save", s.requireAuth(s.handleSaveProfile))
+	m.HandleFunc("/new_profile", s.requireAuth(s.handleNewProfile))
+	m.HandleFunc("/delete_profile", s.requireAuth(s.handleDeleteProfile))
+	m.HandleFunc("/switch_profile", s.requireAuth(s.handleSwitchProfile))
+	m.HandleFunc("/fetch", s.requireAuth(s.handleFetch))
+	m.HandleFunc("/toggle_download", s.requireAuth(s.handleToggleDownload))
+	m.HandleFunc("/toggle_node_share", s.requireAuth(s.handleToggleNodeShare))
+
+	// Backup & panel settings.
+	m.HandleFunc("/backup/create", s.requireAuth(s.handleBackupCreate))
+	m.HandleFunc("/backup/download/", s.requireAuth(s.handleBackupDownload))
+	m.HandleFunc("/backup/restore", s.requireAuth(s.handleBackupRestore))
+	m.HandleFunc("/backup/import_restore", s.requireAuth(s.handleBackupImportRestore))
+	m.HandleFunc("/panel_settings", s.requireAuth(s.handlePanelSettings))
+
+	// Hub management: nodes.
+	m.HandleFunc("/hub/node/toggle", s.requireAuth(s.handleHubNodeToggle))
+	m.HandleFunc("/hub/node/kick", s.requireAuth(s.handleHubNodeKick))
+	m.HandleFunc("/hub/node/delete", s.requireAuth(s.handleHubNodeDelete))
+	m.HandleFunc("/hub/node/note", s.requireAuth(s.handleHubNodeNote))
+
+	// Hub management: pairing passcodes (fixed / TOTP / one-time).
+	m.HandleFunc("/hub/auth/fixed", s.requireAuth(s.handleHubAuthFixed))
+	m.HandleFunc("/hub/auth/totp/generate", s.requireAuth(s.handleHubTOTPGenerate))
+	m.HandleFunc("/hub/auth/totp/confirm", s.requireAuth(s.handleHubTOTPConfirm))
+	m.HandleFunc("/hub/auth/totp/toggle", s.requireAuth(s.handleHubTOTPToggle))
+	m.HandleFunc("/hub/auth/totp/reset", s.requireAuth(s.handleHubTOTPReset))
+	m.HandleFunc("/hub/auth/otp/create", s.requireAuth(s.handleHubOTPCreate))
+	m.HandleFunc("/hub/auth/otp/revoke", s.requireAuth(s.handleHubOTPRevoke))
+
+	// Hub management: region lists.
+	m.HandleFunc("/hub/lists/policy", s.requireAuth(s.handleHubListsPolicy))
+	m.HandleFunc("/hub/lists/add", s.requireAuth(s.handleHubListsAdd))
+	m.HandleFunc("/hub/lists/delete", s.requireAuth(s.handleHubListsDelete))
+	m.HandleFunc("/hub/lists/move", s.requireAuth(s.handleHubListsMove))
+	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.handleHubListsClear))
+	m.HandleFunc("/hub/lists/export", s.requireAuth(s.handleHubListsExport))
+}
+
+func (s *Server) isAuthed(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return false
+	}
+	return s.sessions.valid(c.Value)
+}
+
+func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAuthed(r) {
+			s.renderLogin(w, "请先登录。", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) flashRedirect(w http.ResponseWriter, r *http.Request, msg, target string) {
+	if target == "" {
+		target = "/"
+	}
+	setFlash(w, msg)
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (s *Server) updateServicePort(port int) error {
+	if _, err := os.Stat(s.serviceFile); err != nil {
+		return fmt.Errorf("systemd service file not found: %w", err)
+	}
+	data, err := os.ReadFile(s.serviceFile)
+	if err != nil {
+		return err
+	}
+	text := string(data)
+	re := regexp.MustCompile(`Environment=SHODAN_PANEL_PORT=\d+`)
+	if re.MatchString(text) {
+		text = re.ReplaceAllString(text, fmt.Sprintf("Environment=SHODAN_PANEL_PORT=%d", port))
+	} else {
+		text = strings.Replace(text, "[Service]\n", fmt.Sprintf("[Service]\nEnvironment=SHODAN_PANEL_PORT=%d\n", port), 1)
+	}
+	if err := os.WriteFile(s.serviceFile, []byte(text), 0o644); err != nil {
+		return err
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	return nil
+}
+
+func (s *Server) restartServiceSoon() {
+	go func() {
+		time.Sleep(1 * time.Second)
+		_ = exec.Command("systemctl", "restart", "shodan-ip-panel.service").Start()
+	}()
+}
+
+// Handlers
+func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	if !s.isAuthed(r) {
+		s.renderLogin(w, "", http.StatusOK)
+		return
+	}
+	tab := r.URL.Query().Get("tab")
+	search := r.URL.Query().Get("q")
+	s.renderDashboard(w, popFlash(w, r), tab, search)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	cfg := s.cfgStore.get()
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password")
+	if username == cfg.PanelUsername && VerifyPassword(password, cfg.PanelPasswordSalt, cfg.PanelPasswordHash) {
+		sid := s.sessions.create(username)
+		http.SetCookie(w, &http.Cookie{
+			Name:     sessionCookieName,
+			Value:    sid,
+			Path:     "/",
+			MaxAge:   86400,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.renderLogin(w, "用户名或密码不正确。", http.StatusForbidden)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		s.sessions.delete(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasSuffix(r.URL.Path, ".txt") {
+		http.NotFound(w, r)
+		return
+	}
+	slug := strings.TrimSuffix(filepath.Base(r.URL.Path), ".txt")
+	cfg := s.cfgStore.get()
+	for name, p := range cfg.Profiles {
+		if ProfileSlug(name) == slug {
+			if !p.DownloadEnabled {
+				http.Error(w, "Download link disabled", http.StatusNotFound)
+				return
+			}
+			path := s.profileDownloadPath(name)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				http.Error(w, "File not found", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="shodan_ips_%s.txt"`, slug))
+			_, _ = w.Write(data)
+			return
+		}
+	}
+	http.Error(w, "Profile download not found", http.StatusNotFound)
+}
+
+func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("profile_name")
+	var exists bool
+	_, err := s.cfgStore.update(func(c *Config) error {
+		if name == "" {
+			name = c.ActiveProfile
+		}
+		p := c.Profiles[name]
+		if p == nil {
+			return nil
+		}
+		exists = true
+		p.APIKey = strings.TrimSpace(r.FormValue("api_key"))
+		p.Ports = strings.TrimSpace(r.FormValue("ports"))
+		p.Countries = strings.TrimSpace(r.FormValue("countries"))
+		p.ASNs = strings.TrimSpace(r.FormValue("asns"))
+		p.Keywords = strings.TrimSpace(r.FormValue("keywords"))
+		p.ExtraFilters = strings.TrimSpace(r.FormValue("extra_filters"))
+		p.RawQuery = strings.TrimSpace(r.FormValue("raw_query"))
+		if n, err := strconv.Atoi(strings.TrimSpace(r.FormValue("fetch_count"))); err == nil {
+			p.FetchCount = n
+		}
+		p.DownloadEnabled = r.FormValue("download_enabled") == "1"
+		p.NodeShareEnabled = r.FormValue("node_share_enabled") == "1"
+		p.ScheduleEnabled = r.FormValue("schedule_enabled") == "1"
+		p.ScheduleFrequency = r.FormValue("schedule_frequency")
+		p.ScheduleTime = r.FormValue("schedule_time")
+		p.ScheduleWeekday = r.FormValue("schedule_weekday")
+		p.ScheduleMonthday = r.FormValue("schedule_monthday")
+		p = normalizeProfile(name, p)
+		if p.ScheduleEnabled {
+			p.NextRunAt = nextScheduleAfter(p, time.Now()).Format(time.RFC3339)
+		} else {
+			p.NextRunAt = ""
+		}
+		c.Profiles[name] = p
+		return nil
+	})
+	if err != nil {
+		s.flashRedirect(w, r, "保存失败："+err.Error(), "/?tab=profiles")
+		return
+	}
+	if !exists {
+		s.flashRedirect(w, r, "配置不存在。", "/?tab=profiles")
+		return
+	}
+	s.hub.BroadcastProfilesCatalog()
+	s.flashRedirect(w, r, "配置已保存："+name, "/?tab=profiles")
+}
+
+func (s *Server) handleNewProfile(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	raw := strings.TrimSpace(r.FormValue("profile_name"))
+	if raw == "" {
+		s.flashRedirect(w, r, "配置名不可为空。", "/?tab=profiles")
+		return
+	}
+	name := ProfileSlug(raw)
+	var dup bool
+	_, err := s.cfgStore.update(func(c *Config) error {
+		if c.Profiles[name] != nil {
+			dup = true
+			return nil
+		}
+		c.Profiles[name] = defaultProfile(name)
+		return nil
+	})
+	if err != nil {
+		s.flashRedirect(w, r, "新增失败："+err.Error(), "/?tab=profiles")
+		return
+	}
+	if dup {
+		s.flashRedirect(w, r, "配置名已存在。", "/?tab=profiles")
+		return
+	}
+	s.flashRedirect(w, r, "已新增配置："+name, "/?tab=profiles")
+}
+
+func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("profile_name")
+	var msg string
+	_, err := s.cfgStore.update(func(c *Config) error {
+		if c.Profiles[name] == nil {
+			msg = "配置不存在。"
+			return nil
+		}
+		if len(c.Profiles) <= 1 {
+			msg = "至少需要保留一个配置。"
+			return nil
+		}
+		delete(c.Profiles, name)
+		if c.ActiveProfile == name {
+			c.ActiveProfile = sortedKeys(c.Profiles)[0]
+		}
+		msg = "已删除配置：" + name
+		return nil
+	})
+	if err != nil {
+		s.flashRedirect(w, r, "删除失败："+err.Error(), "/?tab=profiles")
+		return
+	}
+	s.hub.BroadcastProfilesCatalog()
+	s.flashRedirect(w, r, msg, "/?tab=profiles")
+}
+
+func (s *Server) handleSwitchProfile(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("profile_name")
+	var ok bool
+	_, _ = s.cfgStore.update(func(c *Config) error {
+		if c.Profiles[name] != nil {
+			c.ActiveProfile = name
+			ok = true
+		}
+		return nil
+	})
+	if ok {
+		s.flashRedirect(w, r, "已切换到配置："+name, "/?tab=profiles")
+	} else {
+		s.flashRedirect(w, r, "配置不存在。", "/?tab=profiles")
+	}
+}
+
+func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	cfg := s.cfgStore.get()
+	name := r.FormValue("profile_name")
+	if name == "" {
+		name = cfg.ActiveProfile
+	}
+	if cfg.Profiles[name] == nil {
+		s.flashRedirect(w, r, "配置不存在。", "/?tab=profiles")
+		return
+	}
+	go s.runFetch(name, false)
+	s.flashRedirect(w, r, fmt.Sprintf("已开始获取配置 %s 的最新数据，稍后刷新页面查看状态。", name), "/?tab=profiles")
+}
+
+func (s *Server) handleToggleDownload(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("profile_name")
+	var enabled bool
+	_, _ = s.cfgStore.update(func(c *Config) error {
+		if name == "" {
+			name = c.ActiveProfile
+		}
+		p := c.Profiles[name]
+		if p != nil {
+			p.DownloadEnabled = !p.DownloadEnabled
+			enabled = p.DownloadEnabled
+		}
+		return nil
+	})
+	s.setStatus(func(st *Status) { st.DownloadEnabled = enabled })
+	s.flashRedirect(w, r, "下载链接状态已切换。", "/?tab=profiles")
+}
+
+func (s *Server) handleToggleNodeShare(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("profile_name")
+	var enabled bool
+	_, _ = s.cfgStore.update(func(c *Config) error {
+		p := c.Profiles[name]
+		if p != nil {
+			p.NodeShareEnabled = !p.NodeShareEnabled
+			enabled = p.NodeShareEnabled
+		}
+		return nil
+	})
+	s.hub.BroadcastProfilesCatalog()
+	if enabled {
+		s.hub.PushProfileIPsToSubscribers(name)
+		s.flashRedirect(w, r, fmt.Sprintf("已开启节点共享：%s", name), "/?tab=profiles")
+	} else {
+		s.flashRedirect(w, r, fmt.Sprintf("已关闭节点共享：%s", name), "/?tab=profiles")
+	}
+}
+
+func (s *Server) handleBackupCreate(w http.ResponseWriter, r *http.Request) {
+	path, err := s.createBackup()
+	if err != nil {
+		s.flashRedirect(w, r, "创建备份失败："+err.Error(), "/?tab=backup")
+		return
+	}
+	s.flashRedirect(w, r, "已创建备份："+filepath.Base(path), "/?tab=backup")
+}
+
+func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.URL.Path)
+	path := filepath.Join(s.backupsDir(), name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		http.Error(w, "Backup not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	name := r.FormValue("backup_name")
+	pre, err := s.safeRestoreBackup(name)
+	if err != nil {
+		s.flashRedirect(w, r, "恢复失败："+err.Error(), "/?tab=backup")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("已恢复备份：%s。恢复前数据已另存为：%s", name, pre), "/?tab=backup")
+}
+
+func (s *Server) handleBackupImportRestore(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(128 << 20); err != nil {
+		s.flashRedirect(w, r, "上传解析失败："+err.Error(), "/?tab=backup")
+		return
+	}
+	file, hdr, err := r.FormFile("backup_file")
+	if err != nil {
+		s.flashRedirect(w, r, "未选择备份文件。", "/?tab=backup")
+		return
+	}
+	defer file.Close()
+	if !strings.HasSuffix(hdr.Filename, ".tar.gz") {
+		s.flashRedirect(w, r, "备份文件必须为 .tar.gz 格式。", "/?tab=backup")
+		return
+	}
+	_ = os.MkdirAll(s.backupsDir(), 0o700)
+	safeName := fmt.Sprintf("imported-shodan-ip-panel-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
+	dst := filepath.Join(s.backupsDir(), safeName)
+	data, err := io.ReadAll(io.LimitReader(file, 128<<20))
+	if err != nil || len(data) == 0 {
+		s.flashRedirect(w, r, "读取备份文件失败或文件为空。", "/?tab=backup")
+		return
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		s.flashRedirect(w, r, "保存备份文件失败："+err.Error(), "/?tab=backup")
+		return
+	}
+	pre, err := s.safeRestoreBackup(safeName)
+	if err != nil {
+		s.flashRedirect(w, r, "导入恢复失败："+err.Error(), "/?tab=backup")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("已导入并恢复备份：%s。恢复前数据已另存为：%s", safeName, pre), "/?tab=backup")
+}
+
+func (s *Server) handlePanelSettings(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	oldCfg := s.cfgStore.get()
+	newPort, err := parsePortString(r.FormValue("panel_port"), oldCfg.PanelPort)
+	if err != nil {
+		s.flashRedirect(w, r, err.Error(), "/?tab=settings")
+		return
+	}
+	username := strings.TrimSpace(r.FormValue("panel_username"))
+	if username == "" {
+		s.flashRedirect(w, r, "用户名不可为空。", "/?tab=settings")
+		return
+	}
+	newPass := r.FormValue("panel_password")
+	_, err = s.cfgStore.update(func(c *Config) error {
+		c.PanelUsername = username
+		c.PanelPort = newPort
+		if newPass != "" {
+			salt, hash, err := HashPassword(newPass, "")
+			if err != nil {
+				return err
+			}
+			c.PanelPasswordSalt = salt
+			c.PanelPasswordHash = hash
+		}
+		return nil
+	})
+	if err != nil {
+		s.flashRedirect(w, r, "保存失败："+err.Error(), "/?tab=settings")
+		return
+	}
+	msg := "面板设置已保存。"
+	if newPort != oldCfg.PanelPort {
+		if err := s.updateServicePort(newPort); err == nil {
+			msg = fmt.Sprintf("面板设置已保存，服务即将重启到端口 %d。", newPort)
+			s.restartServiceSoon()
+		} else {
+			msg = fmt.Sprintf("端口已写入配置（%d），请手动重启服务生效。", newPort)
+		}
+	}
+	s.flashRedirect(w, r, msg, "/?tab=settings")
+}
+
+// Hub Node Management Handlers
+func (s *Server) handleHubNodeToggle(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	field := strings.TrimSpace(r.FormValue("field"))
+	updated, err := s.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+		switch field {
+		case "enabled":
+			n.Enabled = !n.Enabled
+		case "allow_upload":
+			n.AllowUpload = !n.AllowUpload
+		case "allow_download":
+			n.AllowDownload = !n.AllowDownload
+		case "allow_ip_sources":
+			n.AllowIPSources = !n.AllowIPSources
+		}
+	})
+	if err != nil {
+		s.flashRedirect(w, r, "操作失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	switch field {
+	case "enabled":
+		if !updated.Enabled {
+			s.hub.kickNode(nodeID, "node_disabled")
+		}
+	case "allow_download":
+		if updated.AllowDownload {
+			s.hub.pushRegionListsToNode(nodeID)
+		}
+	case "allow_ip_sources":
+		s.hub.pushCatalogToNode(nodeID)
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("已更新节点 %s 的权限设置。", updated.DeviceName), "/?tab=nodes")
+}
+
+func (s *Server) handleHubNodeKick(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	s.hub.kickNode(nodeID, "kicked_by_admin")
+	s.flashRedirect(w, r, "已断开该节点连接（节点可使用凭证自动重连）。", "/?tab=nodes")
+}
+
+func (s *Server) handleHubNodeDelete(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	s.hub.kickNode(nodeID, "node_removed")
+	if err := s.hub.store.deleteNode(nodeID); err != nil {
+		s.flashRedirect(w, r, "移除失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	s.flashRedirect(w, r, "已移除节点并吊销其凭证。", "/?tab=nodes")
+}
+
+func (s *Server) handleHubNodeNote(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	note := strings.TrimSpace(r.FormValue("note"))
+	if _, err := s.hub.store.updateNode(nodeID, func(n *NodeRecord) { n.Note = note }); err != nil {
+		s.flashRedirect(w, r, "备注保存失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	s.flashRedirect(w, r, "节点备注已保存。", "/?tab=nodes")
+}
+
+// Hub Pairing Auth Handlers
+func (s *Server) handleHubAuthFixed(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	enabled := r.FormValue("fixed_enabled") == "1"
+	passcode := strings.TrimSpace(r.FormValue("fixed_passcode"))
+	if r.FormValue("action") == "generate" {
+		passcode = GenerateFixedPasscode()
+		enabled = true
+	}
+	if enabled && passcode == "" {
+		s.flashRedirect(w, r, "启用固定口令时口令不能为空。", "/?tab=auth")
+		return
+	}
+	if err := s.hub.store.saveFixedPasscode(enabled, passcode); err != nil {
+		s.flashRedirect(w, r, "保存固定口令失败："+err.Error(), "/?tab=auth")
+		return
+	}
+	s.flashRedirect(w, r, "固定口令设置已保存。", "/?tab=auth")
+}
+
+func (s *Server) handleHubTOTPGenerate(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.hub.store.startTOTPPending(); err != nil {
+		s.flashRedirect(w, r, "生成 TOTP 密钥失败："+err.Error(), "/?tab=auth")
+		return
+	}
+	s.flashRedirect(w, r, "已生成新的 Google Authenticator 二维码，请扫码并输入 6 位动态码完成绑定。", "/?tab=auth")
+}
+
+func (s *Server) handleHubTOTPConfirm(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	code := strings.TrimSpace(r.FormValue("totp_code"))
+	if err := s.hub.store.confirmTOTP(code); err != nil {
+		s.flashRedirect(w, r, "绑定失败："+err.Error(), "/?tab=auth")
+		return
+	}
+	s.flashRedirect(w, r, "Google Authenticator 轮动口令已绑定并启用！", "/?tab=auth")
+}
+
+func (s *Server) handleHubTOTPToggle(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	cur := s.hub.store.getAuth()
+	if err := s.hub.store.setTOTPEnabled(!cur.TOTPEnabled); err != nil {
+		s.flashRedirect(w, r, err.Error(), "/?tab=auth")
+		return
+	}
+	s.flashRedirect(w, r, "轮动口令开关已切换。", "/?tab=auth")
+}
+
+func (s *Server) handleHubTOTPReset(w http.ResponseWriter, r *http.Request) {
+	_ = s.hub.store.resetTOTP()
+	s.flashRedirect(w, r, "已解绑并清空轮动口令。", "/?tab=auth")
+}
+
+func (s *Server) handleHubOTPCreate(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	ttl, _ := strconv.Atoi(r.FormValue("ttl_minutes"))
+	if ttl <= 0 {
+		ttl = 10
+	}
+	otc, err := s.hub.store.createOneTimeCode(ttl)
+	if err != nil {
+		s.flashRedirect(w, r, "生成一次性口令失败："+err.Error(), "/?tab=auth")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("已生成一次性口令：%s（有效期 %d 分钟，用后即焚）", otc.Code, ttl), "/?tab=auth")
+}
+
+func (s *Server) handleHubOTPRevoke(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	_ = s.hub.store.revokeOneTimeCode(r.FormValue("otp_id"))
+	s.flashRedirect(w, r, "已作废该一次性口令。", "/?tab=auth")
+}
+
+// Hub Region Lists Handlers
+func (s *Server) handleHubListsPolicy(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	policy, err := s.hub.store.setConflictPolicy(r.FormValue("conflict_policy"))
+	if err != nil {
+		s.flashRedirect(w, r, "切换策略失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	s.hub.BroadcastAllRegionLists()
+	s.flashRedirect(w, r, "冲突策略已更新为："+conflictPolicyLabel(policy)+"，已通知所有在线节点。", "/?tab=lists")
+}
+
+func (s *Server) handleHubListsAdd(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	listType := strings.TrimSpace(r.FormValue("list_type"))
+	raw := r.FormValue("ips")
+	ips := splitValues(raw)
+	n, err := s.hub.store.manualAddIPs(regionKey, listType, ips)
+	if err != nil {
+		s.flashRedirect(w, r, "添加失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	s.hub.BroadcastRegionLists(regionKey)
+	s.flashRedirect(w, r, fmt.Sprintf("已向地区 %s 添加 %d 条记录并推送至同地区节点。", regionKey, n), "/?tab=lists")
+}
+
+func (s *Server) handleHubListsDelete(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	ip := strings.TrimSpace(r.FormValue("ip"))
+	if err := s.hub.store.manualDeleteIP(regionKey, ip); err != nil {
+		s.flashRedirect(w, r, "删除失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	s.hub.BroadcastRegionLists(regionKey)
+	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已防复活）。", regionKey, ip), "/?tab=lists")
+}
+
+func (s *Server) handleHubListsMove(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	ip := strings.TrimSpace(r.FormValue("ip"))
+	toType := strings.TrimSpace(r.FormValue("to_type"))
+	if _, err := s.hub.store.manualAddIPs(regionKey, toType, []string{ip}); err != nil {
+		s.flashRedirect(w, r, "移动失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	s.hub.BroadcastRegionLists(regionKey)
+	s.flashRedirect(w, r, fmt.Sprintf("已将 %s 移动到%s。", ip, listTypeLabel(toType)), "/?tab=lists")
+}
+
+func (s *Server) handleHubListsClear(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	listType := strings.TrimSpace(r.FormValue("list_type"))
+	if err := s.hub.store.manualClearGroup(regionKey, listType); err != nil {
+		s.flashRedirect(w, r, "清空失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	s.hub.BroadcastRegionLists(regionKey)
+	s.flashRedirect(w, r, "已清空该地区对应名单并通知在线节点。", "/?tab=lists")
+}
+
+func (s *Server) handleHubListsExport(w http.ResponseWriter, r *http.Request) {
+	regionKey := strings.TrimSpace(r.URL.Query().Get("region_key"))
+	listType := strings.TrimSpace(r.URL.Query().Get("list_type"))
+	data := s.hub.store.exportRegionLists(regionKey)
+	var lines []string
+	if listType == listTypeExempt {
+		lines = data.Exempt
+	} else {
+		listType = listTypeBlacklist
+		lines = data.Blacklist
+	}
+	fname := fmt.Sprintf("%s_%s.txt", ProfileSlug(regionKey), listType)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+	_, _ = io.WriteString(w, strings.Join(lines, "\n"))
+	if len(lines) > 0 {
+		_, _ = io.WriteString(w, "\n")
+	}
+}
