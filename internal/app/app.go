@@ -1219,6 +1219,7 @@ func (a *App) runBlacklistSpeedTest(ctx context.Context, cfg config.Config) {
 	close(results)
 
 	restored := make([]netip.Addr, 0)
+	restoredSpeeds := make(map[string]float64)
 	failed := 0
 	for item := range results {
 		if item.err != nil || item.speed <= 0 || item.speed < cfg.PostPoolSpeedTest.MinMBps {
@@ -1226,15 +1227,16 @@ func (a *App) runBlacklistSpeedTest(ctx context.Context, cfg config.Config) {
 			continue
 		}
 		restored = append(restored, item.ip)
+		restoredSpeeds[item.ip.String()] = item.speed
 	}
 	if len(restored) == 0 {
 		a.logger.Info("黑名单 IP 定时测速完成，无达标 IP", "tested", len(ips), "failed", failed)
 		return
 	}
-	a.unblacklistRestoredIPs(restored)
+	a.unblacklistRestoredIPs(restored, restoredSpeeds)
 }
 
-func (a *App) unblacklistRestoredIPs(restored []netip.Addr) {
+func (a *App) unblacklistRestoredIPs(restored []netip.Addr, restoredSpeeds map[string]float64) {
 	restoredSet := make(map[string]struct{}, len(restored))
 	for _, ip := range restored {
 		restoredSet[ip.String()] = struct{}{}
@@ -1282,7 +1284,10 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr) {
 		for _, ip := range restored {
 			moveStr = append(moveStr, ip.String())
 		}
-		a.hubClient.ReportPayload(hubproto.ListsReportPayload{MoveToForceTest: moveStr})
+		a.hubClient.ReportPayload(hubproto.ListsReportPayload{
+			MoveToForceTest: moveStr,
+			RecoveredSpeeds: restoredSpeeds,
+		})
 	}
 }
 

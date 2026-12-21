@@ -167,13 +167,13 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	_, _ = hs.registerOrUpdateNode("n2", "N2", reg, "cdn", "2.2.2.2", "v1", nil)
 
 	// Unset region is ignored.
-	k, ch, err := hs.applyNodeListsReport("n1", region.Region{}, hubproto.ListsReportPayload{AddBlacklist: []string{"1.1.1.1"}})
+	k, ch, _, err := hs.applyNodeListsReport("n1", region.Region{}, hubproto.ListsReportPayload{AddBlacklist: []string{"1.1.1.1"}})
 	if err != nil || ch || k != "" {
 		t.Fatalf("unset region should be ignored: k=%q ch=%v err=%v", k, ch, err)
 	}
 
 	// Default policy: blacklist > force_test > exempt.
-	key, changed, err := hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	key, changed, _, err := hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.1", "104.16.0.2"},
 		AddExempt:    []string{"104.16.0.3"},
 	})
@@ -181,7 +181,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 		t.Fatalf("expected changed=true, err=%v", err)
 	}
 	// N2 reports 104.16.0.1 as exempt (conflicts with blacklist) -> rejected.
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddExempt: []string{"104.16.0.1"},
 	})
 	if changed {
@@ -190,7 +190,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 
 	// Blacklist recovery -> enters force_test (NOT exempt!).
 	// Anti-ping-pong: n2 within 60m cooldown is rejected.
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		MoveToForceTest: []string{"104.16.0.1"},
 	})
 	if changed {
@@ -198,14 +198,14 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	}
 	// After 61m cooldown -> transitions to force_test.
 	cur = cur.Add(61 * time.Minute)
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		MoveToForceTest: []string{"104.16.0.1"},
 	})
 	if !changed {
 		t.Fatal("expected MoveToForceTest after cooldown to succeed")
 	}
 	// Automated AddExempt MUST NOT override force_test under blacklist_first!
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddExempt: []string{"104.16.0.1"},
 	})
 	if changed {
@@ -217,7 +217,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	}
 
 	// Cooling eviction removes from exempt cleanly.
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		EvictExempt: []string{"104.16.0.3"},
 	})
 	if !changed {
@@ -232,14 +232,14 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	if err := hs.manualDeleteIP(key, "104.16.0.2"); err != nil {
 		t.Fatal(err)
 	}
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.2"},
 		Snapshot:     true,
 	})
 	if changed {
 		t.Fatal("stale snapshot must NOT resurrect recently deleted IP")
 	}
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.2"},
 		Snapshot:     false,
 	})
@@ -252,7 +252,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	if err != nil || !locked {
 		t.Fatalf("toggle lock failed: locked=%v err=%v", locked, err)
 	}
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		MoveToForceTest: []string{"104.16.0.2"},
 		Manual:          true,
 	})
@@ -266,19 +266,19 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 
 	// Multi-node blacklist quorum = 2.
 	_, _ = hs.setListSettings(hubproto.PolicyBlacklistFirst, 2, 60)
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.18.0.9"},
 	})
 	if changed {
 		t.Fatal("quorum=2 must NOT promote on first node vote")
 	}
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.18.0.9"},
 	})
 	if changed {
 		t.Fatal("duplicate vote from same node must NOT satisfy quorum=2")
 	}
-	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.18.0.9"},
 	})
 	if !changed {
@@ -304,7 +304,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 		t.Fatalf("expected blacklist empty after clear, got %+v", expAfterClear.Blacklist)
 	}
 	cur = cur.Add(2 * time.Second)
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist:         []string{"104.16.0.2"},
 		Snapshot:             true,
 		LastBlacklistResetAt: expAfterClear.BlacklistResetAt - 10,
@@ -313,11 +313,73 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 		t.Fatal("stale pre-reset snapshot must be ignored after clear")
 	}
 	_, _ = hs.setListSettings(hubproto.PolicyBlacklistFirst, 1, 60)
-	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+	_, changed, _, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.2"},
 		Snapshot:     false,
 	})
 	if !changed {
 		t.Fatal("fresh live report after clear must succeed immediately")
+	}
+}
+
+
+func TestSpeedThresholdRecoveryGateAndMismatch(t *testing.T) {
+	hs := newHubStore(t.TempDir())
+	cur := time.Now()
+	hs.nowFn = func() time.Time { return cur }
+
+	reg := region.Region{Province: "广东省", City: "揭阳市", District: "榕城区", ISP: "联通"}
+	_, _ = hs.registerOrUpdateNode("nodeA", "FastNode", reg, "port", "1.1.1.1", "v1.1.1", nil)
+	_, _ = hs.updateNode("nodeA", func(n *NodeRecord) { n.MinMBps = 10 })
+	_, _ = hs.registerOrUpdateNode("nodeB", "SlowNode", reg, "cdn", "2.2.2.2", "v1.1.1", nil)
+	_, _ = hs.updateNode("nodeB", func(n *NodeRecord) { n.MinMBps = 2 })
+
+	mismatches := regionMinMBpsMismatches(hs.listNodes())
+	if len(mismatches) != 1 || !strings.Contains(mismatches[0], "10 MB/s") || !strings.Contains(mismatches[0], "2 MB/s") {
+		t.Fatalf("unexpected mismatch warning: %+v", mismatches)
+	}
+
+	_, _ = hs.setListSettings(hubproto.PolicyBlacklistFirst, 1, 0)
+
+	key, changed, _, err := hs.applyNodeListsReport("nodeA", reg, hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.20.0.1", "104.20.0.2"},
+		MinMBps:      10,
+	})
+	if err != nil || !changed {
+		t.Fatalf("expected blacklist success: changed=%v err=%v", changed, err)
+	}
+
+	// Node B (2 MB/s) tests 104.20.0.1 at 5.0 MB/s -> REJECTED + pushBack!
+	_, changed, pushBack, _ := hs.applyNodeListsReport("nodeB", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.20.0.1"},
+		RecoveredSpeeds: map[string]float64{"104.20.0.1": 5.0},
+	})
+	if changed || !pushBack {
+		t.Fatalf("expected 5.0 < 10.0 to be rejected with pushBack: changed=%v pushBack=%v", changed, pushBack)
+	}
+
+	// Node B tests 104.20.0.1 at 12.5 MB/s -> ACCEPTED!
+	_, changed, pushBack, _ = hs.applyNodeListsReport("nodeB", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.20.0.1"},
+		RecoveredSpeeds: map[string]float64{"104.20.0.1": 12.5},
+	})
+	if !changed || pushBack {
+		t.Fatalf("expected 12.5 >= 10.0 to succeed: changed=%v pushBack=%v", changed, pushBack)
+	}
+	if exp := hs.exportRegionLists(key); len(exp.ForceTest) != 1 || exp.ForceTest[0] != "104.20.0.1" {
+		t.Fatalf("expected 104.20.0.1 in force_test, got %+v", exp)
+	}
+
+	// When high-threshold Node A is removed, effective threshold drops to 2.0 MB/s (no deadlock!).
+	_ = hs.deleteNode("nodeA")
+	if len(regionMinMBpsMismatches(hs.listNodes())) != 0 {
+		t.Fatal("expected no mismatch warning after removing nodeA")
+	}
+	_, changed, _, _ = hs.applyNodeListsReport("nodeB", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.20.0.2"},
+		RecoveredSpeeds: map[string]float64{"104.20.0.2": 5.0},
+	})
+	if !changed {
+		t.Fatal("expected 5.0 MB/s recovery to succeed once nodeA is removed and effective threshold drops to 2.0")
 	}
 }

@@ -273,6 +273,39 @@ func TestFullWebSocketE2Ev11(t *testing.T) {
 		t.Fatal("automated exempt must NOT override force_test")
 	}
 
+	// 3b. Speed-threshold recovery gate over real WebSocket (Plan 1).
+	n1.mu.Lock()
+	n1.cfg.PostPoolSpeedTest.MinMBps = 10
+	n1.mu.Unlock()
+	n2.mu.Lock()
+	n2.cfg.PostPoolSpeedTest.MinMBps = 2
+	n2.mu.Unlock()
+	n1.client.NotifyProfileUpdate()
+	n2.client.NotifyProfileUpdate()
+	time.Sleep(80 * time.Millisecond)
+	n1.client.ReportPayload(hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.20.0.1"},
+		MinMBps:      10,
+	})
+	waitFor(t, "n2 receives 104.20.0.1 blacklist", 3*time.Second, func() bool { return n2.hasBL("104.20.0.1") })
+	// n2 tries recovery at 5.0 MB/s (< 10.0) -> rejected and stays blacklisted on both nodes!
+	n2.client.ReportPayload(hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.20.0.1"},
+		RecoveredSpeeds: map[string]float64{"104.20.0.1": 5.0},
+	})
+	time.Sleep(150 * time.Millisecond)
+	if !n1.hasBL("104.20.0.1") || !n2.hasBL("104.20.0.1") || n2.hasFT("104.20.0.1") {
+		t.Fatal("low-speed recovery (5.0 < 10.0) must be rejected and remain blacklisted")
+	}
+	// n2 retries recovery at 12.5 MB/s (>= 10.0) -> accepted!
+	n2.client.ReportPayload(hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.20.0.1"},
+		RecoveredSpeeds: map[string]float64{"104.20.0.1": 12.5},
+	})
+	waitFor(t, "104.20.0.1 moves to force_test when speed >= required_mbps", 3*time.Second, func() bool {
+		return n1.hasFT("104.20.0.1") && n2.hasFT("104.20.0.1") && !n1.hasBL("104.20.0.1")
+	})
+
 	// 4. Exempt cooling eviction removes 5.6.7.8 cleanly across both nodes.
 	n1.client.ReportPayload(hubproto.ListsReportPayload{
 		EvictExempt: []string{"5.6.7.8"},

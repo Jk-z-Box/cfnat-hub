@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,6 +64,7 @@ type NodeRecord struct {
 	ConnMode             string        `json:"conn_mode"`
 	RemoteIP             string        `json:"remote_ip"`
 	Version              string        `json:"version"`
+	MinMBps              float64       `json:"min_mbps,omitempty"`
 	Enabled              bool          `json:"enabled"`
 	AllowUpload          bool          `json:"allow_upload"`
 	AllowDownload        bool          `json:"allow_download"`
@@ -77,11 +79,12 @@ type NodeRecord struct {
 }
 
 type RegionIPEntry struct {
-	IP         string    `json:"ip"`
-	ListType   string    `json:"list_type"` // "blacklist" | "force_test" | "exempt"
-	UpdatedAt  time.Time `json:"updated_at"`
-	LastSource string    `json:"last_source,omitempty"`
-	Locked     bool      `json:"locked,omitempty"`
+	IP           string    `json:"ip"`
+	ListType     string    `json:"list_type"` // "blacklist" | "force_test" | "exempt"
+	UpdatedAt    time.Time `json:"updated_at"`
+	LastSource   string    `json:"last_source,omitempty"`
+	RequiredMBps float64   `json:"required_mbps,omitempty"`
+	Locked       bool      `json:"locked,omitempty"`
 	// Legacy v1.0.0 read compatibility only.
 	Sources []string `json:"sources,omitempty"`
 	Manual  bool     `json:"manual,omitempty"`
@@ -755,12 +758,60 @@ func (h *hubStore) enforceCIDRExclusivityLocked(g *RegionGroup, policy string) b
 	return changed
 }
 
+func (h *hubStore) maxRegionMinMBpsLocked(regionKey string) float64 {
+	maxVal := 0.0
+	for _, n := range h.nodes {
+		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == regionKey && n.MinMBps > maxVal {
+			maxVal = n.MinMBps
+		}
+	}
+	return maxVal
+}
+
+// regionMinMBpsMismatches reports human-readable warnings for regions whose enabled+uploading nodes
+// have different positive min_mbps speed thresholds.
+func regionMinMBpsMismatches(nodes []*NodeRecord) []string {
+	type info struct {
+		label string
+		vals  map[string]float64
+	}
+	byReg := make(map[string]*info)
+	for _, n := range nodes {
+		if !n.Enabled || !n.AllowUpload || !n.Region.IsSet() || n.MinMBps <= 0 {
+			continue
+		}
+		k := n.Region.Key()
+		it := byReg[k]
+		if it == nil {
+			it = &info{label: n.Region.DisplayLabel(), vals: make(map[string]float64)}
+			byReg[k] = it
+		}
+		it.vals[fmtMBps(n.MinMBps)] = n.MinMBps
+	}
+	keys := sortedKeys(byReg)
+	var out []string
+	for _, k := range keys {
+		it := byReg[k]
+		if len(it.vals) <= 1 {
+			continue
+		}
+		vs := sortedKeys(it.vals)
+		out = append(out, it.label+"："+strings.Join(vs, " / "))
+	}
+	return out
+}
+
+func fmtMBps(v float64) string {
+	return strings.TrimRight(strings.TrimRight(strconv.FormatFloat(v, 'f', 2, 64), "0"), ".") + " MB/s"
+}
+
 // applyNodeListsReport applies a node's 3-list delta/snapshot report into its region group.
-// Returns changed=true if the region's effective lists changed and should be broadcast.
-func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report hubproto.ListsReportPayload) (string, bool, error) {
+// Returns changed=true to broadcast to the whole region, or pushBack=true to re-align the sender
+// when an automated recovery was rejected by the speed-threshold gate or cooldown.
+func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report hubproto.ListsReportPayload) (string, bool, bool, error) {
 	reg = reg.Normalize()
 	if !reg.IsSet() {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	key := reg.Key()
 
@@ -788,8 +839,16 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 	if regionNodes > 0 && effQuorum > regionNodes {
 		effQuorum = regionNodes
 	}
+	reportMinMBps := report.MinMBps
+	if reportMinMBps <= 0 {
+		if n := h.nodes[nodeID]; n != nil {
+			reportMinMBps = n.MinMBps
+		}
+	}
+	maxRegMBps := h.maxRegionMinMBpsLocked(key)
 
 	changed := false
+	pushBack := false
 	votesDirty := false
 	addedBL, addedFT, addedEX := 0, 0, 0
 
@@ -849,14 +908,35 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 				continue
 			}
 			e, ok := g.Entries[ip]
-			if !ok || e.ListType != listTypeBlacklist || e.Locked {
+			if !ok || e.ListType != listTypeBlacklist {
 				continue
 			}
-			// Anti-ping-pong cooldown when another node just blacklisted it.
-			if !report.Manual && recoverCooldown > 0 && e.LastSource != nodeID && now.Sub(e.UpdatedAt) < recoverCooldown {
+			if e.Locked {
+				pushBack = true
 				continue
+			}
+			if !report.Manual && e.LastSource != nodeID {
+				// Anti-ping-pong cooldown when another node just blacklisted it.
+				if recoverCooldown > 0 && now.Sub(e.UpdatedAt) < recoverCooldown {
+					pushBack = true
+					continue
+				}
+				// Speed-threshold recovery gate (Plan 1):
+				// A lower-threshold node cannot unblock a higher-threshold node's blacklist
+				// unless the measured speed meets effective required_mbps.
+				if e.RequiredMBps > 0 {
+					effReq := e.RequiredMBps
+					if maxRegMBps > 0 && maxRegMBps < effReq {
+						effReq = maxRegMBps
+					}
+					if speed, hasSpeed := report.RecoveredSpeeds[ip]; hasSpeed && speed > 0 && speed < effReq {
+						pushBack = true
+						continue
+					}
+				}
 			}
 			e.ListType = listTypeForceTest
+			e.RequiredMBps = 0
 			e.UpdatedAt = now
 			e.LastSource = nodeID
 			delete(g.BlacklistVotes, ip)
@@ -878,6 +958,10 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 				continue
 			}
 			if ok && e.ListType == listTypeBlacklist {
+				if reportMinMBps > e.RequiredMBps {
+					e.RequiredMBps = reportMinMBps
+					votesDirty = true
+				}
 				continue
 			}
 			if ok && e.ListType == listTypeExempt && policy == hubproto.PolicyExemptFirst && !report.Manual {
@@ -892,11 +976,16 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 					continue
 				}
 			}
+			reqMBps := reportMinMBps
+			if ok && e.RequiredMBps > reqMBps && !report.Manual {
+				reqMBps = e.RequiredMBps
+			}
 			g.Entries[ip] = &RegionIPEntry{
-				IP:         ip,
-				ListType:   listTypeBlacklist,
-				UpdatedAt:  now,
-				LastSource: nodeID,
+				IP:           ip,
+				ListType:     listTypeBlacklist,
+				UpdatedAt:    now,
+				LastSource:   nodeID,
+				RequiredMBps: reqMBps,
 			}
 			delete(g.BlacklistVotes, ip)
 			delete(g.RecentDeletes, ip)
@@ -991,14 +1080,14 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 		g.Version++
 		g.UpdatedAt = now
 		if err := h.saveRegionsLocked(); err != nil {
-			return key, false, err
+			return key, false, pushBack, err
 		}
-		return key, true, nil
+		return key, true, false, nil
 	}
 	if votesDirty {
 		_ = h.saveRegionsLocked()
 	}
-	return key, false, nil
+	return key, false, pushBack, nil
 }
 
 // manualAddIPs adds/moves IPs from admin panel (unlocked by default so future lifecycle updates work).

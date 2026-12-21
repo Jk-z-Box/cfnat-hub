@@ -404,6 +404,9 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		h.store.recordAuthSuccess(remoteIP)
 		node, err = h.store.registerOrUpdateNode(authReq.NodeID, authReq.DeviceName, authReq.Region, authReq.ConnMode, remoteIP, authReq.Version, authReq.SubscribedProfiles)
+		if err == nil && authReq.MinMBps > 0 {
+			node, _ = h.store.updateNode(node.NodeID, func(n *NodeRecord) { n.MinMBps = authReq.MinMBps })
+		}
 		if err != nil {
 			sendAuthErrorAndClose(conn, hubproto.ErrBadRequest, "节点注册失败")
 			return
@@ -436,6 +439,9 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			n.ConnMode = authReq.ConnMode
 			n.RemoteIP = remoteIP
 			n.Version = authReq.Version
+			if authReq.MinMBps > 0 {
+				n.MinMBps = authReq.MinMBps
+			}
 			n.SubscribedProfiles = dedupStrings(authReq.SubscribedProfiles)
 			n.LastSeenAt = h.store.now()
 		})
@@ -529,6 +535,9 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 					n.DeviceName = strings.TrimSpace(upd.DeviceName)
 				}
 				n.Region = newReg
+				if upd.MinMBps > 0 {
+					n.MinMBps = upd.MinMBps
+				}
 				n.SubscribedProfiles = dedupStrings(upd.SubscribedProfiles)
 				n.LastSeenAt = h.store.now()
 			})
@@ -552,9 +561,13 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			regKey, changed, err := h.store.applyNodeListsReport(curNode.NodeID, curNode.Region, rep)
-			if err == nil && changed && regKey != "" {
-				h.BroadcastRegionLists(regKey)
+			regKey, changed, pushBack, err := h.store.applyNodeListsReport(curNode.NodeID, curNode.Region, rep)
+			if err == nil && regKey != "" {
+				if changed {
+					h.BroadcastRegionLists(regKey)
+				} else if pushBack && curNode.AllowDownload {
+					client.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(regKey))
+				}
 			}
 
 		case hubproto.TypeIPSourcesRequest:

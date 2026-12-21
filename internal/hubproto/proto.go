@@ -214,6 +214,7 @@ type AuthPayload struct {
 	Region               region.Region `json:"region"`
 	ConnMode             string        `json:"conn_mode"` // "port" | "cdn"
 	Version              string        `json:"version,omitempty"`
+	MinMBps              float64       `json:"min_mbps,omitempty"`
 	AuthHMAC             string        `json:"auth_hmac"`
 	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
 	LastRegionKey        string        `json:"last_region_key,omitempty"`
@@ -225,6 +226,7 @@ type AuthPayload struct {
 type ProfileUpdatePayload struct {
 	DeviceName           string        `json:"device_name"`
 	Region               region.Region `json:"region"`
+	MinMBps              float64       `json:"min_mbps,omitempty"`
 	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
 	LastRegionKey        string        `json:"last_region_key,omitempty"`
 	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`
@@ -239,9 +241,11 @@ type ListsReportPayload struct {
 	RemoveForceTest      []string `json:"remove_force_test,omitempty"`
 	AddExempt            []string `json:"add_exempt,omitempty"`
 	RemoveExempt         []string `json:"remove_exempt,omitempty"`
-	MoveToForceTest      []string `json:"move_to_force_test,omitempty"`
-	EvictExempt          []string `json:"evict_exempt,omitempty"`
-	Manual               bool     `json:"manual,omitempty"`
+	MoveToForceTest      []string           `json:"move_to_force_test,omitempty"`
+	RecoveredSpeeds      map[string]float64 `json:"recovered_speeds,omitempty"`
+	EvictExempt          []string           `json:"evict_exempt,omitempty"`
+	MinMBps              float64            `json:"min_mbps,omitempty"`
+	Manual               bool               `json:"manual,omitempty"`
 	Snapshot             bool     `json:"snapshot,omitempty"`
 	LastBlacklistResetAt int64    `json:"last_blacklist_reset_at,omitempty"`
 	LastForceTestResetAt int64    `json:"last_force_test_reset_at,omitempty"`

@@ -477,7 +477,8 @@ func (c *Client) sendEnvelope(msgType string, payload any) bool {
 
 // ReportPayload sends a full 3-list report payload, persisting it to disk if offline.
 func (c *Client) ReportPayload(rep hubproto.ListsReportPayload) {
-	cfg := c.cb.GetConfig().NodeHub
+	fullCfg := c.cb.GetConfig()
+	cfg := fullCfg.NodeHub
 	if !cfg.Enabled || !cfg.Region.IsSet() || !syncListsEnabled(cfg) {
 		return
 	}
@@ -486,6 +487,9 @@ func (c *Client) ReportPayload(rep hubproto.ListsReportPayload) {
 		len(rep.AddExempt) == 0 && len(rep.RemoveExempt) == 0 &&
 		len(rep.MoveToForceTest) == 0 && len(rep.EvictExempt) == 0 {
 		return
+	}
+	if rep.MinMBps <= 0 {
+		rep.MinMBps = fullCfg.PostPoolSpeedTest.MinMBps
 	}
 	st := c.GetSyncState()
 	rep.LastBlacklistResetAt = st.BlacklistResetAt
@@ -515,7 +519,8 @@ func (c *Client) ReportLists(addBL, remBL, addEX, remEX []string, snapshot bool)
 
 // NotifyProfileUpdate immediately notifies the server of updated device name, region, or subscribed IP sources.
 func (c *Client) NotifyProfileUpdate() {
-	cfg := c.cb.GetConfig().NodeHub
+	fullCfg := c.cb.GetConfig()
+	cfg := fullCfg.NodeHub
 	if !cfg.Enabled {
 		return
 	}
@@ -523,6 +528,7 @@ func (c *Client) NotifyProfileUpdate() {
 	c.sendEnvelope(hubproto.TypeProfileUpdate, hubproto.ProfileUpdatePayload{
 		DeviceName:           cfg.DeviceName,
 		Region:               cfg.Region.Normalize(),
+		MinMBps:              fullCfg.PostPoolSpeedTest.MinMBps,
 		SubscribedProfiles:   cfg.SelectedProfiles,
 		LastRegionKey:        st.LastRegionKey,
 		LastBlacklistResetAt: st.BlacklistResetAt,
@@ -781,6 +787,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		Region:               cfg.Region.Normalize(),
 		ConnMode:             cfg.ConnectionMode,
 		Version:              c.version,
+		MinMBps:              c.cb.GetConfig().PostPoolSpeedTest.MinMBps,
 		AuthHMAC:             hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
 		SubscribedProfiles:   cfg.SelectedProfiles,
 		LastRegionKey:        syncSt.LastRegionKey,

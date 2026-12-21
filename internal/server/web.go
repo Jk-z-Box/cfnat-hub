@@ -424,6 +424,9 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 	b.WriteString(`<section>
   <h2>已对接节点管理</h2>
   <p class="hint">禁用或移除节点会立即断开 WebSocket 长连接并阻止其重连；可按节点单独控制「上报」「下发」「获取 IP 源」权限。</p>`)
+	if mismatches := regionMinMBpsMismatches(nodes); len(mismatches) > 0 {
+		b.WriteString(`<div style="margin:10px 0;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:13px;color:#92400e;"><strong>检测到同地区节点测速门槛不一致：</strong>` + esc(strings.Join(mismatches, "；")) + `。管理端已自动启用「恢复速度门槛校验」防止乒乓拉锯；仍建议同地区统一门槛，或仅开启 1 台主节点的黑名单定时重测以节省流量。</div>`)
+	}
 	if len(nodes) == 0 {
 		b.WriteString(`<p class="small" style="padding:18px 0;">暂无已对接节点。请先在“对接口令”中启用口令，然后在节点端 Web 界面发起对接。</p></section>`)
 		return
@@ -449,9 +452,13 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if len(n.SubscribedProfiles) > 0 {
 			subs = strings.Join(n.SubscribedProfiles, ", ")
 		}
+		minMBpsText := "-"
+		if n.MinMBps > 0 {
+			minMBpsText = fmtMBps(n.MinMBps)
+		}
 		b.WriteString(`<tr>
       <td>` + statusBadge + `</td>
-      <td><strong>` + esc(n.DeviceName) + `</strong><div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · v") + `</div></td>
+      <td><strong>` + esc(n.DeviceName) + `</strong><div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · v") + ` · 门槛 ` + esc(minMBpsText) + `</div></td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +
@@ -583,6 +590,10 @@ func renderIPItem(regionKey, curType string, e *RegionIPEntry) string {
 		lockLabel = "解锁"
 		lockCls = "sec sm"
 	}
+	reqBadge := ""
+	if curType == listTypeBlacklist && e.RequiredMBps > 0 {
+		reqBadge = ` <span class="badge warn">≥` + esc(fmtMBps(e.RequiredMBps)) + `</span>`
+	}
 	var moveBtns strings.Builder
 	targets := []struct{ t, l string }{
 		{listTypeBlacklist, "→黑"},
@@ -597,7 +608,7 @@ func renderIPItem(regionKey, curType string, e *RegionIPEntry) string {
 	}
 	return `<div class="ip-item" style="flex-direction:column;align-items:stretch;gap:4px;">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-    <div>` + lockBadge + `<code>` + esc(e.IP) + `</code> <span class="small">` + esc(src) + ` · ` + esc(fmtTime(e.UpdatedAt)) + `</span></div>
+    <div>` + lockBadge + `<code>` + esc(e.IP) + `</code>` + reqBadge + ` <span class="small">` + esc(src) + ` · ` + esc(fmtTime(e.UpdatedAt)) + `</span></div>
   </div>
   <div style="display:flex;gap:4px;flex-wrap:wrap;">
     <form method="post" action="/hub/lists/lock" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><button class="` + lockCls + `" type="submit">` + lockLabel + `</button></form>

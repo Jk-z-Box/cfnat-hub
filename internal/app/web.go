@@ -482,6 +482,7 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 	oldBL := append([]string(nil), w.app.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ExemptList...)
+	oldMinMBps := w.app.cfg.PostPoolSpeedTest.MinMBps
 	w.app.mu.Unlock()
 	for key, value := range updates {
 		if key != "ip_blacklist" && key != "post_pool_speed_test_exempt_list" && key != "post_pool_speed_test_force_test_list" && (strings.TrimSpace(value) == "" || value == "ms" || value == "s" || value == "m" || value == "h") {
@@ -498,6 +499,9 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 		w.app.scanner = scanner.New(cfg, w.app.logger)
 		w.app.mu.Unlock()
 		if w.app.hubClient != nil {
+			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps {
+				w.app.hubClient.NotifyProfileUpdate()
+			}
 			addBL, remBL := diffStringSlices(oldBL, cfg.IPBlacklist)
 			addFT, remFT := diffStringSlices(oldFT, cfg.PostPoolSpeedTest.ForceTestList)
 			addEX, remEX := diffStringSlices(oldEX, cfg.PostPoolSpeedTest.ExemptList)
