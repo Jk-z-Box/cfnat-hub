@@ -14,8 +14,9 @@ if [[ -f /etc/openwrt_release ]]; then
 else
   systemctl disable --now cfnat 2>/dev/null || true
   systemctl disable --now cfnat-web-restart.path 2>/dev/null || true
+  systemctl disable --now cfnat-hub-update.path 2>/dev/null || true
   systemctl disable --now cfnat-update.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/cfnat.service /etc/systemd/system/cfnat-web-restart.service /etc/systemd/system/cfnat-web-restart.path /etc/systemd/system/cfnat-update.service /etc/systemd/system/cfnat-update.timer
+  rm -f /etc/systemd/system/cfnat.service /etc/systemd/system/cfnat-web-restart.service /etc/systemd/system/cfnat-web-restart.path /etc/systemd/system/cfnat-hub-update.service /etc/systemd/system/cfnat-hub-update.path /etc/systemd/system/cfnat-update.service /etc/systemd/system/cfnat-update.timer
   systemctl daemon-reload 2>/dev/null || true
 fi
 rm -f /usr/local/bin/cfnat /usr/local/bin/cfnatctl

@@ -25,6 +25,9 @@ type Options struct {
 	TLSCertFile   string
 	TLSKeyFile    string
 	ShodanBaseURL string // defaults to https://api.shodan.io
+	UpdateRepo    string // defaults to Jk-z-Box/cfnat-hub
+	GitHubAPIBase string // defaults to https://api.github.com
+	GitHubRawBase string // defaults to https://raw.githubusercontent.com
 	DisableSched  bool
 	Version       string
 }
@@ -39,6 +42,7 @@ type Server struct {
 	cfgStore *configStore
 	sessions *sessionStore
 	hub      *wsHub
+	ota      *otaManager
 
 	statusMu sync.Mutex
 	fetchMu  sync.Mutex
@@ -85,6 +89,7 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.hub = newWSHub(s, s.dataDir)
+	s.ota = newOTAManager(s)
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 	if !opts.DisableSched {
@@ -199,6 +204,15 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/lists/lock", s.requireAuth(s.handleHubListsLock))
 	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.handleHubListsClear))
 	m.HandleFunc("/hub/lists/export", s.requireAuth(s.handleHubListsExport))
+
+	// OTA release relay & server self-update.
+	m.HandleFunc("/api/node/release", s.handleNodeReleaseDownload)
+	m.HandleFunc("/hub/ota/check", s.requireAuth(s.handleHubOTACheck))
+	m.HandleFunc("/hub/ota/push", s.requireAuth(s.handleHubOTAPush))
+	m.HandleFunc("/hub/ota/upload", s.requireAuth(s.handleHubOTAUpload))
+	m.HandleFunc("/hub/ota/custom/delete", s.requireAuth(s.handleHubOTACustomDelete))
+	m.HandleFunc("/panel/check_update", s.requireAuth(s.handlePanelCheckUpdate))
+	m.HandleFunc("/panel/self_update", s.requireAuth(s.handlePanelSelfUpdate))
 }
 
 func (s *Server) isAuthed(r *http.Request) bool {

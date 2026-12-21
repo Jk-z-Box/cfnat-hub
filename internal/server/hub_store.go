@@ -64,7 +64,15 @@ type NodeRecord struct {
 	ConnMode             string        `json:"conn_mode"`
 	RemoteIP             string        `json:"remote_ip"`
 	Version              string        `json:"version"`
+	Arch                 string        `json:"arch,omitempty"`
+	InitSystem           string        `json:"init_system,omitempty"`
+	OTAReady             bool          `json:"ota_ready,omitempty"`
 	MinMBps              float64       `json:"min_mbps,omitempty"`
+	UpdateTaskID         string        `json:"update_task_id,omitempty"`
+	UpdateTargetVersion  string        `json:"update_target_version,omitempty"`
+	UpdateStage          string        `json:"update_stage,omitempty"`
+	UpdateMessage        string        `json:"update_message,omitempty"`
+	UpdateUpdatedAt      time.Time     `json:"update_updated_at,omitempty"`
 	Enabled              bool          `json:"enabled"`
 	AllowUpload          bool          `json:"allow_upload"`
 	AllowDownload        bool          `json:"allow_download"`

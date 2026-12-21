@@ -17,6 +17,8 @@ SERVICE_FILE="/etc/systemd/system/cfnat.service"
 OPENWRT_SERVICE_FILE="/etc/init.d/cfnat"
 WEB_RESTART_SERVICE_FILE="/etc/systemd/system/cfnat-web-restart.service"
 WEB_RESTART_PATH_FILE="/etc/systemd/system/cfnat-web-restart.path"
+HUB_UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-hub-update.service"
+HUB_UPDATE_PATH_FILE="/etc/systemd/system/cfnat-hub-update.path"
 UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-update.service"
 UPDATE_TIMER_FILE="/etc/systemd/system/cfnat-update.timer"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -625,6 +627,27 @@ Unit=cfnat-web-restart.service
 WantedBy=multi-user.target
 EOF
 
+cat > "${HUB_UPDATE_SERVICE_FILE}" <<'EOF'
+[Unit]
+Description=Apply cfnat-hub remote OTA update safely with rollback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cfnat/apply-update.sh
+EOF
+
+cat > "${HUB_UPDATE_PATH_FILE}" <<'EOF'
+[Unit]
+Description=Watch cfnat-hub remote OTA update request
+
+[Path]
+PathExists=/var/lib/cfnat/update-request
+Unit=cfnat-hub-update.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat > "${UPDATE_SERVICE_FILE}" <<'EOF'
 [Unit]
 Description=cfnat-linux background updater
@@ -653,6 +676,7 @@ fi
 
 install -d -o root -g root -m 0755 /usr/local/lib/cfnat
 install -m 0755 "${PROJECT_DIR}/scripts/cfnatctl.sh" /usr/local/bin/cfnatctl
+install -m 0755 "${PROJECT_DIR}/scripts/apply-update.sh" /usr/local/lib/cfnat/apply-update.sh
 install -m 0755 "${PROJECT_DIR}/scripts/uninstall.sh" /usr/local/lib/cfnat/uninstall.sh
 if [[ "${INIT_SYSTEM}" == "openwrt" ]]; then
   ln -sf /usr/local/bin/cfnat /usr/bin/cfnat
@@ -676,6 +700,7 @@ else
   systemctl daemon-reload
   systemctl enable cfnat
   systemctl enable --now cfnat-web-restart.path
+  systemctl enable --now cfnat-hub-update.path
   systemctl enable --now cfnat-update.timer
   systemctl restart cfnat
 fi

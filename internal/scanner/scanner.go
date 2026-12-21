@@ -714,9 +714,13 @@ func (s *Scanner) effectiveIPSources() []string {
 }
 
 func (s *Scanner) readPrefixes(ctx context.Context) ([]netip.Prefix, error) {
+	sources := s.effectiveIPSources()
+	if len(sources) == 0 {
+		return nil, errors.New("未配置任何本地或管理端 IP 源")
+	}
 	var prefixes []netip.Prefix
 	seen := make(map[netip.Prefix]struct{})
-	for _, source := range s.effectiveIPSources() {
+	for _, source := range sources {
 		data, err := s.readSource(ctx, source)
 		if err != nil {
 			s.logger.Warn("IP 来源读取失败", "source", source, "error", err)

@@ -24,6 +24,8 @@ SERVICE_FILE="/etc/systemd/system/cfnat.service"
 OPENWRT_SERVICE_FILE="/etc/init.d/cfnat"
 WEB_RESTART_SERVICE_FILE="/etc/systemd/system/cfnat-web-restart.service"
 WEB_RESTART_PATH_FILE="/etc/systemd/system/cfnat-web-restart.path"
+HUB_UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-hub-update.service"
+HUB_UPDATE_PATH_FILE="/etc/systemd/system/cfnat-hub-update.path"
 
 die() { echo "错误: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
@@ -99,11 +101,12 @@ curl -fsSL --retry 3 "${BASE_URL}/dist/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
 (cd "${TMP_DIR}" && grep "  ${BIN_NAME}$" SHA256SUMS | sha256sum -c -) || die "SHA256 校验失败"
 
 curl -fsSL --retry 3 "${BASE_URL}/scripts/cfnatctl.sh" -o "${TMP_DIR}/cfnatctl.sh"
+curl -fsSL --retry 3 "${BASE_URL}/scripts/apply-update.sh" -o "${TMP_DIR}/apply-update.sh"
 curl -fsSL --retry 3 "${BASE_URL}/scripts/uninstall.sh" -o "${TMP_DIR}/uninstall.sh"
 
-install -d -m 0755 /usr/local/bin
+install -d -m 0755 /usr/local/bin /usr/local/lib/cfnat
 install -d -o root -g "${RUN_GROUP}" -m 0750 "${CONFIG_DIR}"
-install -d -o "${RUN_USER}" -g "${RUN_GROUP}" -m 0750 "${STATE_DIR}" "${STATE_DIR}/backups" "${STATE_DIR}/ip-cache" "${STATE_DIR}/hub-sources"
+install -d -o "${RUN_USER}" -g "${RUN_GROUP}" -m 0750 "${STATE_DIR}" "${STATE_DIR}/backups" "${STATE_DIR}/ip-cache" "${STATE_DIR}/hub-sources" "${STATE_DIR}/update-staging"
 
 EXISTING=0
 if [[ -f "${CONFIG_PATH}" ]]; then
@@ -122,6 +125,7 @@ fi
 
 install -m 0755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_BIN}"
 install -m 0755 "${TMP_DIR}/cfnatctl.sh" /usr/local/bin/cfnatctl
+install -m 0755 "${TMP_DIR}/apply-update.sh" /usr/local/lib/cfnat/apply-update.sh
 install -m 0755 "${TMP_DIR}/uninstall.sh" "${STATE_DIR}/uninstall.sh"
 
 if [[ "${EXISTING}" -eq 1 ]]; then
@@ -313,10 +317,31 @@ PathExists=${STATE_DIR}/restart-request
 WantedBy=multi-user.target
 EOF
 
+  cat > "${HUB_UPDATE_SERVICE_FILE}" <<EOF
+[Unit]
+Description=Apply cfnat-hub remote OTA update safely with rollback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/cfnat/apply-update.sh
+EOF
+
+  cat > "${HUB_UPDATE_PATH_FILE}" <<EOF
+[Unit]
+Description=Watch cfnat-hub remote OTA update request
+
+[Path]
+PathExists=${STATE_DIR}/update-request
+Unit=cfnat-hub-update.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   systemctl daemon-reload
-  systemctl enable cfnat.service cfnat-web-restart.path >/dev/null 2>&1 || true
+  systemctl enable cfnat.service cfnat-web-restart.path cfnat-hub-update.path >/dev/null 2>&1 || true
   systemctl restart cfnat.service
-  systemctl restart cfnat-web-restart.path >/dev/null 2>&1 || true
+  systemctl restart cfnat-web-restart.path cfnat-hub-update.path >/dev/null 2>&1 || true
 else
   cat > "${OPENWRT_SERVICE_FILE}" <<'EOF'
 #!/bin/sh /etc/rc.common

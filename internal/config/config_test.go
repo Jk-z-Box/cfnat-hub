@@ -623,3 +623,21 @@ func TestMigrateV26ToV27NodeHub(t *testing.T) {
 		t.Fatalf("unexpected node_hub defaults: %+v", cfg.NodeHub)
 	}
 }
+
+func TestAllowEmptyIPSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data, _ := json.Marshal(Defaults())
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "ip_sources", ""); err != nil {
+		t.Fatalf("expected clearing ip_sources to succeed, got %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("expected loading config with empty ip_sources to succeed, got %v", err)
+	}
+	if len(cfg.IPSources) != 0 {
+		t.Fatalf("expected empty ip_sources, got %v", cfg.IPSources)
+	}
+}

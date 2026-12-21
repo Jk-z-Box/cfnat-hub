@@ -1,0 +1,184 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/region"
+)
+
+func testFakeELF(size int) []byte {
+	if size < 2048 {
+		size = 2048
+	}
+	b := bytes.Repeat([]byte{0x90}, size)
+	copy(b[:4], []byte{0x7f, 'E', 'L', 'F'})
+	return b
+}
+
+func testSHA(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestOTAReleaseCacheAndSignedDownload(t *testing.T) {
+	nodeBin := testFakeELF(4096)
+	nodeSHA := testSHA(nodeBin)
+	sums := fmt.Sprintf("%s  cfnat-linux-amd64\n", nodeSHA)
+
+	var binHits atomic.Int32
+	var mockGH *httptest.Server
+	mockGH = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Jk-z-Box/cfnat-hub/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{
+					TagName: "v1.2.0",
+					Assets: []ghAsset{
+						{Name: "cfnat-linux-amd64", BrowserDownloadURL: mockGH.URL + "/dl/cfnat-linux-amd64", Size: int64(len(nodeBin))},
+						{Name: "SHA256SUMS", BrowserDownloadURL: mockGH.URL + "/dl/SHA256SUMS", Size: int64(len(sums))},
+					},
+				},
+			})
+		case "/dl/cfnat-linux-amd64":
+			binHits.Add(1)
+			_, _ = w.Write(nodeBin)
+		case "/dl/SHA256SUMS":
+			_, _ = w.Write([]byte(sums))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	srv, err := New(Options{
+		DataDir:       t.TempDir(),
+		DisableSched:  true,
+		Version:       "v1.1.1",
+		GitHubAPIBase: mockGH.URL,
+		GitHubRawBase: mockGH.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Ensure cache hits GitHub only once across repeated calls.
+	for i := 0; i < 2; i++ {
+		tag, _, sha, sz, err := srv.ota.EnsureNodeRelease(context.Background(), "v1.2.0", "amd64")
+		if err != nil {
+			t.Fatalf("EnsureNodeRelease failed: %v", err)
+		}
+		if tag != "v1.2.0" || sha != nodeSHA || sz != int64(len(nodeBin)) {
+			t.Fatalf("unexpected release meta: tag=%s sha=%s sz=%d", tag, sha, sz)
+		}
+	}
+	if binHits.Load() != 1 {
+		t.Fatalf("expected binary cached after 1 fetch, got %d hits", binHits.Load())
+	}
+
+	// Register an enabled node for HMAC download auth testing.
+	rec, err := srv.hub.store.registerOrUpdateNode("n1", "node-1", region.Region{Province: "广东省"}, "port", "127.0.0.1", "v1.1.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sig := hubproto.ComputeDownloadSig(rec.Token, rec.NodeID, ts, "v1.2.0", "amd64")
+
+	// Valid request succeeds.
+	req := httptest.NewRequest(http.MethodGet, "/api/node/release?source=hub_proxy&version=v1.2.0&arch=amd64", nil)
+	req.Header.Set("X-Node-ID", rec.NodeID)
+	req.Header.Set("X-Node-Timestamp", ts)
+	req.Header.Set("X-Node-Signature", sig)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	body, _ := io.ReadAll(rr.Body)
+	if !bytes.Equal(body, nodeBin) {
+		t.Fatal("downloaded body mismatch")
+	}
+
+	// Bad signature rejected.
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/node/release?source=hub_proxy&version=v1.2.0&arch=amd64", nil)
+	reqBad.Header.Set("X-Node-ID", rec.NodeID)
+	reqBad.Header.Set("X-Node-Timestamp", ts)
+	reqBad.Header.Set("X-Node-Signature", "deadbeef")
+	rrBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrBad, reqBad)
+	if rrBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad sig, got %d", rrBad.Code)
+	}
+
+	// Expired timestamp rejected.
+	oldTS := strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)
+	oldSig := hubproto.ComputeDownloadSig(rec.Token, rec.NodeID, oldTS, "v1.2.0", "amd64")
+	reqExp := httptest.NewRequest(http.MethodGet, "/api/node/release?source=hub_proxy&version=v1.2.0&arch=amd64", nil)
+	reqExp.Header.Set("X-Node-ID", rec.NodeID)
+	reqExp.Header.Set("X-Node-Timestamp", oldTS)
+	reqExp.Header.Set("X-Node-Signature", oldSig)
+	rrExp := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrExp, reqExp)
+	if rrExp.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for expired ts, got %d", rrExp.Code)
+	}
+
+	// Disabled node rejected.
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) { n.Enabled = false })
+	reqDis := httptest.NewRequest(http.MethodGet, "/api/node/release?source=hub_proxy&version=v1.2.0&arch=amd64", nil)
+	reqDis.Header.Set("X-Node-ID", rec.NodeID)
+	reqDis.Header.Set("X-Node-Timestamp", ts)
+	reqDis.Header.Set("X-Node-Signature", sig)
+	rrDis := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrDis, reqDis)
+	if rrDis.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disabled node, got %d", rrDis.Code)
+	}
+}
+
+func TestCustomPackageUploadValidationAndLifecycle(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.2.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Reject non-ELF upload.
+	if _, err := srv.ota.SaveCustomPackage("v1.2.1-test", "amd64", "bad.bin", "note", bytes.NewReader(bytes.Repeat([]byte("X"), 2048))); err == nil {
+		t.Fatal("expected non-ELF upload to fail")
+	}
+
+	// Accept valid ELF upload.
+	bin := testFakeELF(3072)
+	pkg, err := srv.ota.SaveCustomPackage("v1.2.1-test", "amd64", "cfnat-linux-amd64", "canary", bytes.NewReader(bin))
+	if err != nil {
+		t.Fatalf("SaveCustomPackage failed: %v", err)
+	}
+	if pkg.SHA256 != testSHA(bin) || pkg.Size != int64(len(bin)) {
+		t.Fatalf("unexpected custom package metadata: %+v", pkg)
+	}
+	list := srv.ota.ListCustomPackages()
+	if len(list) != 1 || list[0].Tag != "v1.2.1-test" {
+		t.Fatalf("unexpected custom package list: %+v", list)
+	}
+	if err := srv.ota.DeleteCustomPackage("v1.2.1-test", "amd64"); err != nil {
+		t.Fatalf("DeleteCustomPackage failed: %v", err)
+	}
+	if len(srv.ota.ListCustomPackages()) != 0 {
+		t.Fatal("expected empty custom package list after deletion")
+	}
+}

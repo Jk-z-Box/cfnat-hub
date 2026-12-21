@@ -1205,9 +1205,6 @@ func (c *Config) Validate() error {
 	if c.IPVersion != 4 && c.IPVersion != 6 {
 		return errors.New("ip_version 只能是 4 或 6")
 	}
-	if len(c.IPSources) == 0 {
-		return errors.New("ip_sources 至少需要一个来源")
-	}
 	for _, item := range c.IPBlacklist {
 		if _, err := netipOrPrefix(item); err != nil {
 			return fmt.Errorf("ip_blacklist 包含无效 IP 或 CIDR: %q", item)

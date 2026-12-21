@@ -17,6 +17,7 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/nodeota"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
 	"github.com/gorilla/websocket"
 )
@@ -81,6 +82,12 @@ type Status struct {
 	AvailableProfiles    []hubproto.ProfileSummary `json:"available_profiles"`
 	SelectedProfiles     []string                  `json:"selected_profiles"`
 	CachedProfiles       map[string]int            `json:"cached_profiles,omitempty"`
+	Arch                 string                    `json:"arch,omitempty"`
+	InitSystem           string                    `json:"init_system,omitempty"`
+	OTAReady             bool                      `json:"ota_ready"`
+	UpdateStage          string                    `json:"update_stage,omitempty"`
+	UpdateTargetVersion  string                    `json:"update_target_version,omitempty"`
+	UpdateMessage        string                    `json:"update_message,omitempty"`
 }
 
 // Callbacks connects hubclient to the node App.
@@ -90,6 +97,8 @@ type Callbacks struct {
 	GetLocalLists  func() (blacklist, forceTest, exempt []string)
 	ApplySyncLists func(syncPayload hubproto.RegionListsSyncPayload) error
 	OnIPSources    func(updatedProfiles []string)
+	OnNodeUpdate   func(ctx context.Context, req hubproto.NodeUpdatePayload)
+	GetRuntimeInfo func() nodeota.RuntimeInfo
 }
 
 // Client manages the persistent WebSocket connection from a node to the management server.
@@ -98,27 +107,30 @@ type Client struct {
 	version string
 	cb      Callbacks
 
-	mu          sync.Mutex
-	conn        *websocket.Conn
-	connSend    chan []byte
-	stopConn    chan struct{}
-	connected   bool
-	state       string
-	lastError   string
-	lastSyncAt  string
-	policy          string
-	blacklistQuorum int
-	nodeInfo        hubproto.NodeInfo
-	profiles    []hubproto.ProfileSummary
-	pendingReps []hubproto.ListsReportPayload
-	syncState   SyncState
-	loopWake    chan struct{}
-	stopAll     chan struct{}
-	started     bool
-	pairMode    bool
-	pairCode    string
-	pairResult  chan error
-	lastDialURL string
+	mu                  sync.Mutex
+	conn                *websocket.Conn
+	connSend            chan []byte
+	stopConn            chan struct{}
+	connected           bool
+	state               string
+	lastError           string
+	lastSyncAt          string
+	policy              string
+	blacklistQuorum     int
+	nodeInfo            hubproto.NodeInfo
+	profiles            []hubproto.ProfileSummary
+	pendingReps         []hubproto.ListsReportPayload
+	syncState           SyncState
+	loopWake            chan struct{}
+	stopAll             chan struct{}
+	started             bool
+	pairMode            bool
+	pairCode            string
+	pairResult          chan error
+	lastDialURL         string
+	updateStage         string
+	updateTargetVersion string
+	updateMessage       string
 }
 
 func New(logger *slog.Logger, version string, cb Callbacks) *Client {
@@ -341,9 +353,17 @@ func (c *Client) Pair(ctx context.Context, passcode string) error {
 	}
 }
 
+func (c *Client) runtimeInfo() nodeota.RuntimeInfo {
+	if c.cb.GetRuntimeInfo != nil {
+		return c.cb.GetRuntimeInfo()
+	}
+	return nodeota.DetectRuntime()
+}
+
 // Status returns a snapshot of the hub client status.
 func (c *Client) Status() Status {
 	cfg := c.cb.GetConfig().NodeHub
+	rt := c.runtimeInfo()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	profiles := make([]hubproto.ProfileSummary, len(c.profiles))
@@ -376,7 +396,26 @@ func (c *Client) Status() Status {
 		AvailableProfiles:    profiles,
 		SelectedProfiles:     append([]string(nil), cfg.SelectedProfiles...),
 		CachedProfiles:       cached,
+		Arch:                 rt.Arch,
+		InitSystem:           rt.InitSystem,
+		OTAReady:             rt.OTAReady,
+		UpdateStage:          c.updateStage,
+		UpdateTargetVersion:  c.updateTargetVersion,
+		UpdateMessage:        c.updateMessage,
 	}
+}
+
+// ReportUpdateStatus sends OTA progress to the management server and caches it locally for Web UI.
+func (c *Client) ReportUpdateStatus(st hubproto.NodeUpdateStatusPayload) {
+	c.mu.Lock()
+	c.updateStage = st.Stage
+	c.updateTargetVersion = st.TargetVersion
+	c.updateMessage = st.Message
+	c.mu.Unlock()
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now().UTC()
+	}
+	c.sendEnvelope(hubproto.TypeNodeUpdateStatus, st)
 }
 
 func (c *Client) cachedProfileCounts(nh config.NodeHubConfig) map[string]int {
@@ -780,6 +819,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		secret = passcode
 	}
 	syncSt := c.GetSyncState()
+	rt := c.runtimeInfo()
 	authMsg, err := hubproto.Encode(hubproto.TypeAuth, hubproto.AuthPayload{
 		Mode:                 mode,
 		NodeID:               cfg.NodeID,
@@ -787,6 +827,9 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		Region:               cfg.Region.Normalize(),
 		ConnMode:             cfg.ConnectionMode,
 		Version:              c.version,
+		Arch:                 rt.Arch,
+		InitSystem:           rt.InitSystem,
+		OTAReady:             rt.OTAReady,
 		MinMBps:              c.cb.GetConfig().PostPoolSpeedTest.MinMBps,
 		AuthHMAC:             hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
 		SubscribedProfiles:   cfg.SelectedProfiles,
@@ -1011,6 +1054,23 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 				c.setError("连接被管理端断开: " + ctrl.Reason)
 				fatal := ctrl.Reason == "node_disabled" || ctrl.Reason == "node_removed"
 				return nil, fatal, connectedOK
+			}
+
+		case hubproto.TypeNodeUpdate:
+			upd, err := hubproto.DecodePayload[hubproto.NodeUpdatePayload](in)
+			if err != nil {
+				continue
+			}
+			if c.cb.OnNodeUpdate != nil {
+				go c.cb.OnNodeUpdate(ctx, upd)
+			} else {
+				c.ReportUpdateStatus(hubproto.NodeUpdateStatusPayload{
+					TaskID:        upd.TaskID,
+					TargetVersion: upd.Version,
+					Stage:         "failed",
+					Message:       "节点未启用远程更新处理器",
+					UpdatedAt:     time.Now().UTC(),
+				})
 			}
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubclient"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/nodeota"
 	"github.com/Jk-z-Box/cfnat-hub/internal/proxy"
 	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 	updatecheck "github.com/Jk-z-Box/cfnat-hub/internal/update"
@@ -132,6 +133,8 @@ type App struct {
 	proxy                  *proxy.Server
 	dns                    *cloudflare.Client
 	hubClient              *hubclient.Client
+	otaMgr                 *nodeota.Manager
+	runCtx                 context.Context
 	version                string
 	configPath             string
 	mu                     sync.Mutex
@@ -179,6 +182,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		cfg: cfg, logger: logger, scanner: s,
 		proxy:          proxy.New(cfg.Listen, cfg.TargetPort, cfg.DialTimeout.Value(), logger),
 		dns:            cloudflare.New(cfg.DNS),
+		otaMgr:         nodeota.NewManager(filepath.Dir(cfg.StateFile), configPath, version),
 		version:        version,
 		configPath:     configPath,
 		recoveryAt:     make(map[netip.Addr]time.Time),
@@ -210,13 +214,48 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		OnIPSources: func(updatedProfiles []string) {
 			app.logger.Info("已从管理端更新共享 IP 源缓存", "profiles", updatedProfiles)
 			app.broadcastState()
+			if len(updatedProfiles) > 0 {
+				app.mu.Lock()
+				needScan := (len(app.pool) == 0 || !app.state.Scan.Completed) && !app.scanPaused
+				rctx := app.runCtx
+				app.mu.Unlock()
+				if needScan && rctx != nil {
+					go func() {
+						if err := app.rescan(rctx, "hub_ip_sources"); err != nil && !errors.Is(err, errScanInProgress) && !errors.Is(err, errScanPaused) {
+							app.logger.Warn("收到管理端 IP 源后自动扫描失败", "error", err)
+						}
+					}()
+				}
+			}
+		},
+		OnNodeUpdate: func(ctx context.Context, req hubproto.NodeUpdatePayload) {
+			app.mu.Lock()
+			hubCfg := app.cfg.NodeHub
+			app.mu.Unlock()
+			app.logger.Info("收到管理端远程更新指令", "task_id", req.TaskID, "version", req.Version, "source", req.Source)
+			app.otaMgr.Execute(ctx, hubCfg, req, func(st hubproto.NodeUpdateStatusPayload) {
+				if app.hubClient != nil {
+					app.hubClient.ReportUpdateStatus(st)
+				}
+				app.broadcastState()
+			})
 		},
 	})
 	return app
 }
 
 func (a *App) Run(ctx context.Context) error {
+	a.mu.Lock()
+	a.runCtx = ctx
+	a.mu.Unlock()
 	a.ensureNodeIdentity()
+	if res := nodeota.ConsumeStartupResult(filepath.Dir(a.cfg.StateFile)); res != nil {
+		if res.Status == "failed" {
+			a.logger.Error("上次远程 OTA 更新失败（已回滚）", "task_id", res.TaskID, "error", res.Error)
+		} else {
+			a.logger.Info("远程 OTA 更新完成", "task_id", res.TaskID, "version", res.Version)
+		}
+	}
 	if a.hubClient != nil {
 		a.hubClient.Start(ctx)
 		defer a.hubClient.Stop()

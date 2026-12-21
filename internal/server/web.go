@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	updatecheck "github.com/Jk-z-Box/cfnat-hub/internal/update"
 )
 
 func esc(v any) string {
@@ -201,7 +203,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
 <body>
 <main>
   <div class="topbar">
-    <h1>cfnat-hub 管理面板 <span class="ver">` + esc(s.version) + `</span></h1>
+    <h1>cfnat-hub 管理面板 <span class="ver">` + esc(s.version) + `</span>` + condStr(func() bool { h, _ := s.ota.HasServerUpdate(); return h }(), func() string { _, l := s.ota.HasServerUpdate(); return ` <a class="badge warn" href="/?tab=settings" style="text-decoration:none;">发现新版本 ` + esc(l) + `</a>` }(), "") + `</h1>
     <div style="display:flex;gap:8px;align-items:center;">
       <span class="small">WS 接口：<code>` + esc(hubproto.DefaultWSPath) + `</code></span>
       <a class="btn ghost sm" href="/logout">退出登录</a>
@@ -421,6 +423,129 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 }
 
 func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online map[string]bool) {
+	otaState := s.ota.State()
+	customPkgs := s.ota.ListCustomPackages()
+	latestVer := otaState.LatestVersion
+	lastCheckText := "未检查"
+	if otaState.LastCheckedAt != nil {
+		lastCheckText = fmtTime(*otaState.LastCheckedAt)
+	}
+
+	b.WriteString(`<section>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+    <h2 style="margin:0;">节点远程更新（OTA）</h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <span class="small">GitHub 最新：<strong>` + esc(orDash(latestVer)) + `</strong> · 上次检查：` + esc(lastCheckText) + `</span>
+      <form method="post" action="/hub/ota/check" class="inline-form"><button class="sec sm" type="submit">检查最新版本</button></form>
+    </div>
+  </div>`)
+	if otaState.LastError != "" {
+		b.WriteString(`<div class="small" style="color:var(--danger);margin-bottom:8px;">上次检查错误：` + esc(otaState.LastError) + `</div>`)
+	}
+
+	var relOpts strings.Builder
+	if latestVer != "" {
+		for _, rel := range otaState.Releases {
+			tag := normalizeVer(rel.TagName)
+			label := tag
+			if tag == latestVer {
+				label += "（最新）"
+			}
+			relOpts.WriteString(opt(tag, label, latestVer))
+		}
+	} else {
+		relOpts.WriteString(`<option value="">请先点击「检查最新版本」或手动填版本号</option>`)
+	}
+
+	var customOpts strings.Builder
+	if len(customPkgs) > 0 {
+		seenTag := map[string]bool{}
+		for _, pkg := range customPkgs {
+			if seenTag[pkg.Tag] {
+				continue
+			}
+			seenTag[pkg.Tag] = true
+			customOpts.WriteString(opt(pkg.Tag, pkg.Tag, ""))
+		}
+	} else {
+		customOpts.WriteString(`<option value="">暂无已上传自定义包</option>`)
+	}
+
+	b.WriteString(`<form method="post" action="/hub/ota/push" style="background:#f8fafc;border:1px solid #e5ebf3;border-radius:10px;padding:12px;">
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));align-items:end;">
+      <div>
+        <label style="margin-top:0;">分发方式</label>
+        <select name="source" id="ota-source-select" onchange="toggleOTASource()">
+          <option value="hub_proxy" selected>经管理端中转缓存分发（推荐）</option>
+          <option value="github">节点直连 GitHub</option>
+          <option value="custom">自定义上传包</option>
+        </select>
+      </div>
+      <div id="ota-rel-wrap">
+        <label style="margin-top:0;">目标 Release 版本</label>
+        <select name="version">` + relOpts.String() + `</select>
+      </div>
+      <div id="ota-ver-custom-wrap">
+        <label style="margin-top:0;">或手动指定版本号（可选）</label>
+        <input name="version_custom" placeholder="例如 v1.2.1">
+      </div>
+      <div id="ota-custom-tag-wrap" style="display:none;">
+        <label style="margin-top:0;">选择自定义包标签</label>
+        <select name="custom_tag">` + customOpts.String() + `</select>
+      </div>
+    </div>
+    <div class="actions" style="justify-content:space-between;">
+      <label class="checkline" style="margin:0;"><input type="checkbox" name="force" value="1"> 强制重新下发（即使节点已是同版本）</label>
+      <button type="submit" onclick="return confirm('确认向全部符合条件的在线节点批量下发更新？');">批量更新全部落后在线节点</button>
+    </div>
+    <p class="hint">默认「经管理端中转缓存分发」会在本管理端拉取并校验一次 GitHub Release 后缓存在本地，再通过本面板端口/CDN 高速分发给内网节点，解决国内直连 GitHub 超时问题。并发限制最多 3 台同时下载。</p>
+  </form>
+  <script>
+  function toggleOTASource(){
+    const s = document.getElementById('ota-source-select');
+    if(!s) return;
+    const isCustom = s.value === 'custom';
+    const rw = document.getElementById('ota-rel-wrap');
+    const vw = document.getElementById('ota-ver-custom-wrap');
+    const cw = document.getElementById('ota-custom-tag-wrap');
+    if(rw) rw.style.display = isCustom ? 'none' : '';
+    if(vw) vw.style.display = isCustom ? 'none' : '';
+    if(cw) cw.style.display = isCustom ? '' : 'none';
+  }
+  </script>
+
+  <details class="group" style="margin-top:12px;">
+    <summary><span>上传自定义节点安装包（Linux ELF 二进制）</span><span class="badge blue">已上传 ` + esc(len(customPkgs)) + `</span></summary>
+    <form method="post" action="/hub/ota/upload" enctype="multipart/form-data" style="margin-top:10px;">
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr));">
+        <div><label style="margin-top:0;">版本标签（留空自动生成）</label><input name="tag" placeholder="例如 v1.2.1-test"></div>
+        <div><label style="margin-top:0;">目标 CPU 架构</label><select name="arch"><option value="amd64">amd64 (x86_64)</option><option value="arm64">arm64 (aarch64)</option><option value="386">386 (x86)</option></select></div>
+        <div><label style="margin-top:0;">备注（可选）</label><input name="note" placeholder="内测构建说明"></div>
+        <div><label style="margin-top:0;">选择二进制文件（最大 64 MB）</label><input name="package_file" type="file" required></div>
+      </div>
+      <div class="actions"><button class="sec" type="submit">上传并校验（ELF + SHA256）</button></div>
+    </form>`)
+	if len(customPkgs) > 0 {
+		b.WriteString(`<div class="table-wrap" style="margin-top:10px;"><table><tr><th>标签</th><th>架构</th><th>大小</th><th>SHA256</th><th>备注 / 时间</th><th>操作</th></tr>`)
+		for _, pkg := range customPkgs {
+			shaShort := pkg.SHA256
+			if len(shaShort) > 12 {
+				shaShort = shaShort[:12]
+			}
+			b.WriteString(`<tr>
+        <td><code>` + esc(pkg.Tag) + `</code></td>
+        <td><span class="badge blue">` + esc(pkg.Arch) + `</span></td>
+        <td class="small">` + esc(fmt.Sprintf("%.2f MB", float64(pkg.Size)/(1024*1024))) + `</td>
+        <td><code>` + esc(shaShort) + `</code></td>
+        <td class="small">` + esc(orDash(pkg.Note)) + ` · ` + esc(fmtTime(pkg.UploadedAt)) + `</td>
+        <td><form method="post" action="/hub/ota/custom/delete" class="inline-form" onsubmit="return confirm('确认删除此自定义包？');"><input type="hidden" name="tag" value="` + esc(pkg.Tag) + `"><input type="hidden" name="arch" value="` + esc(pkg.Arch) + `"><button class="danger sm" type="submit">删除</button></form></td>
+      </tr>`)
+		}
+		b.WriteString(`</table></div>`)
+	}
+	b.WriteString(`</details>
+</section>`)
+
 	b.WriteString(`<section>
   <h2>已对接节点管理</h2>
   <p class="hint">禁用或移除节点会立即断开 WebSocket 长连接并阻止其重连；可按节点单独控制「上报」「下发」「获取 IP 源」权限。</p>`)
@@ -433,7 +558,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 	}
 	b.WriteString(`<div class="table-wrap"><table>
     <tr>
-      <th>状态</th><th>设备名称 / ID</th><th>地区 / 运营商</th><th>连接方式 / IP</th><th>权限开关</th><th>订阅配置 / 贡献</th><th>最近在线</th><th>操作</th>
+      <th>状态</th><th>设备名称 / 版本 / ID</th><th>地区 / 运营商</th><th>连接方式 / IP</th><th>权限开关</th><th>订阅配置 / 贡献</th><th>最近在线</th><th>操作</th>
     </tr>`)
 	for _, n := range nodes {
 		statusBadge := `<span class="badge">离线</span>`
@@ -456,9 +581,38 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if n.MinMBps > 0 {
 			minMBpsText = fmtMBps(n.MinMBps)
 		}
+		archText := n.Arch
+		if archText == "" {
+			archText = "未知架构"
+		}
+		if n.InitSystem != "" {
+			archText += " · " + n.InitSystem
+		}
+		verBadges := ""
+		if latestVer != "" && n.Version != "" && updatecheck.IsNewer(latestVer, n.Version) {
+			verBadges += ` <span class="badge warn">可更新 ` + esc(latestVer) + `</span>`
+		}
+		if !n.OTAReady {
+			verBadges += ` <span class="badge">未装更新器</span>`
+		}
+		otaProgress := ""
+		if n.UpdateStage != "" {
+			cls := "badge warn"
+			switch n.UpdateStage {
+			case "success":
+				cls = "badge on"
+			case "failed":
+				cls = "badge off"
+			}
+			otaProgress = `<div class="small" style="margin-top:4px;"><span class="` + cls + `">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + `</span> ` + esc(n.UpdateMessage) + `</div>`
+		}
+		updateBtn := ""
+		if online[n.NodeID] && n.Enabled && n.OTAReady {
+			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" onsubmit="return confirm('确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><button class="sm" type="submit">更新</button></form>`
+		}
 		b.WriteString(`<tr>
       <td>` + statusBadge + `</td>
-      <td><strong>` + esc(n.DeviceName) + `</strong><div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · v") + ` · 门槛 ` + esc(minMBpsText) + `</div></td>
+      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + `</div>` + otaProgress + `</td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +
@@ -468,13 +622,32 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			toggleBtn(n.NodeID, "allow_ip_sources", "IP源", n.AllowIPSources) + `</div></td>
       <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 观察 ` + esc(n.ContributedForceTest) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
       <td class="small">` + esc(fmtTime(n.LastSeenAt)) + `</td>
-      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">
+      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + updateBtn + `
         <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
         <form method="post" action="/hub/node/delete" class="inline-form" onsubmit="return confirm('确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
       </div></td>
     </tr>`)
 	}
 	b.WriteString(`</table></div></section>`)
+}
+
+func otaStageLabel(stage string) string {
+	switch stage {
+	case "downloading":
+		return "下载中"
+	case "verifying":
+		return "校验中"
+	case "applying":
+		return "应用中"
+	case "restarting":
+		return "重启中"
+	case "success":
+		return "成功"
+	case "failed":
+		return "失败"
+	default:
+		return stage
+	}
 }
 
 func toggleBtn(nodeID, field, label string, active bool) string {
@@ -741,7 +914,39 @@ func (s *Server) writeBackupTab(b *strings.Builder) {
 }
 
 func (s *Server) writeSettingsTab(b *strings.Builder, cfg Config) {
+	otaState := s.ota.State()
+	hasUpd, latest := s.ota.HasServerUpdate()
+	lastCheck := "未检查"
+	if otaState.LastCheckedAt != nil {
+		lastCheck = fmtTime(*otaState.LastCheckedAt)
+	}
+	updBadge := `<span class="badge">未检查</span>`
+	if hasUpd {
+		updBadge = `<span class="badge warn">发现新版本 ` + esc(latest) + `</span>`
+	} else if latest != "" {
+		updBadge = `<span class="badge on">已是最新</span>`
+	}
 	b.WriteString(`<section>
+  <h2>管理端版本与在线升级 ` + updBadge + `</h2>
+  <div class="grid" style="margin-bottom:12px;">
+    <div class="card"><div class="k">当前版本</div><div class="v">` + esc(s.version) + `</div><div class="s">架构：` + esc(runtime.GOARCH) + `</div></div>
+    <div class="card"><div class="k">GitHub 最新版本</div><div class="v">` + esc(orDash(latest)) + `</div><div class="s">上次检查：` + esc(lastCheck) + `</div></div>
+  </div>`)
+	if otaState.LastError != "" {
+		b.WriteString(`<p class="small" style="color:var(--danger);">上次检查失败：` + esc(otaState.LastError) + `</p>`)
+	}
+	b.WriteString(`<div class="actions">
+    <form method="post" action="/panel/check_update" class="inline-form"><button class="sec" type="submit">检查管理端新版本</button></form>
+  </div>
+  <form method="post" action="/panel/self_update" style="max-width:520px;margin-top:12px;" onsubmit="return confirm('确认下载校验并一键升级管理端？服务将自动重启约 2-3 秒。');">
+    <label>目标版本（留空默认最新 Release）</label>
+    <input name="version" value="` + esc(latest) + `" placeholder="留空自动升级至最新版">
+    <label class="checkline"><input type="checkbox" name="force" value="1"> 强制重装当前版本</label>
+    <div class="actions"><button type="submit">一键升级管理端</button></div>
+    <p class="hint">升级前会自动校验 SHA256 与 ELF 文件头，备份旧二进制至 <code>.bak</code>，验证 <code>--version</code> 可运行后再原子替换并自动重启服务。</p>
+  </form>
+</section>
+<section>
   <h2>面板设置</h2>
   <form method="post" action="/panel_settings" style="max-width:480px;">
     <label>管理面板端口（同时用于节点端 API/WebSocket）</label>

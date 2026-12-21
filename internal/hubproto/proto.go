@@ -34,12 +34,14 @@ const (
 	TypeProfilesCatalog = "profiles_catalog"
 	TypeIPSourcesData   = "ip_sources_data"
 	TypeNodeControl     = "node_control"
+	TypeNodeUpdate      = "node_update"
 
 	// Message types (Node -> Server).
 	TypeAuth             = "auth"
 	TypeProfileUpdate    = "profile_update"
 	TypeListsReport      = "lists_report"
 	TypeIPSourcesRequest = "ip_sources_request"
+	TypeNodeUpdateStatus = "node_update_status"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -92,6 +94,28 @@ func VerifyAuthHMAC(secret, nonce, nodeID, candidateHex string) bool {
 		return false
 	}
 	expected := ComputeAuthHMAC(secret, nonce, nodeID)
+	return hmac.Equal([]byte(expected), []byte(strings.ToLower(strings.TrimSpace(candidateHex))))
+}
+
+// ComputeDownloadSig computes HMAC-SHA256(token, nodeID+":"+ts+":"+version+":"+arch) as lowercase hex.
+func ComputeDownloadSig(token, nodeID, ts, version, arch string) string {
+	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(token)))
+	mac.Write([]byte(nodeID))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(ts))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(version))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(arch))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyDownloadSig performs a constant-time comparison against expected HTTP release download HMAC.
+func VerifyDownloadSig(token, nodeID, ts, version, arch, candidateHex string) bool {
+	if strings.TrimSpace(token) == "" || candidateHex == "" {
+		return false
+	}
+	expected := ComputeDownloadSig(token, nodeID, ts, version, arch)
 	return hmac.Equal([]byte(expected), []byte(strings.ToLower(strings.TrimSpace(candidateHex))))
 }
 
@@ -206,6 +230,27 @@ type NodeControlPayload struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// NodeUpdatePayload instructs a node to download, verify, and apply a binary update.
+type NodeUpdatePayload struct {
+	TaskID       string `json:"task_id"`
+	Version      string `json:"version"`
+	Source       string `json:"source"` // "hub_proxy" | "github" | "custom"
+	DownloadPath string `json:"download_path,omitempty"`
+	DownloadURL  string `json:"download_url,omitempty"`
+	SHA256       string `json:"sha256"`
+	Size         int64  `json:"size,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+}
+
+// NodeUpdateStatusPayload reports live OTA progress from a node to the management server.
+type NodeUpdateStatusPayload struct {
+	TaskID        string    `json:"task_id"`
+	TargetVersion string    `json:"target_version"`
+	Stage         string    `json:"stage"` // "downloading" | "verifying" | "applying" | "restarting" | "success" | "failed"
+	Message       string    `json:"message,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
 // Node -> Server payloads.
 type AuthPayload struct {
 	Mode                 string        `json:"mode"` // "pair" | "token"
@@ -214,6 +259,9 @@ type AuthPayload struct {
 	Region               region.Region `json:"region"`
 	ConnMode             string        `json:"conn_mode"` // "port" | "cdn"
 	Version              string        `json:"version,omitempty"`
+	Arch                 string        `json:"arch,omitempty"`
+	InitSystem           string        `json:"init_system,omitempty"`
+	OTAReady             bool          `json:"ota_ready,omitempty"`
 	MinMBps              float64       `json:"min_mbps,omitempty"`
 	AuthHMAC             string        `json:"auth_hmac"`
 	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`

@@ -1,0 +1,1039 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	updatecheck "github.com/Jk-z-Box/cfnat-hub/internal/update"
+)
+
+const (
+	defaultUpdateRepo     = "Jk-z-Box/cfnat-hub"
+	defaultGitHubAPIBase  = "https://api.github.com"
+	maxOTABinaryBytes     = 64 << 20 // 64 MiB
+	releaseDownloadMaxAge = 5 * time.Minute
+)
+
+var (
+	elfMagic     = []byte{0x7f, 'E', 'L', 'F'}
+	safeTagRe    = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	validArches  = map[string]bool{"amd64": true, "arm64": true, "386": true}
+	pushSemLimit = 3
+)
+
+type ghAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+}
+
+type ghRelease struct {
+	TagName     string    `json:"tag_name"`
+	Name        string    `json:"name"`
+	HTMLURL     string    `json:"html_url"`
+	PublishedAt string    `json:"published_at"`
+	Assets      []ghAsset `json:"assets"`
+}
+
+// CustomPackage describes a user-uploaded node binary cached on the management server.
+type CustomPackage struct {
+	Tag        string    `json:"tag"`
+	Arch       string    `json:"arch"`
+	Filename   string    `json:"filename"`
+	SHA256     string    `json:"sha256"`
+	Size       int64     `json:"size"`
+	Note       string    `json:"note,omitempty"`
+	UploadedAt time.Time `json:"uploaded_at"`
+}
+
+// ReleaseCacheState stores the latest release check snapshot shown in Web UI.
+type ReleaseCacheState struct {
+	LatestVersion string      `json:"latest_version,omitempty"`
+	Releases      []ghRelease `json:"releases,omitempty"`
+	LastCheckedAt *time.Time  `json:"last_checked_at,omitempty"`
+	LastError     string      `json:"last_error,omitempty"`
+}
+
+type PushUpdateRequest struct {
+	Source  string // "hub_proxy" | "github" | "custom"
+	Version string // release tag or custom tag
+	Force   bool
+}
+
+type PushSummary struct {
+	TaskID     string
+	TargetVer  string
+	Source     string
+	Dispatched int
+	Skipped    []string
+	Failed     []string
+}
+
+func (p PushSummary) Message() string {
+	parts := []string{fmt.Sprintf("已下发 %d 台节点", p.Dispatched)}
+	if len(p.Skipped) > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d 台（%s）", len(p.Skipped), strings.Join(p.Skipped, "；")))
+	}
+	if len(p.Failed) > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d 台（%s）", len(p.Failed), strings.Join(p.Failed, "；")))
+	}
+	return strings.Join(parts, "，") + "。"
+}
+
+type otaManager struct {
+	srv         *Server
+	repo        string
+	apiBase     string
+	rawBase     string
+	httpClient  *http.Client
+	mu          sync.Mutex
+	state       ReleaseCacheState
+	cacheLocks  map[string]*sync.Mutex
+	selfUpdLock sync.Mutex
+}
+
+func newOTAManager(srv *Server) *otaManager {
+	repo := strings.TrimSpace(srv.opts.UpdateRepo)
+	if repo == "" {
+		repo = defaultUpdateRepo
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(srv.opts.GitHubAPIBase), "/")
+	if apiBase == "" {
+		apiBase = defaultGitHubAPIBase
+	}
+	rawBase := strings.TrimRight(strings.TrimSpace(srv.opts.GitHubRawBase), "/")
+	if rawBase == "" {
+		rawBase = "https://raw.githubusercontent.com"
+	}
+	m := &otaManager{
+		srv:        srv,
+		repo:       repo,
+		apiBase:    apiBase,
+		rawBase:    rawBase,
+		httpClient: &http.Client{Timeout: 3 * time.Minute},
+		cacheLocks: make(map[string]*sync.Mutex),
+	}
+	for _, d := range []string{m.githubDir(), m.customDir(), m.serverDir()} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+	return m
+}
+
+func (m *otaManager) releasesRoot() string { return filepath.Join(m.srv.dataDir, "releases") }
+func (m *otaManager) githubDir() string    { return filepath.Join(m.releasesRoot(), "github") }
+func (m *otaManager) customDir() string    { return filepath.Join(m.releasesRoot(), "custom") }
+func (m *otaManager) serverDir() string    { return filepath.Join(m.releasesRoot(), "server") }
+
+func (m *otaManager) lockFor(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk := m.cacheLocks[key]
+	if lk == nil {
+		lk = &sync.Mutex{}
+		m.cacheLocks[key] = lk
+	}
+	return lk
+}
+
+func (m *otaManager) State() ReleaseCacheState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := m.state
+	out.Releases = append([]ghRelease(nil), m.state.Releases...)
+	return out
+}
+
+func (m *otaManager) HasServerUpdate() (bool, string) {
+	st := m.State()
+	if st.LatestVersion == "" {
+		return false, ""
+	}
+	if updatecheck.IsNewer(st.LatestVersion, m.srv.version) {
+		return true, st.LatestVersion
+	}
+	return false, st.LatestVersion
+}
+
+func sanitizeTag(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = safeTagRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, ".-")
+	if len(s) > 64 {
+		s = s[:64]
+	}
+	return s
+}
+
+func normalizeVer(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if v[0] >= '0' && v[0] <= '9' {
+		return "v" + v
+	}
+	return v
+}
+
+func (m *otaManager) CheckReleases(ctx context.Context) (ReleaseCacheState, error) {
+	now := time.Now().UTC()
+	releases, err := m.fetchReleases(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state.LastCheckedAt = &now
+	if err != nil {
+		m.state.LastError = err.Error()
+		return m.state, err
+	}
+	m.state.LastError = ""
+	m.state.Releases = releases
+	if len(releases) > 0 {
+		m.state.LatestVersion = normalizeVer(releases[0].TagName)
+	}
+	out := m.state
+	out.Releases = append([]ghRelease(nil), m.state.Releases...)
+	return out, nil
+}
+
+func (m *otaManager) fetchReleases(ctx context.Context) ([]ghRelease, error) {
+	reqURL := fmt.Sprintf("%s/repos/%s/releases?per_page=10", m.apiBase, m.repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "cfnat-hub-server/"+m.srv.version)
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var list []ghRelease
+		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			return nil, errors.New("未找到任何 GitHub Release")
+		}
+		return list, nil
+	}
+	// Fallback to /releases/latest (useful for minimal proxies or mocks).
+	if resp.StatusCode == http.StatusNotFound {
+		latestURL := fmt.Sprintf("%s/repos/%s/releases/latest", m.apiBase, m.repo)
+		lreq, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		lreq.Header.Set("Accept", "application/vnd.github+json")
+		lreq.Header.Set("User-Agent", "cfnat-hub-server/"+m.srv.version)
+		lresp, err := m.httpClient.Do(lreq)
+		if err != nil {
+			return nil, err
+		}
+		defer lresp.Body.Close()
+		if lresp.StatusCode < 200 || lresp.StatusCode >= 300 {
+			return nil, fmt.Errorf("GitHub API 返回 HTTP %d", lresp.StatusCode)
+		}
+		var rel ghRelease
+		if err := json.NewDecoder(lresp.Body).Decode(&rel); err != nil {
+			return nil, err
+		}
+		return []ghRelease{rel}, nil
+	}
+	return nil, fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
+}
+
+func (m *otaManager) findRelease(ctx context.Context, version string) (ghRelease, error) {
+	want := normalizeVer(version)
+	st := m.State()
+	if want == "" && st.LatestVersion != "" {
+		want = st.LatestVersion
+	}
+	if len(st.Releases) == 0 {
+		var err error
+		st, err = m.CheckReleases(ctx)
+		if err != nil {
+			return ghRelease{}, err
+		}
+		if want == "" {
+			want = st.LatestVersion
+		}
+	}
+	for _, rel := range st.Releases {
+		if normalizeVer(rel.TagName) == want {
+			return rel, nil
+		}
+	}
+	// Try fetching specific tag directly from GitHub API.
+	if want != "" {
+		tagURL := fmt.Sprintf("%s/repos/%s/releases/tags/%s", m.apiBase, m.repo, want)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tagURL, nil)
+		if err == nil {
+			req.Header.Set("Accept", "application/vnd.github+json")
+			req.Header.Set("User-Agent", "cfnat-hub-server/"+m.srv.version)
+			if resp, err := m.httpClient.Do(req); err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					var rel ghRelease
+					if json.NewDecoder(resp.Body).Decode(&rel) == nil {
+						return rel, nil
+					}
+				}
+			}
+		}
+	}
+	return ghRelease{}, fmt.Errorf("未找到 Release 版本 %s", want)
+}
+
+func findAsset(rel ghRelease, name string) (ghAsset, bool) {
+	for _, a := range rel.Assets {
+		if a.Name == name {
+			return a, true
+		}
+	}
+	return ghAsset{}, false
+}
+
+func parseSHA256Sums(data []byte, filename string) string {
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[len(fields)-1], "*")
+		if name == filename && len(fields[0]) == 64 {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+func (m *otaManager) resolveReleaseBinaryURLs(rel ghRelease, binName, subdir string) (binURL string, sumsURLs []string) {
+	if a, ok := findAsset(rel, binName); ok && a.BrowserDownloadURL != "" {
+		binURL = a.BrowserDownloadURL
+	} else {
+		binURL = fmt.Sprintf("%s/%s/%s/%s/dist/%s", m.rawBase, m.repo, rel.TagName, subdir, binName)
+	}
+	if a, ok := findAsset(rel, "SHA256SUMS"); ok && a.BrowserDownloadURL != "" {
+		sumsURLs = append(sumsURLs, a.BrowserDownloadURL)
+	}
+	sumsURLs = append(sumsURLs, fmt.Sprintf("%s/%s/%s/%s/dist/SHA256SUMS", m.rawBase, m.repo, rel.TagName, subdir))
+	return binURL, sumsURLs
+}
+
+func (m *otaManager) fetchExpectedSHA256(ctx context.Context, urls []string, binName string) (string, error) {
+	var lastErr error
+	for _, u := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "cfnat-hub-server/"+m.srv.version)
+		resp, err := m.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || rErr != nil {
+			lastErr = fmt.Errorf("SHA256SUMS HTTP %d", resp.StatusCode)
+			continue
+		}
+		if sum := parseSHA256Sums(body, binName); sum != "" {
+			return sum, nil
+		}
+		lastErr = fmt.Errorf("SHA256SUMS 中未找到 %s", binName)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无法获取 SHA256SUMS")
+	}
+	return "", lastErr
+}
+
+// ResolveNodeDirectMeta returns the direct GitHub download URL and SHA256 without caching the binary.
+func (m *otaManager) ResolveNodeDirectMeta(ctx context.Context, version, arch string) (tag, dlURL, sha256Hex string, err error) {
+	if !validArches[arch] {
+		return "", "", "", fmt.Errorf("不支持的架构: %s", arch)
+	}
+	rel, err := m.findRelease(ctx, version)
+	if err != nil {
+		return "", "", "", err
+	}
+	binName := "cfnat-linux-" + arch
+	binURL, sumsURLs := m.resolveReleaseBinaryURLs(rel, binName, "node")
+	expected, err := m.fetchExpectedSHA256(ctx, sumsURLs, binName)
+	if err != nil {
+		return "", "", "", err
+	}
+	return normalizeVer(rel.TagName), binURL, expected, nil
+}
+
+// EnsureNodeRelease downloads & verifies a node binary into the server cache (deduplicated per version+arch).
+func (m *otaManager) EnsureNodeRelease(ctx context.Context, version, arch string) (tag, filePath, sha256Hex string, size int64, err error) {
+	if !validArches[arch] {
+		return "", "", "", 0, fmt.Errorf("不支持的架构: %s", arch)
+	}
+	rel, err := m.findRelease(ctx, version)
+	if err != nil {
+		return "", "", "", 0, err
+	}
+	tag = normalizeVer(rel.TagName)
+	safeTag := sanitizeTag(tag)
+	if safeTag == "" {
+		return "", "", "", 0, errors.New("无效的版本号")
+	}
+	return m.ensureCachedBinary(ctx, m.githubDir(), safeTag, rel, "cfnat-linux-"+arch, "node")
+}
+
+func (m *otaManager) ensureCachedBinary(ctx context.Context, rootDir, safeTag string, rel ghRelease, binName, subdir string) (tag, filePath, sha256Hex string, size int64, err error) {
+	tag = normalizeVer(rel.TagName)
+	lk := m.lockFor(rootDir + "/" + safeTag + "/" + binName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	dir := filepath.Join(rootDir, safeTag)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", "", 0, err
+	}
+	dst := filepath.Join(dir, binName)
+	shaFile := dst + ".sha256"
+
+	// Reuse verified cached binary if present.
+	if fi, statErr := os.Stat(dst); statErr == nil && fi.Size() >= 1024 {
+		if savedSHA, rErr := os.ReadFile(shaFile); rErr == nil {
+			s := strings.TrimSpace(string(savedSHA))
+			if len(s) == 64 {
+				return tag, dst, strings.ToLower(s), fi.Size(), nil
+			}
+		}
+	}
+
+	binURL, sumsURLs := m.resolveReleaseBinaryURLs(rel, binName, subdir)
+	expected, err := m.fetchExpectedSHA256(ctx, sumsURLs, binName)
+	if err != nil {
+		return "", "", "", 0, err
+	}
+
+	tmp := dst + ".tmp"
+	_ = os.Remove(tmp)
+	gotSHA, gotSize, err := m.downloadAndVerifyELF(ctx, binURL, expected, tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", "", "", 0, err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", "", 0, err
+	}
+	_ = os.WriteFile(shaFile, []byte(gotSHA+"\n"), 0o600)
+	return tag, dst, gotSHA, gotSize, nil
+}
+
+func (m *otaManager) downloadAndVerifyELF(ctx context.Context, dlURL, expectedSHA, dstPath string) (string, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("User-Agent", "cfnat-hub-server/"+m.srv.version)
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Errorf("下载 %s 返回 HTTP %d", dlURL, resp.StatusCode)
+	}
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(resp.Body, maxOTABinaryBytes+1))
+	if err != nil {
+		return "", 0, err
+	}
+	if n > maxOTABinaryBytes {
+		return "", 0, errors.New("安装包超过 64 MiB 限制")
+	}
+	if n < 1024 {
+		return "", 0, errors.New("安装包文件过小，不是有效二进制")
+	}
+	if err := f.Sync(); err != nil {
+		return "", 0, err
+	}
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA != "" && !strings.EqualFold(gotSHA, expectedSHA) {
+		return "", 0, fmt.Errorf("SHA256 校验失败: expected=%s got=%s", expectedSHA, gotSHA)
+	}
+	if err := verifyELFFile(dstPath); err != nil {
+		return "", 0, err
+	}
+	return gotSHA, n, nil
+}
+
+func verifyELFFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return errors.New("无法读取二进制文件头")
+	}
+	if !bytes.Equal(buf, elfMagic) {
+		return errors.New("文件不是有效的 Linux ELF 可执行文件")
+	}
+	return nil
+}
+
+// Custom package upload & management.
+func (m *otaManager) SaveCustomPackage(tag, arch, filename, note string, r io.Reader) (CustomPackage, error) {
+	arch = strings.TrimSpace(arch)
+	if !validArches[arch] {
+		return CustomPackage{}, fmt.Errorf("不支持的架构: %s（仅支持 amd64/arm64/386）", arch)
+	}
+	tag = sanitizeTag(tag)
+	if tag == "" {
+		tag = "custom-" + time.Now().Format("20060102-150405")
+	}
+	dir := filepath.Join(m.customDir(), tag)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return CustomPackage{}, err
+	}
+	binPath := filepath.Join(dir, arch+".bin")
+	tmpPath := binPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		return CustomPackage{}, err
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(r, maxOTABinaryBytes+1))
+	_ = f.Close()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return CustomPackage{}, err
+	}
+	if n > maxOTABinaryBytes {
+		_ = os.Remove(tmpPath)
+		return CustomPackage{}, errors.New("上传文件超过 64 MiB 限制")
+	}
+	if n < 1024 {
+		_ = os.Remove(tmpPath)
+		return CustomPackage{}, errors.New("上传文件过小，不是有效 Linux 二进制")
+	}
+	if err := verifyELFFile(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return CustomPackage{}, err
+	}
+	if err := os.Rename(tmpPath, binPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return CustomPackage{}, err
+	}
+	pkg := CustomPackage{
+		Tag:        tag,
+		Arch:       arch,
+		Filename:   filepath.Base(strings.TrimSpace(filename)),
+		SHA256:     hex.EncodeToString(hasher.Sum(nil)),
+		Size:       n,
+		Note:       strings.TrimSpace(note),
+		UploadedAt: time.Now().UTC(),
+	}
+	metaPath := filepath.Join(dir, arch+".json")
+	if err := writeJSONAtomic(metaPath, pkg); err != nil {
+		return CustomPackage{}, err
+	}
+	return pkg, nil
+}
+
+func (m *otaManager) GetCustomPackage(tag, arch string) (CustomPackage, string, error) {
+	tag = sanitizeTag(tag)
+	if tag == "" || !validArches[arch] {
+		return CustomPackage{}, "", errors.New("无效的自定义包标识")
+	}
+	dir := filepath.Join(m.customDir(), tag)
+	metaPath := filepath.Join(dir, arch+".json")
+	binPath := filepath.Join(dir, arch+".bin")
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		return CustomPackage{}, "", fmt.Errorf("未找到自定义包 %s (%s)", tag, arch)
+	}
+	var pkg CustomPackage
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return CustomPackage{}, "", err
+	}
+	if _, err := os.Stat(binPath); err != nil {
+		return CustomPackage{}, "", errors.New("自定义包二进制文件丢失")
+	}
+	return pkg, binPath, nil
+}
+
+func (m *otaManager) ListCustomPackages() []CustomPackage {
+	entries, err := os.ReadDir(m.customDir())
+	if err != nil {
+		return nil
+	}
+	var out []CustomPackage
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(m.customDir(), e.Name()))
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(m.customDir(), e.Name(), f.Name()))
+			if err != nil {
+				continue
+			}
+			var pkg CustomPackage
+			if json.Unmarshal(data, &pkg) == nil {
+				out = append(out, pkg)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UploadedAt.After(out[j].UploadedAt)
+	})
+	return out
+}
+
+func (m *otaManager) DeleteCustomPackage(tag, arch string) error {
+	tag = sanitizeTag(tag)
+	if tag == "" || !validArches[arch] {
+		return errors.New("无效的自定义包标识")
+	}
+	dir := filepath.Join(m.customDir(), tag)
+	_ = os.Remove(filepath.Join(dir, arch+".bin"))
+	_ = os.Remove(filepath.Join(dir, arch+".json"))
+	// Remove empty parent dir cleanly.
+	if files, err := os.ReadDir(dir); err == nil && len(files) == 0 {
+		_ = os.Remove(dir)
+	}
+	return nil
+}
+
+// PushUpdate prepares and dispatches OTA update payloads to selected nodes (max 3 concurrent).
+func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushUpdateRequest) PushSummary {
+	src := strings.TrimSpace(req.Source)
+	if src != "github" && src != "custom" {
+		src = "hub_proxy"
+	}
+	taskID, _ := hubproto.RandomHex(8)
+	summary := PushSummary{
+		TaskID:    taskID,
+		TargetVer: strings.TrimSpace(req.Version),
+		Source:    src,
+	}
+
+	// Resolve target version up front for github / hub_proxy.
+	if (src == "hub_proxy" || src == "github") && summary.TargetVer == "" {
+		st := m.State()
+		if st.LatestVersion == "" {
+			var err error
+			st, err = m.CheckReleases(ctx)
+			if err != nil {
+				summary.Failed = append(summary.Failed, "获取最新版本失败: "+err.Error())
+				return summary
+			}
+		}
+		summary.TargetVer = st.LatestVersion
+	}
+	if summary.TargetVer == "" {
+		summary.Failed = append(summary.Failed, "缺少目标版本或自定义包标签")
+		return summary
+	}
+
+	allNodes := m.srv.hub.store.listNodes()
+	nodeMap := make(map[string]*NodeRecord, len(allNodes))
+	for _, n := range allNodes {
+		nodeMap[n.NodeID] = n
+	}
+
+	// When nodeIDs is empty, select all online nodes that are outdated (or all if Force).
+	targets := nodeIDs
+	if len(targets) == 0 {
+		online := m.srv.hub.onlineIDs()
+		for _, n := range allNodes {
+			if online[n.NodeID] && n.Enabled {
+				targets = append(targets, n.NodeID)
+			}
+		}
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, pushSemLimit)
+
+	for _, id := range targets {
+		n := nodeMap[id]
+		if n == nil {
+			summary.Skipped = append(summary.Skipped, id+"(不存在)")
+			continue
+		}
+		if !m.srv.hub.isOnline(n.NodeID) {
+			summary.Skipped = append(summary.Skipped, n.DeviceName+"(离线)")
+			continue
+		}
+		if !n.OTAReady {
+			summary.Skipped = append(summary.Skipped, n.DeviceName+"(未装更新器)")
+			continue
+		}
+		if !validArches[n.Arch] {
+			summary.Skipped = append(summary.Skipped, n.DeviceName+"(未知架构)")
+			continue
+		}
+		if !req.Force && src != "custom" && normalizeVer(n.Version) == normalizeVer(summary.TargetVer) {
+			summary.Skipped = append(summary.Skipped, n.DeviceName+"(已是最新)")
+			continue
+		}
+
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(node *NodeRecord) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			var payload hubproto.NodeUpdatePayload
+			payload.TaskID = taskID
+			payload.Source = src
+			payload.Force = req.Force
+
+			switch src {
+			case "custom":
+				pkg, _, err := m.GetCustomPackage(summary.TargetVer, node.Arch)
+				if err != nil {
+					mu.Lock()
+					summary.Failed = append(summary.Failed, node.DeviceName+"("+err.Error()+")")
+					mu.Unlock()
+					return
+				}
+				payload.Version = pkg.Tag
+				payload.SHA256 = pkg.SHA256
+				payload.Size = pkg.Size
+				payload.DownloadPath = fmt.Sprintf("/api/node/release?source=custom&version=%s&arch=%s", pkg.Tag, node.Arch)
+
+			case "github":
+				tag, dlURL, sha, err := m.ResolveNodeDirectMeta(ctx, summary.TargetVer, node.Arch)
+				if err != nil {
+					mu.Lock()
+					summary.Failed = append(summary.Failed, node.DeviceName+"("+err.Error()+")")
+					mu.Unlock()
+					return
+				}
+				payload.Version = tag
+				payload.DownloadURL = dlURL
+				payload.SHA256 = sha
+
+			default: // hub_proxy
+				tag, _, sha, size, err := m.EnsureNodeRelease(ctx, summary.TargetVer, node.Arch)
+				if err != nil {
+					mu.Lock()
+					summary.Failed = append(summary.Failed, node.DeviceName+"("+err.Error()+")")
+					mu.Unlock()
+					return
+				}
+				payload.Version = tag
+				payload.SHA256 = sha
+				payload.Size = size
+				payload.DownloadPath = fmt.Sprintf("/api/node/release?source=hub_proxy&version=%s&arch=%s", tag, node.Arch)
+			}
+
+			now := time.Now().UTC()
+			_, _ = m.srv.hub.store.updateNode(node.NodeID, func(rec *NodeRecord) {
+				rec.UpdateTaskID = taskID
+				rec.UpdateTargetVersion = payload.Version
+				rec.UpdateStage = "downloading"
+				rec.UpdateMessage = "已下发更新指令，等待节点下载..."
+				rec.UpdateUpdatedAt = now
+			})
+			if !m.srv.hub.sendNodeUpdate(node.NodeID, payload) {
+				_, _ = m.srv.hub.store.updateNode(node.NodeID, func(rec *NodeRecord) {
+					rec.UpdateStage = "failed"
+					rec.UpdateMessage = "WebSocket 发送失败（节点可能刚断开）"
+					rec.UpdateUpdatedAt = time.Now().UTC()
+				})
+				mu.Lock()
+				summary.Failed = append(summary.Failed, node.DeviceName+"(发送失败)")
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			summary.Dispatched++
+			mu.Unlock()
+		}(n)
+	}
+	wg.Wait()
+	return summary
+}
+
+// SelfUpdate downloads and verifies the management server binary for runtime.GOARCH, replaces it atomically, and restarts.
+func (m *otaManager) SelfUpdate(ctx context.Context, targetVersion string, force bool) (string, error) {
+	if !m.selfUpdLock.TryLock() {
+		return "", errors.New("管理端正在执行升级，请稍候")
+	}
+	defer m.selfUpdLock.Unlock()
+
+	arch := runtime.GOARCH
+	if !validArches[arch] {
+		return "", fmt.Errorf("当前架构 %s 不支持自动升级", arch)
+	}
+	rel, err := m.findRelease(ctx, targetVersion)
+	if err != nil {
+		return "", err
+	}
+	tag := normalizeVer(rel.TagName)
+	if !force && !updatecheck.IsNewer(tag, m.srv.version) {
+		return tag, fmt.Errorf("当前管理端版本 %s 已是最新（目标 %s）", m.srv.version, tag)
+	}
+	safeTag := sanitizeTag(tag)
+	_, stagedPath, _, _, err := m.ensureCachedBinary(ctx, m.serverDir(), safeTag, rel, "cfnat-hub-server-linux-"+arch, "server")
+	if err != nil {
+		return tag, err
+	}
+	if err := os.Chmod(stagedPath, 0o755); err != nil {
+		return tag, err
+	}
+	if out, err := exec.CommandContext(ctx, stagedPath, "--version").CombinedOutput(); err != nil {
+		return tag, fmt.Errorf("新版本可执行性校验失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return tag, fmt.Errorf("无法定位当前管理端程序路径: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	if oldData, err := os.ReadFile(exePath); err == nil {
+		_ = os.WriteFile(exePath+".bak", oldData, 0o755)
+	}
+	newTmp := exePath + ".new"
+	if err := copyFile(stagedPath, newTmp, 0o755); err != nil {
+		_ = os.Remove(newTmp)
+		return tag, fmt.Errorf("写入新二进制失败: %w", err)
+	}
+	if err := os.Rename(newTmp, exePath); err != nil {
+		_ = os.Remove(newTmp)
+		return tag, fmt.Errorf("替换管理端二进制失败: %w", err)
+	}
+	m.srv.restartServiceSoon()
+	return tag, nil
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// HTTP handlers for node release download and admin OTA management.
+
+func (s *Server) handleNodeReleaseDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nodeID := strings.TrimSpace(r.Header.Get("X-Node-ID"))
+	tsStr := strings.TrimSpace(r.Header.Get("X-Node-Timestamp"))
+	sig := strings.TrimSpace(r.Header.Get("X-Node-Signature"))
+	source := strings.TrimSpace(r.URL.Query().Get("source"))
+	version := strings.TrimSpace(r.URL.Query().Get("version"))
+	arch := strings.TrimSpace(r.URL.Query().Get("arch"))
+
+	if nodeID == "" || tsStr == "" || sig == "" || version == "" || !validArches[arch] {
+		http.Error(w, "missing parameters", http.StatusBadRequest)
+		return
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid timestamp", http.StatusUnauthorized)
+		return
+	}
+	diff := time.Since(time.Unix(ts, 0))
+	if diff > releaseDownloadMaxAge || diff < -releaseDownloadMaxAge {
+		http.Error(w, "signature expired", http.StatusUnauthorized)
+		return
+	}
+	node, ok := s.hub.store.getNode(nodeID)
+	if !ok || !node.Enabled {
+		http.Error(w, "node unauthorized", http.StatusForbidden)
+		return
+	}
+	if !hubproto.VerifyDownloadSig(node.Token, nodeID, tsStr, version, arch, sig) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+
+	var filePath, sha string
+	var size int64
+	if source == "custom" {
+		pkg, p, err := s.ota.GetCustomPackage(version, arch)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		filePath, sha, size = p, pkg.SHA256, pkg.Size
+	} else {
+		_, p, sum, sz, err := s.ota.EnsureNodeRelease(r.Context(), version, arch)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		filePath, sha, size = p, sum, sz
+	}
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-Checksum-SHA256", sha)
+	if size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="cfnat-linux-%s"`, arch))
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) handleHubOTACheck(w http.ResponseWriter, r *http.Request) {
+	st, err := s.ota.CheckReleases(r.Context())
+	if err != nil {
+		s.flashRedirect(w, r, "检查 GitHub 新版本失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("检查完成，最新版本：%s（共获取 %d 个 Release）。", st.LatestVersion, len(st.Releases)), "/?tab=nodes")
+}
+
+func (s *Server) handleHubOTAPush(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	source := strings.TrimSpace(r.FormValue("source"))
+	version := strings.TrimSpace(r.FormValue("version"))
+	if customVer := strings.TrimSpace(r.FormValue("version_custom")); customVer != "" {
+		version = customVer
+	}
+	if source == "custom" {
+		if cv := strings.TrimSpace(r.FormValue("custom_tag")); cv != "" {
+			version = cv
+		}
+	}
+	force := r.FormValue("force") == "1"
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	var ids []string
+	if nodeID != "" {
+		ids = []string{nodeID}
+	}
+	summary := s.ota.PushUpdate(r.Context(), ids, PushUpdateRequest{
+		Source:  source,
+		Version: version,
+		Force:   force,
+	})
+	s.flashRedirect(w, r, "OTA 下发结果："+summary.Message(), "/?tab=nodes")
+}
+
+func (s *Server) handleHubOTAUpload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOTABinaryBytes+(2<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		s.flashRedirect(w, r, "上传失败（文件可能超过 64 MiB）："+err.Error(), "/?tab=nodes")
+		return
+	}
+	file, hdr, err := r.FormFile("package_file")
+	if err != nil {
+		s.flashRedirect(w, r, "请选择要上传的 Linux 节点二进制文件。", "/?tab=nodes")
+		return
+	}
+	defer file.Close()
+	pkg, err := s.ota.SaveCustomPackage(
+		r.FormValue("tag"),
+		r.FormValue("arch"),
+		hdr.Filename,
+		r.FormValue("note"),
+		file,
+	)
+	if err != nil {
+		s.flashRedirect(w, r, "上传自定义更新包失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("已上传自定义更新包：%s (%s，%.2f MB，SHA256 前缀 %s)。", pkg.Tag, pkg.Arch, float64(pkg.Size)/(1024*1024), pkg.SHA256[:12]), "/?tab=nodes")
+}
+
+func (s *Server) handleHubOTACustomDelete(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	if err := s.ota.DeleteCustomPackage(r.FormValue("tag"), r.FormValue("arch")); err != nil {
+		s.flashRedirect(w, r, "删除自定义包失败："+err.Error(), "/?tab=nodes")
+		return
+	}
+	s.flashRedirect(w, r, "已删除自定义更新包。", "/?tab=nodes")
+}
+
+func (s *Server) handlePanelCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	st, err := s.ota.CheckReleases(r.Context())
+	if err != nil {
+		s.flashRedirect(w, r, "检查管理端新版本失败："+err.Error(), "/?tab=settings")
+		return
+	}
+	if has, latest := s.ota.HasServerUpdate(); has {
+		s.flashRedirect(w, r, fmt.Sprintf("发现管理端新版本：%s（当前 %s），可点击一键升级。", latest, s.version), "/?tab=settings")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("当前管理端版本 %s 已是最新（GitHub 最新：%s）。", s.version, st.LatestVersion), "/?tab=settings")
+}
+
+func (s *Server) handlePanelSelfUpdate(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	target := strings.TrimSpace(r.FormValue("version"))
+	force := r.FormValue("force") == "1"
+	ver, err := s.ota.SelfUpdate(r.Context(), target, force)
+	if err != nil {
+		s.flashRedirect(w, r, "管理端升级失败："+err.Error(), "/?tab=settings")
+		return
+	}
+	s.flashRedirect(w, r, fmt.Sprintf("管理端已更新至 %s，正在自动重启服务，请几秒后刷新页面。", ver), "/?tab=settings")
+}

@@ -167,6 +167,16 @@ func (h *wsHub) kickNode(nodeID, reason string) {
 	}
 }
 
+func (h *wsHub) sendNodeUpdate(nodeID string, payload hubproto.NodeUpdatePayload) bool {
+	h.mu.RLock()
+	c := h.clients[nodeID]
+	h.mu.RUnlock()
+	if c == nil {
+		return false
+	}
+	return c.sendJSON(hubproto.TypeNodeUpdate, payload)
+}
+
 func (h *wsHub) sharedProfilesCatalog() []hubproto.ProfileSummary {
 	cfg := h.srv.cfgStore.get()
 	names := sortedKeys(cfg.Profiles)
@@ -404,8 +414,15 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		h.store.recordAuthSuccess(remoteIP)
 		node, err = h.store.registerOrUpdateNode(authReq.NodeID, authReq.DeviceName, authReq.Region, authReq.ConnMode, remoteIP, authReq.Version, authReq.SubscribedProfiles)
-		if err == nil && authReq.MinMBps > 0 {
-			node, _ = h.store.updateNode(node.NodeID, func(n *NodeRecord) { n.MinMBps = authReq.MinMBps })
+		if err == nil {
+			node, _ = h.store.updateNode(node.NodeID, func(n *NodeRecord) {
+				if authReq.MinMBps > 0 {
+					n.MinMBps = authReq.MinMBps
+				}
+				n.Arch = authReq.Arch
+				n.InitSystem = authReq.InitSystem
+				n.OTAReady = authReq.OTAReady
+			})
 		}
 		if err != nil {
 			sendAuthErrorAndClose(conn, hubproto.ErrBadRequest, "节点注册失败")
@@ -439,6 +456,14 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			n.ConnMode = authReq.ConnMode
 			n.RemoteIP = remoteIP
 			n.Version = authReq.Version
+			n.Arch = authReq.Arch
+			n.InitSystem = authReq.InitSystem
+			n.OTAReady = authReq.OTAReady
+			if n.UpdateStage == "restarting" && n.UpdateTargetVersion != "" && normalizeVer(authReq.Version) == normalizeVer(n.UpdateTargetVersion) {
+				n.UpdateStage = "success"
+				n.UpdateMessage = "已成功升级至 " + authReq.Version
+				n.UpdateUpdatedAt = h.store.now()
+			}
 			if authReq.MinMBps > 0 {
 				n.MinMBps = authReq.MinMBps
 			}
@@ -584,6 +609,23 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			})
 			items := h.loadProfileIPData(req.Profiles)
 			client.sendJSON(hubproto.TypeIPSourcesData, hubproto.IPSourcesDataPayload{Sources: items})
+
+		case hubproto.TypeNodeUpdateStatus:
+			st, err := hubproto.DecodePayload[hubproto.NodeUpdateStatusPayload](in)
+			if err != nil {
+				continue
+			}
+			_, _ = h.store.updateNode(curNode.NodeID, func(n *NodeRecord) {
+				if st.TaskID != "" {
+					n.UpdateTaskID = st.TaskID
+				}
+				if st.TargetVersion != "" {
+					n.UpdateTargetVersion = st.TargetVersion
+				}
+				n.UpdateStage = st.Stage
+				n.UpdateMessage = st.Message
+				n.UpdateUpdatedAt = h.store.now()
+			})
 		}
 	}
 }
