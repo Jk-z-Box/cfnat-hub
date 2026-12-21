@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -282,7 +283,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	tab := r.URL.Query().Get("tab")
 	search := r.URL.Query().Get("q")
-	s.renderDashboard(w, popFlash(w, r), tab, search)
+	openRegion := r.URL.Query().Get("open")
+	s.renderDashboard(w, popFlash(w, r), tab, search, openRegion)
+}
+
+func listsRedirect(regionKey string) string {
+	regionKey = strings.TrimSpace(regionKey)
+	if regionKey == "" {
+		return "/?tab=lists"
+	}
+	return "/?tab=lists&open=" + url.QueryEscape(regionKey)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -817,13 +827,13 @@ func (s *Server) handleHubListsLock(w http.ResponseWriter, r *http.Request) {
 	ip := strings.TrimSpace(r.FormValue("ip"))
 	locked, err := s.hub.store.manualToggleLock(regionKey, ip)
 	if err != nil {
-		s.flashRedirect(w, r, "切换锁定失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "切换锁定失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	if locked {
-		s.flashRedirect(w, r, fmt.Sprintf("已锁定 %s（节点自动/手动操作均不可覆盖）。", ip), "/?tab=lists")
+		s.flashRedirect(w, r, fmt.Sprintf("已锁定 %s（节点自动/手动操作均不可覆盖）。", ip), listsRedirect(regionKey))
 	} else {
-		s.flashRedirect(w, r, fmt.Sprintf("已解锁 %s（恢复随测速生命周期自动演进）。", ip), "/?tab=lists")
+		s.flashRedirect(w, r, fmt.Sprintf("已解锁 %s（恢复随测速生命周期自动演进）。", ip), listsRedirect(regionKey))
 	}
 }
 
@@ -835,11 +845,11 @@ func (s *Server) handleHubListsAdd(w http.ResponseWriter, r *http.Request) {
 	ips := splitValues(raw)
 	n, err := s.hub.store.manualAddIPs(regionKey, listType, ips)
 	if err != nil {
-		s.flashRedirect(w, r, "添加失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "添加失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
-	s.flashRedirect(w, r, fmt.Sprintf("已向地区 %s 添加 %d 条记录并推送至同地区节点。", regionKey, n), "/?tab=lists")
+	s.flashRedirect(w, r, fmt.Sprintf("已向地区 %s 添加 %d 条记录并推送至同地区节点。", regionKey, n), listsRedirect(regionKey))
 }
 
 func (s *Server) handleHubListsDelete(w http.ResponseWriter, r *http.Request) {
@@ -847,11 +857,11 @@ func (s *Server) handleHubListsDelete(w http.ResponseWriter, r *http.Request) {
 	regionKey := strings.TrimSpace(r.FormValue("region_key"))
 	ip := strings.TrimSpace(r.FormValue("ip"))
 	if err := s.hub.store.manualDeleteIP(regionKey, ip); err != nil {
-		s.flashRedirect(w, r, "删除失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "删除失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
-	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已强制同步清理，未来新测速仍可重新收集）。", regionKey, ip), "/?tab=lists")
+	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已强制同步清理，未来新测速仍可重新收集）。", regionKey, ip), listsRedirect(regionKey))
 }
 
 func (s *Server) handleHubListsMove(w http.ResponseWriter, r *http.Request) {
@@ -860,11 +870,11 @@ func (s *Server) handleHubListsMove(w http.ResponseWriter, r *http.Request) {
 	ip := strings.TrimSpace(r.FormValue("ip"))
 	toType := strings.TrimSpace(r.FormValue("to_type"))
 	if _, err := s.hub.store.manualAddIPs(regionKey, toType, []string{ip}); err != nil {
-		s.flashRedirect(w, r, "移动失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "移动失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
-	s.flashRedirect(w, r, fmt.Sprintf("已将 %s 移动到%s。", ip, listTypeLabel(toType)), "/?tab=lists")
+	s.flashRedirect(w, r, fmt.Sprintf("已将 %s 移动到%s。", ip, listTypeLabel(toType)), listsRedirect(regionKey))
 }
 
 func (s *Server) handleHubListsClear(w http.ResponseWriter, r *http.Request) {
@@ -872,11 +882,11 @@ func (s *Server) handleHubListsClear(w http.ResponseWriter, r *http.Request) {
 	regionKey := strings.TrimSpace(r.FormValue("region_key"))
 	listType := strings.TrimSpace(r.FormValue("list_type"))
 	if err := s.hub.store.manualClearGroup(regionKey, listType); err != nil {
-		s.flashRedirect(w, r, "清空失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "清空失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
-	s.flashRedirect(w, r, "已清空该地区对应名单并通知在线节点。", "/?tab=lists")
+	s.flashRedirect(w, r, "已清空该地区对应名单并通知在线节点。", listsRedirect(regionKey))
 }
 
 func (s *Server) handleHubListsExport(w http.ResponseWriter, r *http.Request) {

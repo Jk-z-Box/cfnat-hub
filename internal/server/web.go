@@ -105,7 +105,7 @@ func (s *Server) renderLogin(w http.ResponseWriter, msg string, code int) {
 	_, _ = w.Write([]byte(page))
 }
 
-func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search string) {
+func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search, openRegion string) {
 	if activeTab == "" {
 		activeTab = "overview"
 	}
@@ -186,6 +186,9 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
   .small{font-size:12px;color:var(--muted);}
   details.group{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;margin:10px 0;padding:12px;}
   details.group>summary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;}
+  details.group>summary::-webkit-details-marker{display:none;}
+  details.group>summary .group-caret::before{content:"▸ ";color:var(--muted);}
+  details.group[open]>summary .group-caret::before{content:"▾ ";}
   .two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px;}
   .three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:12px;}
   @media (max-width:1100px){.three-col{grid-template-columns:1fr;}}
@@ -229,7 +232,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
 	case "nodes":
 		s.writeNodesTab(&b, nodes, onlineMap)
 	case "lists":
-		s.writeListsTab(&b, auth, regionViews, search)
+		s.writeListsTab(&b, auth, regionViews, search, openRegion)
 	case "auth":
 		s.writeAuthTab(&b, cfg, auth)
 	case "backup":
@@ -660,7 +663,7 @@ func toggleBtn(nodeID, field, label string, active bool) string {
 	return `<form method="post" action="/hub/node/toggle" class="inline-form"><input type="hidden" name="node_id" value="` + esc(nodeID) + `"><input type="hidden" name="field" value="` + esc(field) + `"><button class="` + cls + `" type="submit">` + esc(label) + `:` + prefix + `</button></form>`
 }
 
-func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search string) {
+func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search, openRegion string) {
 	b.WriteString(`<section>
   <h2>分地区三表名单管理（黑名单 / 不免测观察 / 免测）</h2>
   <div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end;">
@@ -688,6 +691,8 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
       <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:190px;"></div>
       <button class="sec" type="submit">搜索</button>
       <a class="btn ghost" href="/?tab=lists">重置</a>
+      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=true)">全部展开</button>
+      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=false)">全部折叠</button>
     </form>
   </div>
   <p class="hint">完整对齐原版 <code>cfnat-linux</code> 三表状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
@@ -696,14 +701,19 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)
 		return
 	}
+	searchActive := strings.TrimSpace(search) != ""
 	for _, g := range groups {
 		voteBadge := ""
 		if len(g.PendingVotes) > 0 {
 			voteBadge = ` <span class="badge warn">待确认拉黑 ` + esc(len(g.PendingVotes)) + `</span>`
 		}
-		b.WriteString(`<details class="group" open>
+		openAttr := ""
+		if searchActive || (openRegion != "" && g.Key == openRegion) {
+			openAttr = " open"
+		}
+		b.WriteString(`<details class="group region-group"` + openAttr + `>
   <summary>
-    <span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · v` + esc(g.Version) + `)</span></span>
+    <span><span class="group-caret"></span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · v` + esc(g.Version) + `)</span></span>
     <span><span class="badge off">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + `</span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {

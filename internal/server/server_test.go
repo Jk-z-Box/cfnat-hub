@@ -1,6 +1,9 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,5 +384,71 @@ func TestSpeedThresholdRecoveryGateAndMismatch(t *testing.T) {
 	})
 	if !changed {
 		t.Fatal("expected 5.0 MB/s recovery to succeed once nodeA is removed and effective threshold drops to 2.0")
+	}
+}
+
+func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.2.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	regA := region.Region{Province: "广东省", City: "广州市", District: "天河区", ISP: "电信"}
+	regB := region.Region{Province: "浙江省", City: "杭州市", District: "西湖区", ISP: "联通"}
+	_, _, _, _ = srv.hub.store.applyNodeListsReport("nA", regA, hubproto.ListsReportPayload{AddBlacklist: []string{"1.1.1.1"}})
+	_, _, _, _ = srv.hub.store.applyNodeListsReport("nB", regB, hubproto.ListsReportPayload{AddBlacklist: []string{"2.2.2.2"}})
+
+	sid := srv.sessions.create("admin")
+	getHTML := func(target string) string {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", target, rr.Code)
+		}
+		return rr.Body.String()
+	}
+
+	// Default: all collapsed (no `open` attribute on region-group).
+	htmlDefault := getHTML("/?tab=lists")
+	if strings.Count(htmlDefault, `<details class="group region-group">`) != 2 {
+		t.Fatalf("expected 2 collapsed region groups by default")
+	}
+	if strings.Contains(htmlDefault, `<details class="group region-group" open>`) {
+		t.Fatalf("expected no region group open by default")
+	}
+	if !strings.Contains(htmlDefault, "全部展开") || !strings.Contains(htmlDefault, "全部折叠") {
+		t.Fatalf("expected expand/collapse all buttons")
+	}
+
+	// Search: matching region auto-expanded.
+	htmlSearch := getHTML("/?tab=lists&q=1.1.1.1")
+	if strings.Count(htmlSearch, `<details class="group region-group" open>`) != 1 {
+		t.Fatalf("expected 1 open region group when searching")
+	}
+
+	// open=<key>: only that region expanded.
+	keyA := regA.Key()
+	htmlOpen := getHTML("/?tab=lists&open=" + url.QueryEscape(keyA))
+	if strings.Count(htmlOpen, `<details class="group region-group" open>`) != 1 {
+		t.Fatalf("expected exactly 1 open region group when open=%s", keyA)
+	}
+	if strings.Count(htmlOpen, `<details class="group region-group">`) != 1 {
+		t.Fatalf("expected the other region group to remain collapsed")
+	}
+
+	// Edit redirect preserves open=<regionKey>.
+	form := url.Values{"region_key": {keyA}, "list_type": {listTypeBlacklist}, "ips": {"3.3.3.3"}}
+	req := httptest.NewRequest(http.MethodPost, "/hub/lists/add", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	loc := rr.Header().Get("Location")
+	wantLoc := "/?tab=lists&open=" + url.QueryEscape(keyA)
+	if loc != wantLoc {
+		t.Fatalf("expected redirect %q, got %q", wantLoc, loc)
 	}
 }
