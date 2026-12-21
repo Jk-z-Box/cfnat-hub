@@ -13,6 +13,51 @@ import (
 
 type Config struct {
 	Repository string
+	APIBase    string
+}
+
+// ReleaseManifest describes independent server and node versions embedded in a GitHub Release body.
+type ReleaseManifest struct {
+	ServerVersion string `json:"server_version"`
+	NodeVersion   string `json:"node_version"`
+	ServerTag     string `json:"server_tag"`
+	NodeTag       string `json:"node_tag"`
+}
+
+var manifestCommentRe = regexp.MustCompile(`(?s)<!--\s*cfnat-hub-manifest:\s*(\{.*?\})\s*-->`)
+
+// ParseReleaseManifest extracts the embedded component version manifest from a GitHub Release body.
+// If missing or malformed, it safely falls back to tagName for both server and node.
+func ParseReleaseManifest(tagName, body string) ReleaseManifest {
+	tag := strings.TrimSpace(tagName)
+	fallbackVer := normalizeVersion(tag)
+	out := ReleaseManifest{
+		ServerVersion: fallbackVer,
+		NodeVersion:   fallbackVer,
+		ServerTag:     tag,
+		NodeTag:       tag,
+	}
+	matches := manifestCommentRe.FindStringSubmatch(body)
+	if len(matches) < 2 {
+		return out
+	}
+	var parsed ReleaseManifest
+	if err := json.Unmarshal([]byte(matches[1]), &parsed); err != nil {
+		return out
+	}
+	if strings.TrimSpace(parsed.ServerVersion) != "" {
+		out.ServerVersion = normalizeVersion(parsed.ServerVersion)
+	}
+	if strings.TrimSpace(parsed.NodeVersion) != "" {
+		out.NodeVersion = normalizeVersion(parsed.NodeVersion)
+	}
+	if strings.TrimSpace(parsed.ServerTag) != "" {
+		out.ServerTag = strings.TrimSpace(parsed.ServerTag)
+	}
+	if strings.TrimSpace(parsed.NodeTag) != "" {
+		out.NodeTag = strings.TrimSpace(parsed.NodeTag)
+	}
+	return out
 }
 
 type Result struct {
@@ -26,6 +71,7 @@ type Result struct {
 
 type releaseResponse struct {
 	TagName string `json:"tag_name"`
+	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
 	Assets  []struct {
 		Name               string `json:"name"`
@@ -38,9 +84,13 @@ func Check(ctx context.Context, cfg Config, currentVersion string) (Result, erro
 	if repo == "" {
 		repo = "Jk-z-Box/cfnat-hub"
 	}
+	apiBase := strings.TrimRight(strings.TrimSpace(cfg.APIBase), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
 	now := time.Now().UTC()
 	result := Result{CurrentVersion: normalizeVersion(currentVersion), CheckedAt: &now}
-	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	url := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return result, err
@@ -59,7 +109,8 @@ func Check(ctx context.Context, cfg Config, currentVersion string) (Result, erro
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
 		return result, err
 	}
-	result.LatestVersion = normalizeVersion(release.TagName)
+	manifest := ParseReleaseManifest(release.TagName, release.Body)
+	result.LatestVersion = manifest.NodeVersion
 	result.ReleaseURL = release.HTMLURL
 	result.PackageURL = packageURL(release)
 	result.UpdateAvailable = IsNewer(result.LatestVersion, result.CurrentVersion)

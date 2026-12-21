@@ -182,3 +182,88 @@ func TestCustomPackageUploadValidationAndLifecycle(t *testing.T) {
 		t.Fatal("expected empty custom package list after deletion")
 	}
 }
+
+func TestManifestDecouplesServerAndNodeVersions(t *testing.T) {
+	binV122 := testFakeELF(4096)
+	shaV122 := testSHA(binV122)
+	sumsV122 := fmt.Sprintf("%s  cfnat-linux-amd64\n", shaV122)
+
+	var v122Hits atomic.Int32
+	var mockGH *httptest.Server
+	mockGH = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Jk-z-Box/cfnat-hub/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{
+					TagName: "v1.2.3",
+					Body:    `server only fix<!-- cfnat-hub-manifest:{"server_version":"v1.2.3","node_version":"v1.2.2","server_tag":"v1.2.3","node_tag":"v1.2.2"} -->`,
+					Assets:  []ghAsset{},
+				},
+				{
+					TagName: "v1.2.2",
+					Body:    `both updated<!-- cfnat-hub-manifest:{"server_version":"v1.2.2","node_version":"v1.2.2","server_tag":"v1.2.2","node_tag":"v1.2.2"} -->`,
+					Assets: []ghAsset{
+						{Name: "cfnat-linux-amd64", BrowserDownloadURL: mockGH.URL + "/v122/cfnat-linux-amd64", Size: int64(len(binV122))},
+						{Name: "SHA256SUMS", BrowserDownloadURL: mockGH.URL + "/v122/SHA256SUMS", Size: int64(len(sumsV122))},
+					},
+				},
+			})
+		case "/v122/cfnat-linux-amd64":
+			v122Hits.Add(1)
+			_, _ = w.Write(binV122)
+		case "/v122/SHA256SUMS":
+			_, _ = w.Write([]byte(sumsV122))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	srv, err := New(Options{
+		DataDir:       t.TempDir(),
+		DisableSched:  true,
+		Version:       "v1.2.2",
+		GitHubAPIBase: mockGH.URL,
+		GitHubRawBase: mockGH.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	st, err := srv.ota.CheckReleases(context.Background())
+	if err != nil {
+		t.Fatalf("CheckReleases failed: %v", err)
+	}
+	if st.LatestServerVersion != "v1.2.3" || st.LatestNodeVersion != "v1.2.2" {
+		t.Fatalf("unexpected manifest versions: server=%s node=%s", st.LatestServerVersion, st.LatestNodeVersion)
+	}
+	hasUpd, latestSrv := srv.ota.HasServerUpdate()
+	if !hasUpd || latestSrv != "v1.2.3" {
+		t.Fatalf("expected server update v1.2.3, got has=%v latest=%s", hasUpd, latestSrv)
+	}
+
+	// Empty version resolves node binary from v1.2.2 release assets, not v1.2.3!
+	tag, _, sha, _, err := srv.ota.EnsureNodeRelease(context.Background(), "", "amd64")
+	if err != nil {
+		t.Fatalf("EnsureNodeRelease failed: %v", err)
+	}
+	if tag != "v1.2.2" || sha != shaV122 || v122Hits.Load() != 1 {
+		t.Fatalf("expected node release resolved from v1.2.2, got tag=%s sha=%s hits=%d", tag, sha, v122Hits.Load())
+	}
+
+	// PushUpdate with empty version skips a node already running v1.2.2.
+	rec, err := srv.hub.store.registerOrUpdateNode("n122", "node-122", region.Region{Province: "广东省"}, "port", "127.0.0.1", "v1.2.2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) { n.Arch = "amd64"; n.OTAReady = true })
+	// Register a fake online client so it reaches the version check.
+	srv.hub.mu.Lock()
+	srv.hub.clients[rec.NodeID] = &wsClient{nodeID: rec.NodeID, send: make(chan []byte, 4), done: make(chan struct{})}
+	srv.hub.mu.Unlock()
+	sum := srv.ota.PushUpdate(context.Background(), []string{rec.NodeID}, PushUpdateRequest{Source: "hub_proxy"})
+	if sum.Dispatched != 0 || len(sum.Skipped) != 1 || !bytes.Contains([]byte(sum.Skipped[0]), []byte("已是最新")) {
+		t.Fatalf("expected v1.2.2 node skipped as up-to-date, got %+v", sum)
+	}
+}

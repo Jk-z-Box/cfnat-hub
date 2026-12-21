@@ -48,9 +48,14 @@ type ghAsset struct {
 type ghRelease struct {
 	TagName     string    `json:"tag_name"`
 	Name        string    `json:"name"`
+	Body        string    `json:"body"`
 	HTMLURL     string    `json:"html_url"`
 	PublishedAt string    `json:"published_at"`
 	Assets      []ghAsset `json:"assets"`
+}
+
+func (r ghRelease) Manifest() updatecheck.ReleaseManifest {
+	return updatecheck.ParseReleaseManifest(r.TagName, r.Body)
 }
 
 // CustomPackage describes a user-uploaded node binary cached on the management server.
@@ -66,10 +71,14 @@ type CustomPackage struct {
 
 // ReleaseCacheState stores the latest release check snapshot shown in Web UI.
 type ReleaseCacheState struct {
-	LatestVersion string      `json:"latest_version,omitempty"`
-	Releases      []ghRelease `json:"releases,omitempty"`
-	LastCheckedAt *time.Time  `json:"last_checked_at,omitempty"`
-	LastError     string      `json:"last_error,omitempty"`
+	LatestVersion       string      `json:"latest_version,omitempty"`
+	LatestServerVersion string      `json:"latest_server_version,omitempty"`
+	LatestServerTag     string      `json:"latest_server_tag,omitempty"`
+	LatestNodeVersion   string      `json:"latest_node_version,omitempty"`
+	LatestNodeTag       string      `json:"latest_node_tag,omitempty"`
+	Releases            []ghRelease `json:"releases,omitempty"`
+	LastCheckedAt       *time.Time  `json:"last_checked_at,omitempty"`
+	LastError           string      `json:"last_error,omitempty"`
 }
 
 type PushUpdateRequest struct {
@@ -163,13 +172,17 @@ func (m *otaManager) State() ReleaseCacheState {
 
 func (m *otaManager) HasServerUpdate() (bool, string) {
 	st := m.State()
-	if st.LatestVersion == "" {
+	target := st.LatestServerVersion
+	if target == "" {
+		target = st.LatestVersion
+	}
+	if target == "" {
 		return false, ""
 	}
-	if updatecheck.IsNewer(st.LatestVersion, m.srv.version) {
-		return true, st.LatestVersion
+	if updatecheck.IsNewer(target, m.srv.version) {
+		return true, target
 	}
-	return false, st.LatestVersion
+	return false, target
 }
 
 func sanitizeTag(raw string) string {
@@ -207,6 +220,23 @@ func (m *otaManager) CheckReleases(ctx context.Context) (ReleaseCacheState, erro
 	m.state.Releases = releases
 	if len(releases) > 0 {
 		m.state.LatestVersion = normalizeVer(releases[0].TagName)
+		bestSrvVer, bestSrvTag := "", ""
+		bestNodeVer, bestNodeTag := "", ""
+		for _, rel := range releases {
+			mf := rel.Manifest()
+			if bestSrvVer == "" || updatecheck.IsNewer(mf.ServerVersion, bestSrvVer) {
+				bestSrvVer = mf.ServerVersion
+				bestSrvTag = mf.ServerTag
+			}
+			if bestNodeVer == "" || updatecheck.IsNewer(mf.NodeVersion, bestNodeVer) {
+				bestNodeVer = mf.NodeVersion
+				bestNodeTag = mf.NodeTag
+			}
+		}
+		m.state.LatestServerVersion = bestSrvVer
+		m.state.LatestServerTag = bestSrvTag
+		m.state.LatestNodeVersion = bestNodeVer
+		m.state.LatestNodeTag = bestNodeTag
 	}
 	out := m.state
 	out.Releases = append([]ghRelease(nil), m.state.Releases...)
@@ -262,23 +292,81 @@ func (m *otaManager) fetchReleases(ctx context.Context) ([]ghRelease, error) {
 	return nil, fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
 }
 
-func (m *otaManager) findRelease(ctx context.Context, version string) (ghRelease, error) {
+func (m *otaManager) findReleaseForComponent(ctx context.Context, version, component string) (ghRelease, string, error) {
 	want := normalizeVer(version)
 	st := m.State()
-	if want == "" && st.LatestVersion != "" {
-		want = st.LatestVersion
-	}
 	if len(st.Releases) == 0 {
 		var err error
 		st, err = m.CheckReleases(ctx)
 		if err != nil {
-			return ghRelease{}, err
+			return ghRelease{}, "", err
+		}
+	}
+	if want == "" {
+		if component == "node" {
+			want = st.LatestNodeVersion
+		} else {
+			want = st.LatestServerVersion
 		}
 		if want == "" {
 			want = st.LatestVersion
 		}
 	}
-	for _, rel := range st.Releases {
+	// First, match by component version or tag inside cached releases.
+	var matched *ghRelease
+	var targetTag, compVer string
+	for i := range st.Releases {
+		rel := &st.Releases[i]
+		mf := rel.Manifest()
+		if component == "node" {
+			if normalizeVer(mf.NodeVersion) == want || normalizeVer(rel.TagName) == want {
+				matched = rel
+				compVer = mf.NodeVersion
+				targetTag = mf.NodeTag
+				break
+			}
+		} else {
+			if normalizeVer(mf.ServerVersion) == want || normalizeVer(rel.TagName) == want {
+				matched = rel
+				compVer = mf.ServerVersion
+				targetTag = mf.ServerTag
+				break
+			}
+		}
+	}
+	if matched != nil {
+		// If the manifest points to an earlier tag that actually contains this component's binary, resolve that tag!
+		if targetTag != "" && normalizeVer(targetTag) != normalizeVer(matched.TagName) {
+			if targetRel, err := m.findReleaseByTag(ctx, st.Releases, targetTag); err == nil {
+				return targetRel, compVer, nil
+			}
+		}
+		return *matched, compVer, nil
+	}
+	rel, err := m.findReleaseByTag(ctx, st.Releases, want)
+	if err != nil {
+		return ghRelease{}, "", err
+	}
+	mf := rel.Manifest()
+	if component == "node" {
+		if mf.NodeTag != "" && normalizeVer(mf.NodeTag) != normalizeVer(rel.TagName) {
+			if targetRel, err := m.findReleaseByTag(ctx, st.Releases, mf.NodeTag); err == nil {
+				return targetRel, mf.NodeVersion, nil
+			}
+		}
+		return rel, mf.NodeVersion, nil
+	}
+	if mf.ServerTag != "" && normalizeVer(mf.ServerTag) != normalizeVer(rel.TagName) {
+		if targetRel, err := m.findReleaseByTag(ctx, st.Releases, mf.ServerTag); err == nil {
+			return targetRel, mf.ServerVersion, nil
+		}
+	}
+	return rel, mf.ServerVersion, nil
+}
+
+func (m *otaManager) findReleaseByTag(ctx context.Context, cached []ghRelease, tag string) (ghRelease, error) {
+	want := normalizeVer(tag)
+	for _, rel := range cached {
 		if normalizeVer(rel.TagName) == want {
 			return rel, nil
 		}
@@ -380,7 +468,7 @@ func (m *otaManager) ResolveNodeDirectMeta(ctx context.Context, version, arch st
 	if !validArches[arch] {
 		return "", "", "", fmt.Errorf("不支持的架构: %s", arch)
 	}
-	rel, err := m.findRelease(ctx, version)
+	rel, compVer, err := m.findReleaseForComponent(ctx, version, "node")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -390,7 +478,7 @@ func (m *otaManager) ResolveNodeDirectMeta(ctx context.Context, version, arch st
 	if err != nil {
 		return "", "", "", err
 	}
-	return normalizeVer(rel.TagName), binURL, expected, nil
+	return compVer, binURL, expected, nil
 }
 
 // EnsureNodeRelease downloads & verifies a node binary into the server cache (deduplicated per version+arch).
@@ -398,16 +486,16 @@ func (m *otaManager) EnsureNodeRelease(ctx context.Context, version, arch string
 	if !validArches[arch] {
 		return "", "", "", 0, fmt.Errorf("不支持的架构: %s", arch)
 	}
-	rel, err := m.findRelease(ctx, version)
+	rel, compVer, err := m.findReleaseForComponent(ctx, version, "node")
 	if err != nil {
 		return "", "", "", 0, err
 	}
-	tag = normalizeVer(rel.TagName)
-	safeTag := sanitizeTag(tag)
+	safeTag := sanitizeTag(compVer)
 	if safeTag == "" {
 		return "", "", "", 0, errors.New("无效的版本号")
 	}
-	return m.ensureCachedBinary(ctx, m.githubDir(), safeTag, rel, "cfnat-linux-"+arch, "node")
+	_, filePath, sha256Hex, size, err = m.ensureCachedBinary(ctx, m.githubDir(), safeTag, rel, "cfnat-linux-"+arch, "node")
+	return compVer, filePath, sha256Hex, size, err
 }
 
 func (m *otaManager) ensureCachedBinary(ctx context.Context, rootDir, safeTag string, rel ghRelease, binName, subdir string) (tag, filePath, sha256Hex string, size int64, err error) {
@@ -659,7 +747,7 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 	// Resolve target version up front for github / hub_proxy.
 	if (src == "hub_proxy" || src == "github") && summary.TargetVer == "" {
 		st := m.State()
-		if st.LatestVersion == "" {
+		if st.LatestNodeVersion == "" && st.LatestVersion == "" {
 			var err error
 			st, err = m.CheckReleases(ctx)
 			if err != nil {
@@ -667,7 +755,11 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 				return summary
 			}
 		}
-		summary.TargetVer = st.LatestVersion
+		if st.LatestNodeVersion != "" {
+			summary.TargetVer = st.LatestNodeVersion
+		} else {
+			summary.TargetVer = st.LatestVersion
+		}
 	}
 	if summary.TargetVer == "" {
 		summary.Failed = append(summary.Failed, "缺少目标版本或自定义包标签")
@@ -808,11 +900,10 @@ func (m *otaManager) SelfUpdate(ctx context.Context, targetVersion string, force
 	if !validArches[arch] {
 		return "", fmt.Errorf("当前架构 %s 不支持自动升级", arch)
 	}
-	rel, err := m.findRelease(ctx, targetVersion)
+	rel, tag, err := m.findReleaseForComponent(ctx, targetVersion, "server")
 	if err != nil {
 		return "", err
 	}
-	tag := normalizeVer(rel.TagName)
 	if !force && !updatecheck.IsNewer(tag, m.srv.version) {
 		return tag, fmt.Errorf("当前管理端版本 %s 已是最新（目标 %s）", m.srv.version, tag)
 	}
@@ -949,7 +1040,7 @@ func (s *Server) handleHubOTACheck(w http.ResponseWriter, r *http.Request) {
 		s.flashRedirect(w, r, "检查 GitHub 新版本失败："+err.Error(), "/?tab=nodes")
 		return
 	}
-	s.flashRedirect(w, r, fmt.Sprintf("检查完成，最新版本：%s（共获取 %d 个 Release）。", st.LatestVersion, len(st.Releases)), "/?tab=nodes")
+	s.flashRedirect(w, r, fmt.Sprintf("检查完成：管理端最新 %s · 节点端最新 %s（共获取 %d 个 Release）。", orDash(st.LatestServerVersion), orDash(st.LatestNodeVersion), len(st.Releases)), "/?tab=nodes")
 }
 
 func (s *Server) handleHubOTAPush(w http.ResponseWriter, r *http.Request) {
@@ -1020,10 +1111,10 @@ func (s *Server) handlePanelCheckUpdate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if has, latest := s.ota.HasServerUpdate(); has {
-		s.flashRedirect(w, r, fmt.Sprintf("发现管理端新版本：%s（当前 %s），可点击一键升级。", latest, s.version), "/?tab=settings")
+		s.flashRedirect(w, r, fmt.Sprintf("发现管理端新版本：%s（当前 %s，节点端最新 %s），可点击一键升级。", latest, s.version, orDash(st.LatestNodeVersion)), "/?tab=settings")
 		return
 	}
-	s.flashRedirect(w, r, fmt.Sprintf("当前管理端版本 %s 已是最新（GitHub 最新：%s）。", s.version, st.LatestVersion), "/?tab=settings")
+	s.flashRedirect(w, r, fmt.Sprintf("当前管理端版本 %s 已是最新（管理端最新：%s · 节点端最新：%s）。", s.version, orDash(st.LatestServerVersion), orDash(st.LatestNodeVersion)), "/?tab=settings")
 }
 
 func (s *Server) handlePanelSelfUpdate(w http.ResponseWriter, r *http.Request) {

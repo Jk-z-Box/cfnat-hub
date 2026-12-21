@@ -428,7 +428,10 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online map[string]bool) {
 	otaState := s.ota.State()
 	customPkgs := s.ota.ListCustomPackages()
-	latestVer := otaState.LatestVersion
+	latestVer := otaState.LatestNodeVersion
+	if latestVer == "" {
+		latestVer = otaState.LatestVersion
+	}
 	lastCheckText := "未检查"
 	if otaState.LastCheckedAt != nil {
 		lastCheckText = fmtTime(*otaState.LastCheckedAt)
@@ -438,7 +441,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
     <h2 style="margin:0;">节点远程更新（OTA）</h2>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-      <span class="small">GitHub 最新：<strong>` + esc(orDash(latestVer)) + `</strong> · 上次检查：` + esc(lastCheckText) + `</span>
+      <span class="small">节点端最新：<strong>` + esc(orDash(latestVer)) + `</strong> · 上次检查：` + esc(lastCheckText) + `</span>
       <form method="post" action="/hub/ota/check" class="inline-form"><button class="sec sm" type="submit">检查最新版本</button></form>
     </div>
   </div>`)
@@ -448,13 +451,21 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 
 	var relOpts strings.Builder
 	if latestVer != "" {
+		seenNodeVer := map[string]bool{}
 		for _, rel := range otaState.Releases {
-			tag := normalizeVer(rel.TagName)
-			label := tag
-			if tag == latestVer {
+			nv := rel.Manifest().NodeVersion
+			if nv == "" {
+				nv = normalizeVer(rel.TagName)
+			}
+			if seenNodeVer[nv] {
+				continue
+			}
+			seenNodeVer[nv] = true
+			label := nv
+			if nv == latestVer {
 				label += "（最新）"
 			}
-			relOpts.WriteString(opt(tag, label, latestVer))
+			relOpts.WriteString(opt(nv, label, latestVer))
 		}
 	} else {
 		relOpts.WriteString(`<option value="">请先点击「检查最新版本」或手动填版本号</option>`)
