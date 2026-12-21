@@ -67,8 +67,10 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(cfg.NodeHub.WSPath) == "" {
 		cfg.NodeHub.WSPath = hubproto.DefaultWSPath
 	}
-	cfg.NodeHub.SyncBlacklist = r.FormValue("sync_blacklist") == "1"
-	cfg.NodeHub.SyncExempt = r.FormValue("sync_exempt") == "1"
+	syncLists := r.FormValue("sync_lists") == "1"
+	cfg.NodeHub.SyncLists = syncLists
+	cfg.NodeHub.SyncBlacklist = syncLists
+	cfg.NodeHub.SyncExempt = syncLists
 	w.app.mu.Unlock()
 
 	if err := config.Save(w.app.configPath, cfg); err != nil {
@@ -104,6 +106,8 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 		oldMode != cfg.NodeHub.ConnectionMode ||
 		oldTLS != cfg.NodeHub.UseTLS
 	if connChanged {
+		w.app.hubClient.Reconnect()
+	} else if connChanged {
 		w.app.hubClient.Reconnect()
 	} else {
 		w.app.hubClient.NotifyProfileUpdate()

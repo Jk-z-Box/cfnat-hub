@@ -42,88 +42,74 @@ func (a *App) saveHubToken(token string) error {
 func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.RegionListsSyncPayload) error {
 	a.mu.Lock()
 	cfg := a.cfg
-	if !cfg.NodeHub.Region.IsSet() {
+	if !cfg.NodeHub.Region.IsSet() || (!cfg.NodeHub.SyncLists && !cfg.NodeHub.SyncBlacklist && !cfg.NodeHub.SyncExempt) {
 		a.mu.Unlock()
 		return nil
 	}
 	oldState := a.hubClient.GetSyncState()
 	oldRemoteBL := toStrSet(oldState.RemoteBlacklist)
+	oldRemoteFT := toStrSet(oldState.RemoteForceTest)
 	oldRemoteEX := toStrSet(oldState.RemoteExempt)
-	if oldState.LastRegionKey != "" && oldState.LastRegionKey != syncPayload.RegionKey {
-		// Switched region: drop old region's remote baseline entries.
-		// localOnly stays entries not in oldRemoteBL/oldRemoteEX.
-	}
+	deletedSet := toStrSet(syncPayload.Deleted)
 
-	localOnlyBL := subtractSet(cfg.IPBlacklist, oldRemoteBL)
-	localOnlyEX := subtractSet(cfg.PostPoolSpeedTest.ExemptList, oldRemoteEX)
+	regionSwitched := oldState.LastRegionKey != "" && oldState.LastRegionKey != syncPayload.RegionKey
 
-	var newBL, newEX []string
-	if cfg.NodeHub.SyncBlacklist {
-		newBL = dedupTrimList(append(append([]string(nil), localOnlyBL...), syncPayload.Blacklist...))
+	var localOnlyBL, localOnlyFT, localOnlyEX []string
+	if regionSwitched {
+		// When moving from Region A -> Region B, drop Region A's lists instead of polluting Region B.
+		localOnlyBL, localOnlyFT, localOnlyEX = nil, nil, nil
 	} else {
-		newBL = dedupTrimList(cfg.IPBlacklist)
-	}
-	if cfg.NodeHub.SyncExempt {
-		newEX = dedupTrimList(append(append([]string(nil), localOnlyEX...), syncPayload.Exempt...))
-	} else {
-		newEX = dedupTrimList(cfg.PostPoolSpeedTest.ExemptList)
+		if syncPayload.BlacklistResetAt == 0 || syncPayload.BlacklistResetAt <= oldState.BlacklistResetAt {
+			localOnlyBL = subtractSet(subtractSet(cfg.IPBlacklist, oldRemoteBL), deletedSet)
+		}
+		if syncPayload.ForceTestResetAt == 0 || syncPayload.ForceTestResetAt <= oldState.ForceTestResetAt {
+			localOnlyFT = subtractSet(subtractSet(cfg.PostPoolSpeedTest.ForceTestList, oldRemoteFT), deletedSet)
+		}
+		if syncPayload.ExemptResetAt == 0 || syncPayload.ExemptResetAt <= oldState.ExemptResetAt {
+			localOnlyEX = subtractSet(subtractSet(cfg.PostPoolSpeedTest.ExemptList, oldRemoteEX), deletedSet)
+		}
 	}
 
-	// Apply server's conflict policy cleanly across blacklist & exempt.
-	remoteBLSet := toStrSet(syncPayload.Blacklist)
-	remoteEXSet := toStrSet(syncPayload.Exempt)
-	policy := hubproto.NormalizeConflictPolicy(syncPayload.ConflictPolicy)
-	switch policy {
-	case hubproto.PolicyExemptFirst:
-		exSet := toStrSet(newEX)
-		filtered := newBL[:0]
-		for _, ip := range newBL {
-			if exSet[ip] && !remoteBLSet[ip] {
-				continue
-			}
-			if exSet[ip] && remoteEXSet[ip] {
-				continue
-			}
-			filtered = append(filtered, ip)
-		}
-		newBL = filtered
-	default:
-		// blacklist_first and latest_wins: authoritative server remote lists override opposite local entries.
-		blSet := toStrSet(newBL)
-		filtered := newEX[:0]
-		for _, ip := range newEX {
-			if blSet[ip] {
-				continue
-			}
-			filtered = append(filtered, ip)
-		}
-		newEX = filtered
-	}
+	mergedBL := append(append([]string(nil), localOnlyBL...), syncPayload.Blacklist...)
+	mergedFT := append(append([]string(nil), localOnlyFT...), syncPayload.ForceTest...)
+	mergedEX := append(append([]string(nil), localOnlyEX...), syncPayload.Exempt...)
+
+	// Enforce exact CIDR & IP mutual exclusivity across all 3 lists matching server policy.
+	newBL, newFT, newEX := hubproto.NormalizeExclusiveThreeLists(mergedBL, mergedFT, mergedEX, syncPayload.ConflictPolicy)
 
 	blChanged := !strSlicesEqual(cfg.IPBlacklist, newBL)
+	ftChanged := !strSlicesEqual(cfg.PostPoolSpeedTest.ForceTestList, newFT)
 	exChanged := !strSlicesEqual(cfg.PostPoolSpeedTest.ExemptList, newEX)
+
 	cfg.IPBlacklist = newBL
+	cfg.PostPoolSpeedTest.ForceTestList = newFT
 	cfg.PostPoolSpeedTest.ExemptList = newEX
 	a.cfg = cfg
 	a.scanner = scanner.New(cfg, a.logger)
 	a.mu.Unlock()
 
 	if a.hubClient != nil {
-		a.hubClient.RecordAppliedSync(syncPayload.RegionKey, syncPayload.Version, syncPayload.Blacklist, syncPayload.Exempt)
+		a.hubClient.RecordAppliedSync(syncPayload)
 	}
-	if (blChanged || exChanged) && a.configPath != "" {
+	if (blChanged || ftChanged || exChanged) && a.configPath != "" {
 		if err := config.Save(a.configPath, cfg); err != nil {
-			a.logger.Warn("写入同步名单到配置失败", "error", err)
+			a.logger.Warn("写入同步三表名单到配置失败", "error", err)
 		}
 	}
 	if blChanged {
 		a.applyBlacklistNow()
 	}
-	if exChanged {
+	if exChanged || ftChanged {
 		a.refreshPinnedPool(ctx, "hub_sync")
 	}
 	a.broadcastState()
-	a.logger.Info("已同步管理端地区名单", "region", syncPayload.RegionKey, "version", syncPayload.Version, "blacklist", len(newBL), "exempt", len(newEX))
+	a.logger.Info("已同步管理端地区三表名单",
+		"region", syncPayload.RegionKey,
+		"version", syncPayload.Version,
+		"blacklist", len(newBL),
+		"force_test", len(newFT),
+		"exempt", len(newEX),
+	)
 	return nil
 }
 

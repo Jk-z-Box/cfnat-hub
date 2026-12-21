@@ -125,6 +125,7 @@ type NodeHubConfig struct {
 	UseTLS           bool          `json:"use_tls"`
 	WSPath           string        `json:"ws_path"`
 	NodeToken        string        `json:"node_token,omitempty"`
+	SyncLists        bool          `json:"sync_lists"`
 	SyncBlacklist    bool          `json:"sync_blacklist"`
 	SyncExempt       bool          `json:"sync_exempt"`
 	SelectedProfiles []string      `json:"selected_profiles"`
@@ -196,7 +197,7 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
-		ConfigVersion:              27,
+		ConfigVersion:              28,
 		Listen:                     "0.0.0.0:1234",
 		IPVersion:                  4,
 		IPSources:                  []string{"https://www.cloudflare.com/ips-v4"},
@@ -263,6 +264,7 @@ func Defaults() Config {
 			ConnectionMode:   "port",
 			ServerPort:       8787,
 			WSPath:           hubproto.DefaultWSPath,
+			SyncLists:        true,
 			SyncBlacklist:    true,
 			SyncExempt:       true,
 			SelectedProfiles: []string{},
@@ -568,6 +570,7 @@ func Migrate(path string) (bool, error) {
 			"server_port":       8787,
 			"use_tls":           false,
 			"ws_path":           hubproto.DefaultWSPath,
+			"sync_lists":        true,
 			"sync_blacklist":    true,
 			"sync_exempt":       true,
 			"selected_profiles": []any{},
@@ -602,13 +605,21 @@ func Migrate(path string) (bool, error) {
 			nh["sync_exempt"] = true
 			changed = true
 		}
+		if _, ok := nh["sync_lists"]; !ok {
+			bl, _ := nh["sync_blacklist"].(bool)
+			ex, _ := nh["sync_exempt"].(bool)
+			nh["sync_lists"] = bl || ex
+			nh["sync_blacklist"] = bl || ex
+			nh["sync_exempt"] = bl || ex
+			changed = true
+		}
 		if _, ok := nh["selected_profiles"]; !ok {
 			nh["selected_profiles"] = []any{}
 			changed = true
 		}
 	}
-	if version, _ := raw["config_version"].(float64); int(version) < 27 {
-		raw["config_version"] = 27
+	if version, _ := raw["config_version"].(float64); int(version) < 28 {
+		raw["config_version"] = 28
 		changed = true
 	}
 	if normalizeRawExclusiveLists(raw) {
@@ -946,6 +957,7 @@ func Set(path, key, value string) error {
 
 // Save validates and writes a full Config struct preserving the existing file's permissions.
 func Save(path string, cfg Config) error {
+	cfg.normalizeExclusiveLists()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -960,6 +972,15 @@ func Save(path string, cfg Config) error {
 		perm = info.Mode().Perm()
 	}
 	return os.WriteFile(path, data, perm)
+}
+
+// HubPendingPath returns the local path persisting offline list reports across restarts.
+func HubPendingPath(cfg Config) string {
+	base := filepath.Dir(cfg.StateFile)
+	if base == "" || base == "." {
+		base = "/var/lib/cfnat"
+	}
+	return filepath.Join(base, "hub-pending.json")
 }
 
 // HubSourcesDir returns the local directory caching Shodan IP source files pulled from the hub server.

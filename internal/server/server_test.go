@@ -157,8 +157,11 @@ func TestOneTimeCodeAndRateLimiter(t *testing.T) {
 	}
 }
 
-func TestRegionAggregationConflictAndTombstone(t *testing.T) {
+func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	hs := newHubStore(t.TempDir())
+	cur := time.Now()
+	hs.nowFn = func() time.Time { return cur }
+
 	reg := region.Region{Province: "广东省", City: "广州市", District: "天河区", ISP: "电信"}
 	_, _ = hs.registerOrUpdateNode("n1", "N1", reg, "port", "1.1.1.1", "v1", nil)
 	_, _ = hs.registerOrUpdateNode("n2", "N2", reg, "cdn", "2.2.2.2", "v1", nil)
@@ -169,7 +172,7 @@ func TestRegionAggregationConflictAndTombstone(t *testing.T) {
 		t.Fatalf("unset region should be ignored: k=%q ch=%v err=%v", k, ch, err)
 	}
 
-	// Default policy: blacklist_first.
+	// Default policy: blacklist > force_test > exempt.
 	key, changed, err := hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.1", "104.16.0.2"},
 		AddExempt:    []string{"104.16.0.3"},
@@ -177,39 +180,144 @@ func TestRegionAggregationConflictAndTombstone(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("expected changed=true, err=%v", err)
 	}
-	// N2 reports 104.16.0.1 as exempt (conflicts with blacklist) -> blacklist_first rejects.
+	// N2 reports 104.16.0.1 as exempt (conflicts with blacklist) -> rejected.
 	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddExempt: []string{"104.16.0.1"},
 	})
 	if changed {
 		t.Fatal("blacklist_first should keep 104.16.0.1 in blacklist")
 	}
+
+	// Blacklist recovery -> enters force_test (NOT exempt!).
+	// Anti-ping-pong: n2 within 60m cooldown is rejected.
+	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.16.0.1"},
+	})
+	if changed {
+		t.Fatal("cross-node automated recovery within cooldown should be blocked")
+	}
+	// After 61m cooldown -> transitions to force_test.
+	cur = cur.Add(61 * time.Minute)
+	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.16.0.1"},
+	})
+	if !changed {
+		t.Fatal("expected MoveToForceTest after cooldown to succeed")
+	}
+	// Automated AddExempt MUST NOT override force_test under blacklist_first!
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		AddExempt: []string{"104.16.0.1"},
+	})
+	if changed {
+		t.Fatal("automated exempt must NOT override force_test under default policy")
+	}
 	exp := hs.exportRegionLists(key)
-	if len(exp.Blacklist) != 2 || len(exp.Exempt) != 1 {
-		t.Fatalf("unexpected exported lists: %+v", exp)
+	if len(exp.ForceTest) != 1 || exp.ForceTest[0] != "104.16.0.1" {
+		t.Fatalf("expected 104.16.0.1 in force_test, got %+v", exp)
 	}
 
-	// Manual delete creates tombstone preventing resurrection.
+	// Cooling eviction removes from exempt cleanly.
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		EvictExempt: []string{"104.16.0.3"},
+	})
+	if !changed {
+		t.Fatal("expected EvictExempt to remove 104.16.0.3")
+	}
+	exp = hs.exportRegionLists(key)
+	if len(exp.Exempt) != 0 {
+		t.Fatalf("expected exempt empty after eviction, got %+v", exp.Exempt)
+	}
+
+	// Manual delete blocks STALE snapshot, but ALLOWS fresh live report (snapshot=false)!
 	if err := hs.manualDeleteIP(key, "104.16.0.2"); err != nil {
 		t.Fatal(err)
 	}
 	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
 		AddBlacklist: []string{"104.16.0.2"},
+		Snapshot:     true,
 	})
 	if changed {
-		t.Fatal("manual delete tombstone must prevent node resurrection")
+		t.Fatal("stale snapshot must NOT resurrect recently deleted IP")
 	}
-
-	// Switching to latest_wins allows n2 to move 104.16.0.1 to exempt.
-	_, _ = hs.setConflictPolicy(hubproto.PolicyLatestWins)
 	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
-		AddExempt: []string{"104.16.0.1"},
+		AddBlacklist: []string{"104.16.0.2"},
+		Snapshot:     false,
 	})
 	if !changed {
-		t.Fatal("latest_wins should allow switching 104.16.0.1 to exempt")
+		t.Fatal("fresh live report MUST be allowed to re-add deleted IP")
 	}
+
+	// Explicit lock/unlock.
+	locked, err := hs.manualToggleLock(key, "104.16.0.2")
+	if err != nil || !locked {
+		t.Fatalf("toggle lock failed: locked=%v err=%v", locked, err)
+	}
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		MoveToForceTest: []string{"104.16.0.2"},
+		Manual:          true,
+	})
+	if changed {
+		t.Fatal("locked entry must block node overwrite")
+	}
+	locked, _ = hs.manualToggleLock(key, "104.16.0.2")
+	if locked {
+		t.Fatal("expected unlock to set locked=false")
+	}
+
+	// Multi-node blacklist quorum = 2.
+	_, _ = hs.setListSettings(hubproto.PolicyBlacklistFirst, 2, 60)
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.18.0.9"},
+	})
+	if changed {
+		t.Fatal("quorum=2 must NOT promote on first node vote")
+	}
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.18.0.9"},
+	})
+	if changed {
+		t.Fatal("duplicate vote from same node must NOT satisfy quorum=2")
+	}
+	_, changed, _ = hs.applyNodeListsReport("n2", reg, hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.18.0.9"},
+	})
+	if !changed {
+		t.Fatal("second distinct node vote MUST promote under quorum=2")
+	}
+
+	// CIDR overlap exclusivity: 104.16.10.0/24 in blacklist covers 104.16.10.5 in exempt.
+	_, _ = hs.manualAddIPs(key, listTypeExempt, []string{"104.16.10.5"})
+	_, _ = hs.manualAddIPs(key, listTypeBlacklist, []string{"104.16.10.0/24"})
 	exp = hs.exportRegionLists(key)
-	if len(exp.Blacklist) != 0 || len(exp.Exempt) != 2 {
-		t.Fatalf("unexpected lists after latest_wins: %+v", exp)
+	for _, ip := range exp.Exempt {
+		if ip == "104.16.10.5" {
+			t.Fatalf("CIDR 104.16.10.0/24 in blacklist should have removed covered 104.16.10.5 from exempt: %+v", exp)
+		}
+	}
+
+	// Clear resets watermark and rejects stale snapshot, then allows fresh report!
+	if err := hs.manualClearGroup(key, listTypeBlacklist); err != nil {
+		t.Fatal(err)
+	}
+	expAfterClear := hs.exportRegionLists(key)
+	if len(expAfterClear.Blacklist) != 0 {
+		t.Fatalf("expected blacklist empty after clear, got %+v", expAfterClear.Blacklist)
+	}
+	cur = cur.Add(2 * time.Second)
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		AddBlacklist:         []string{"104.16.0.2"},
+		Snapshot:             true,
+		LastBlacklistResetAt: expAfterClear.BlacklistResetAt - 10,
+	})
+	if changed {
+		t.Fatal("stale pre-reset snapshot must be ignored after clear")
+	}
+	_, _ = hs.setListSettings(hubproto.PolicyBlacklistFirst, 1, 60)
+	_, changed, _ = hs.applyNodeListsReport("n1", reg, hubproto.ListsReportPayload{
+		AddBlacklist: []string{"104.16.0.2"},
+		Snapshot:     false,
+	})
+	if !changed {
+		t.Fatal("fresh live report after clear must succeed immediately")
 	}
 }

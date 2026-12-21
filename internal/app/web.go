@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 	"github.com/Jk-z-Box/cfnat-hub/internal/shodan"
 )
@@ -479,6 +480,7 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.app.mu.Lock()
 	oldBL := append([]string(nil), w.app.cfg.IPBlacklist...)
+	oldFT := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ExemptList...)
 	w.app.mu.Unlock()
 	for key, value := range updates {
@@ -497,8 +499,17 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 		w.app.mu.Unlock()
 		if w.app.hubClient != nil {
 			addBL, remBL := diffStringSlices(oldBL, cfg.IPBlacklist)
+			addFT, remFT := diffStringSlices(oldFT, cfg.PostPoolSpeedTest.ForceTestList)
 			addEX, remEX := diffStringSlices(oldEX, cfg.PostPoolSpeedTest.ExemptList)
-			w.app.hubClient.ReportLists(addBL, remBL, addEX, remEX, false)
+			w.app.hubClient.ReportPayload(hubproto.ListsReportPayload{
+				AddBlacklist:    addBL,
+				RemoveBlacklist: remBL,
+				AddForceTest:    addFT,
+				RemoveForceTest: remFT,
+				AddExempt:       addEX,
+				RemoveExempt:    remEX,
+				Manual:          true,
+			})
 		}
 	}
 	w.app.refreshPinnedPool(r.Context(), "web_config")
@@ -523,8 +534,11 @@ func (w *webServer) handleCFNatClearLists(rw http.ResponseWriter, r *http.Reques
 		w.redirect(rw, "清空名单失败："+err.Error())
 		return
 	}
+	if w.app.hubClient != nil {
+		w.app.hubClient.ClearSyncBaseline()
+	}
 	w.app.broadcastState()
-	w.redirect(rw, "已清空 IP 黑名单、IP 入池免测速名单、IP 入池不免测速名单。")
+	w.redirect(rw, "已清空本机三个名单；如已对接管理端，下次同步将拉回地区共享名单，如需清空全区请到管理端操作。")
 }
 
 func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Request) {
@@ -587,6 +601,11 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 	}
 	content = string(append(normalizedContent, '\n'))
 	old, _ := os.ReadFile(w.app.configPath)
+	w.app.mu.Lock()
+	oldBL := append([]string(nil), w.app.cfg.IPBlacklist...)
+	oldFT := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ForceTestList...)
+	oldEX := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ExemptList...)
+	w.app.mu.Unlock()
 	info, err := os.Stat(w.app.configPath)
 	if err != nil {
 		w.render(rw, "配置文件保存失败："+err.Error())
@@ -606,6 +625,20 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 		w.app.cfg = cfg
 		w.app.scanner = scanner.New(cfg, w.app.logger)
 		w.app.mu.Unlock()
+		if w.app.hubClient != nil {
+			addBL, remBL := diffStringSlices(oldBL, cfg.IPBlacklist)
+			addFT, remFT := diffStringSlices(oldFT, cfg.PostPoolSpeedTest.ForceTestList)
+			addEX, remEX := diffStringSlices(oldEX, cfg.PostPoolSpeedTest.ExemptList)
+			w.app.hubClient.ReportPayload(hubproto.ListsReportPayload{
+				AddBlacklist:    addBL,
+				RemoveBlacklist: remBL,
+				AddForceTest:    addFT,
+				RemoveForceTest: remFT,
+				AddExempt:       addEX,
+				RemoveExempt:    remEX,
+				Manual:          true,
+			})
+		}
 	}
 	w.app.refreshPinnedPool(r.Context(), "web_config_file")
 	if _, dnsNeedsSync := w.app.applyBlacklistNow(); dnsNeedsSync {
@@ -1043,7 +1076,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-
 <div class="summary-grid" style="margin:12px 0">
   <div class="card"><b>对接状态</b><div class="value" id="hub-state-text">未启用</div><div class="muted" id="hub-last-sync"></div></div>
   <div class="card"><b>节点地区分组</b><div class="value" id="hub-region-text">{{if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}}{{else}}未设置地区{{end}}</div><div class="muted">未设置地区时仍可获取 IP 源</div></div>
-  <div class="card"><b>远端黑名单 / 免测</b><div class="value"><span id="hub-bl-cnt">0</span> / <span id="hub-ex-cnt">0</span></div><div class="muted" id="hub-policy-text">冲突策略: -</div></div>
+  <div class="card"><b>远端黑 / 不免测 / 免测</b><div class="value"><span id="hub-bl-cnt">0</span> / <span id="hub-ft-cnt">0</span> / <span id="hub-ex-cnt">0</span></div><div class="muted" id="hub-policy-text">策略: -</div></div>
 </div>
 <p id="hub-last-err" class="hint" style="color:var(--red)"></p>
 <form method="post" action="/cfnat/hub/config">
@@ -1073,10 +1106,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-
   <div id="hub-tls-wrap"><label><input style="width:auto" type="checkbox" name="use_tls" value="1" {{if .Config.NodeHub.UseTLS}}checked{{end}}> 端口模式启用 TLS 加密（WSS）</label></div>
   <label>对接口令（首次对接必填：支持固定口令 / Google Authenticator 6位动态码 / 一次性口令）</label>
   <input name="passcode" type="password" autocomplete="off" placeholder="{{if .Config.NodeHub.NodeToken}}已保存长期凭证，留空保持当前对接；重新配对请填写口令{{else}}请输入管理端对接口令{{end}}">
-  <div class="grid">
-    <label><input style="width:auto" type="checkbox" name="sync_blacklist" value="1" {{if .Config.NodeHub.SyncBlacklist}}checked{{end}}> 同步并上报黑名单</label>
-    <label><input style="width:auto" type="checkbox" name="sync_exempt" value="1" {{if .Config.NodeHub.SyncExempt}}checked{{end}}> 同步并上报免测名单</label>
-  </div>
+  <label><input style="width:auto" type="checkbox" name="sync_lists" value="1" {{if .Config.NodeHub.SyncLists}}checked{{end}}> 启用地区三表协同（黑名单 / 不免测观察 / 免测名单）</label>
   <div class="actions">
     <button type="submit">保存并对接</button>
     <button type="submit" class="secondary" form="hub-sync-form">立即同步</button>
@@ -1141,9 +1171,10 @@ function renderHubStatus(h){
   setText('hub-last-sync',h.last_sync_at?('最近同步: '+h.last_sync_at):'');
   setText('hub-region-text',h.region_label||'未设置地区');
   setText('hub-bl-cnt',h.remote_blacklist_count||0);
+  setText('hub-ft-cnt',h.remote_force_test_count||0);
   setText('hub-ex-cnt',h.remote_exempt_count||0);
-  const pMap={blacklist_first:'黑名单优先',latest_wins:'最新操作优先',exempt_first:'免测优先'};
-  setText('hub-policy-text','冲突策略: '+(pMap[h.conflict_policy]||'-'));
+  const pMap={blacklist_first:'黑>观察>免',latest_wins:'最新优先',exempt_first:'免测优先'};
+  setText('hub-policy-text','策略: '+(pMap[h.conflict_policy]||'-')+(h.blacklist_quorum>1?(' · 拉黑门槛 '+h.blacklist_quorum+' 台'):''));
   setText('hub-last-err',h.last_error||'');
   const box=document.getElementById('hub-profiles-list');
   if(box){

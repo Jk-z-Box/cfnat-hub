@@ -197,10 +197,12 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		SaveToken: func(token string) error {
 			return app.saveHubToken(token)
 		},
-		GetLocalLists: func() ([]string, []string) {
+		GetLocalLists: func() ([]string, []string, []string) {
 			app.mu.Lock()
 			defer app.mu.Unlock()
-			return append([]string(nil), app.cfg.IPBlacklist...), append([]string(nil), app.cfg.PostPoolSpeedTest.ExemptList...)
+			return append([]string(nil), app.cfg.IPBlacklist...),
+				append([]string(nil), app.cfg.PostPoolSpeedTest.ForceTestList...),
+				append([]string(nil), app.cfg.PostPoolSpeedTest.ExemptList...)
 		},
 		ApplySyncLists: func(syncPayload hubproto.RegionListsSyncPayload) error {
 			return app.applyHubSyncLists(context.Background(), syncPayload)
@@ -1140,7 +1142,7 @@ func (a *App) addPostPoolSpeedExemptIPs(ips []netip.Addr) bool {
 		for _, ip := range added {
 			addedStr = append(addedStr, ip.String())
 		}
-		a.hubClient.ReportLists(nil, nil, addedStr, nil, false)
+		a.hubClient.ReportPayload(hubproto.ListsReportPayload{AddExempt: addedStr})
 	}
 	return true
 }
@@ -1276,11 +1278,11 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr) {
 	}
 	a.logger.Info("黑名单 IP 测速达标，已解除黑名单并加入入池不免测速名单", "restored", removed)
 	if a.hubClient != nil && len(restored) > 0 {
-		remStr := make([]string, 0, len(restored))
+		moveStr := make([]string, 0, len(restored))
 		for _, ip := range restored {
-			remStr = append(remStr, ip.String())
+			moveStr = append(moveStr, ip.String())
 		}
-		a.hubClient.ReportLists(nil, remStr, nil, nil, false)
+		a.hubClient.ReportPayload(hubproto.ListsReportPayload{MoveToForceTest: moveStr})
 	}
 }
 
@@ -1370,7 +1372,11 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 			a.mu.Unlock()
 			a.logger.Warn("入池后测速低速 IP 已实时加入黑名单", "ip", ip.String())
 			if a.hubClient != nil {
-				a.hubClient.ReportLists([]string{ip.String()}, nil, nil, nil, false)
+				rep := hubproto.ListsReportPayload{AddBlacklist: []string{ip.String()}}
+				if forceChanged {
+					rep.RemoveForceTest = []string{ip.String()}
+				}
+				a.hubClient.ReportPayload(rep)
 			}
 		}
 	}
@@ -1762,6 +1768,9 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		ips := addrsMapKeys(evictedPinned)
 		a.logger.Warn("免测速固定 IP 长期停留冷却池，已从免测速名单移除", "evicted", len(ips), "ips", strings.Join(ips, ","))
 		a.persistPostPoolExemptList()
+		if a.hubClient != nil {
+			a.hubClient.ReportPayload(hubproto.ListsReportPayload{EvictExempt: ips})
+		}
 	}
 	if reordered {
 		a.logger.Debug("转发池已按最新延迟重新排序", "primary_ip", valueOr(a.primaryIP(pool), "暂无"))
@@ -2004,6 +2013,9 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 			ips := addrsMapKeys(evictedPinned)
 			a.logger.Warn("免测速固定 IP 长期停留冷却池，已从免测速名单移除", "evicted", len(ips), "ips", strings.Join(ips, ","))
 			a.persistPostPoolExemptList()
+			if a.hubClient != nil {
+				a.hubClient.ReportPayload(hubproto.ListsReportPayload{EvictExempt: ips})
+			}
 			a.saveState()
 		}
 		return healthStatus{allHealthy: false, healthyCount: len(recovery)}

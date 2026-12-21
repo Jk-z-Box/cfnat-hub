@@ -39,10 +39,14 @@ func conflictPolicyLabel(p string) string {
 }
 
 func listTypeLabel(t string) string {
-	if t == listTypeExempt {
+	switch t {
+	case listTypeForceTest:
+		return "不免测名单"
+	case listTypeExempt:
 		return "免测名单"
+	default:
+		return "黑名单"
 	}
-	return "黑名单"
 }
 
 func fmtTime(t time.Time) string {
@@ -109,7 +113,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
 	nodes := s.hub.store.listNodes()
 	onlineMap := s.hub.onlineIDs()
 	onlineCount := len(onlineMap)
-	regionGroups, blTotal, exTotal := s.hub.store.regionStats()
+	regionGroups, blTotal, ftTotal, exTotal := s.hub.store.regionStats()
 	regionViews := s.hub.store.listRegionViews(search)
 
 	profileNames := sortedKeys(cfg.Profiles)
@@ -181,6 +185,8 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
   details.group{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;margin:10px 0;padding:12px;}
   details.group>summary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;}
   .two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px;}
+  .three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:12px;}
+  @media (max-width:1100px){.three-col{grid-template-columns:1fr;}}
   .ip-list{max-height:300px;overflow:auto;border:1px solid #e5ebf3;border-radius:8px;background:#fff;}
   .ip-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px;}
   .ip-item:last-child{border-bottom:0;}
@@ -205,7 +211,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
     <a href="/?tab=overview" class="` + tabClass(activeTab, "overview") + `">总览</a>
     <a href="/?tab=profiles" class="` + tabClass(activeTab, "profiles") + `">Shodan 配置 (` + esc(len(profileNames)) + `)</a>
     <a href="/?tab=nodes" class="` + tabClass(activeTab, "nodes") + `">节点管理 (` + esc(onlineCount) + `/` + esc(len(nodes)) + `)</a>
-    <a href="/?tab=lists" class="` + tabClass(activeTab, "lists") + `">黑名单/免测 (` + esc(blTotal+exTotal) + `)</a>
+    <a href="/?tab=lists" class="` + tabClass(activeTab, "lists") + `">三表名单 (` + esc(blTotal+ftTotal+exTotal) + `)</a>
     <a href="/?tab=auth" class="` + tabClass(activeTab, "auth") + `">对接口令</a>
     <a href="/?tab=backup" class="` + tabClass(activeTab, "backup") + `">备份恢复</a>
     <a href="/?tab=settings" class="` + tabClass(activeTab, "settings") + `">面板设置</a>
@@ -229,7 +235,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
 	case "settings":
 		s.writeSettingsTab(&b, cfg)
 	default:
-		s.writeOverviewTab(&b, status, len(profileNames), sharedCount, ipSum, onlineCount, len(nodes), regionGroups, blTotal, exTotal, auth)
+		s.writeOverviewTab(&b, status, len(profileNames), sharedCount, ipSum, onlineCount, len(nodes), regionGroups, blTotal, ftTotal, exTotal, auth)
 	}
 
 	b.WriteString(`</main>
@@ -263,14 +269,14 @@ func tabClass(cur, target string) string {
 	return ""
 }
 
-func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, sharedCount, ipSum, onlineCount, totalNodes, regionGroups, blTotal, exTotal int, auth HubAuthConfig) {
+func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, sharedCount, ipSum, onlineCount, totalNodes, regionGroups, blTotal, ftTotal, exTotal int, auth HubAuthConfig) {
 	b.WriteString(`<section>
   <h2>系统运行总览</h2>
   <div class="grid">
     <div class="card"><div class="k">Shodan 抓取状态</div><div class="v">` + esc(stateLabel(st.State)) + `</div><div class="s">最近成功：` + esc(orDash(st.LastSuccessAt)) + `</div></div>
     <div class="card"><div class="k">Shodan 配置 / 共享</div><div class="v">` + esc(profCount) + ` / ` + esc(sharedCount) + `</div><div class="s">总 IP 数：` + esc(ipSum) + `</div></div>
     <div class="card"><div class="k">在线节点 / 已对接</div><div class="v">` + esc(onlineCount) + ` / ` + esc(totalNodes) + `</div><div class="s">WebSocket 实时长连接</div></div>
-    <div class="card"><div class="k">已聚合地区</div><div class="v">` + esc(regionGroups) + `</div><div class="s">黑名单 ` + esc(blTotal) + ` · 免测 ` + esc(exTotal) + `</div></div>
+    <div class="card"><div class="k">已聚合地区</div><div class="v">` + esc(regionGroups) + `</div><div class="s">黑 ` + esc(blTotal) + ` · 不免测 ` + esc(ftTotal) + ` · 免测 ` + esc(exTotal) + `</div></div>
   </div>`)
 	if st.LastError != "" {
 		b.WriteString(`<h3>最近 Shodan 错误</h3><pre>` + esc(st.LastError) + `</pre>`)
@@ -453,7 +459,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			toggleBtn(n.NodeID, "allow_upload", "上报", n.AllowUpload) +
 			toggleBtn(n.NodeID, "allow_download", "下发", n.AllowDownload) +
 			toggleBtn(n.NodeID, "allow_ip_sources", "IP源", n.AllowIPSources) + `</div></td>
-      <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
+      <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 观察 ` + esc(n.ContributedForceTest) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
       <td class="small">` + esc(fmtTime(n.LastSeenAt)) + `</td>
       <td><div style="display:flex;gap:4px;flex-wrap:wrap;">
         <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
@@ -476,94 +482,126 @@ func toggleBtn(nodeID, field, label string, active bool) string {
 
 func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search string) {
 	b.WriteString(`<section>
-  <h2>分地区黑名单 / 免测名单</h2>
+  <h2>分地区三表名单管理（黑名单 / 不免测观察 / 免测）</h2>
   <div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end;">
-    <form method="post" action="/hub/lists/policy" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+    <form method="post" action="/hub/lists/settings" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
       <div>
-        <label style="margin-top:0;">同地区黑名单 / 免测冲突策略</label>
-        <select name="conflict_policy" style="min-width:210px;">` +
-		opt(hubproto.PolicyBlacklistFirst, "黑名单优先（默认）", auth.ConflictPolicy) +
+        <label style="margin-top:0;">冲突优先级策略</label>
+        <select name="conflict_policy" style="min-width:190px;">` +
+		opt(hubproto.PolicyBlacklistFirst, "黑 > 不免测 > 免测（默认）", auth.ConflictPolicy) +
 		opt(hubproto.PolicyLatestWins, "最新操作优先", auth.ConflictPolicy) +
-		opt(hubproto.PolicyExemptFirst, "免测名单优先", auth.ConflictPolicy) + `
+		opt(hubproto.PolicyExemptFirst, "免测优先", auth.ConflictPolicy) + `
         </select>
       </div>
-      <button type="submit">应用并广播</button>
+      <div>
+        <label style="margin-top:0;">多节点拉黑门槛（台）</label>
+        <input name="blacklist_quorum" type="number" min="1" max="10" value="` + esc(auth.BlacklistQuorum) + `" style="width:120px;">
+      </div>
+      <div>
+        <label style="margin-top:0;">跨节点恢复冷却（分钟）</label>
+        <input name="recover_cooldown_minutes" type="number" min="0" max="10080" value="` + esc(auth.RecoverCooldownMinutes) + `" style="width:140px;">
+      </div>
+      <button type="submit">保存并广播</button>
     </form>
     <form method="get" action="/" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
       <input type="hidden" name="tab" value="lists">
-      <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:210px;"></div>
+      <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:190px;"></div>
       <button class="sec" type="submit">搜索</button>
       <a class="btn ghost" href="/?tab=lists">重置</a>
     </form>
   </div>
-  <p class="hint">同地区多台节点上报的数据自动汇总去重；管理端手动删除会记录墓碑，防止离线节点重连后复活已删除 IP；未设置地区的节点不参与收集与下发。</p>`)
+  <p class="hint">完整对齐原版 <code>cfnat-linux</code> 三表状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
 
 	if len(groups) == 0 {
 		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)
 		return
 	}
 	for _, g := range groups {
+		voteBadge := ""
+		if len(g.PendingVotes) > 0 {
+			voteBadge = ` <span class="badge warn">待确认拉黑 ` + esc(len(g.PendingVotes)) + `</span>`
+		}
 		b.WriteString(`<details class="group" open>
   <summary>
     <span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · v` + esc(g.Version) + `)</span></span>
-    <span><span class="badge off">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge on">免测 ` + esc(len(g.Exempt)) + `</span></span>
-  </summary>
-  <div class="two-col">
-    <div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <strong>黑名单（` + esc(len(g.Blacklist)) + `）</strong>
-        <div style="display:flex;gap:4px;">
-          <a class="btn ghost sm" href="/hub/lists/export?region_key=` + url.QueryEscape(g.Key) + `&list_type=blacklist">导出 TXT</a>
-          <form method="post" action="/hub/lists/clear" class="inline-form" onsubmit="return confirm('确认清空该地区黑名单？');"><input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="blacklist"><button class="danger sm" type="submit">清空</button></form>
-        </div>
-      </div>
-      <form method="post" action="/hub/lists/add" style="display:flex;gap:6px;margin-bottom:8px;">
-        <input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="blacklist">
-        <input name="ips" placeholder="手动添加 IP/CIDR，逗号分隔">
-        <button class="sm" type="submit">添加</button>
-      </form>
-      <div class="ip-list">`)
-		if len(g.Blacklist) == 0 {
-			b.WriteString(`<div class="ip-item"><span class="small">暂无记录</span></div>`)
+    <span><span class="badge off">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + `</span>
+  </summary>`)
+		if len(g.PendingVotes) > 0 {
+			b.WriteString(`<div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;"><strong>多节点拉黑门槛待确认（未生效、暂不广播）：</strong> `)
+			for _, pv := range g.PendingVotes {
+				b.WriteString(`<span class="badge warn" style="margin:2px;">` + esc(pv.IP) + ` (` + esc(pv.Voters) + `/` + esc(pv.Needed) + `)</span> `)
+			}
+			b.WriteString(`</div>`)
 		}
-		for _, e := range g.Blacklist {
-			b.WriteString(renderIPItem(g.Key, e, listTypeExempt, "移至免测"))
-		}
-		b.WriteString(`</div></div>
-    <div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-        <strong>免测名单（` + esc(len(g.Exempt)) + `）</strong>
-        <div style="display:flex;gap:4px;">
-          <a class="btn ghost sm" href="/hub/lists/export?region_key=` + url.QueryEscape(g.Key) + `&list_type=exempt">导出 TXT</a>
-          <form method="post" action="/hub/lists/clear" class="inline-form" onsubmit="return confirm('确认清空该地区免测名单？');"><input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="exempt"><button class="danger sm" type="submit">清空</button></form>
-        </div>
-      </div>
-      <form method="post" action="/hub/lists/add" style="display:flex;gap:6px;margin-bottom:8px;">
-        <input type="hidden" name="region_key" value="` + esc(g.Key) + `"><input type="hidden" name="list_type" value="exempt">
-        <input name="ips" placeholder="手动添加 IP/CIDR，逗号分隔">
-        <button class="sm" type="submit">添加</button>
-      </form>
-      <div class="ip-list">`)
-		if len(g.Exempt) == 0 {
-			b.WriteString(`<div class="ip-item"><span class="small">暂无记录</span></div>`)
-		}
-		for _, e := range g.Exempt {
-			b.WriteString(renderIPItem(g.Key, e, listTypeBlacklist, "移至黑名单"))
-		}
-		b.WriteString(`</div></div></div></details>`)
+		b.WriteString(`<div class="three-col">`)
+		writeListColumn(b, g.Key, listTypeBlacklist, "黑名单", g.Blacklist)
+		writeListColumn(b, g.Key, listTypeForceTest, "不免测（观察）", g.ForceTest)
+		writeListColumn(b, g.Key, listTypeExempt, "免测名单", g.Exempt)
+		b.WriteString(`</div></details>`)
 	}
 	b.WriteString(`</section>`)
 }
 
-func renderIPItem(regionKey string, e *RegionIPEntry, moveTo, moveLabel string) string {
-	src := fmt.Sprintf("来源 %d", len(e.Sources))
-	if e.Manual {
-		src = "手动"
+func writeListColumn(b *strings.Builder, regionKey, listType, title string, items []*RegionIPEntry) {
+	b.WriteString(`<div>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:4px;">
+    <strong>` + esc(title) + `（` + esc(len(items)) + `）</strong>
+    <div style="display:flex;gap:4px;">
+      <a class="btn ghost sm" href="/hub/lists/export?region_key=` + url.QueryEscape(regionKey) + `&list_type=` + esc(listType) + `">导出</a>
+      <form method="post" action="/hub/lists/clear" class="inline-form" onsubmit="return confirm('确认清空该地区未锁定的` + esc(title) + `？清空后节点可立即重新收集。');"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="list_type" value="` + esc(listType) + `"><button class="danger sm" type="submit">清空</button></form>
+    </div>
+  </div>
+  <form method="post" action="/hub/lists/add" style="display:flex;gap:6px;margin-bottom:8px;">
+    <input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="list_type" value="` + esc(listType) + `">
+    <input name="ips" placeholder="手动添加 IP/CIDR，逗号分隔">
+    <button class="sm" type="submit">添加</button>
+  </form>
+  <div class="ip-list">`)
+	if len(items) == 0 {
+		b.WriteString(`<div class="ip-item"><span class="small">暂无记录</span></div>`)
 	}
-	return `<div class="ip-item">
-  <div><code>` + esc(e.IP) + `</code> <span class="small">` + esc(src) + ` · ` + esc(fmtTime(e.UpdatedAt)) + `</span></div>
-  <div style="display:flex;gap:4px;">
-    <form method="post" action="/hub/lists/move" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><input type="hidden" name="to_type" value="` + esc(moveTo) + `"><button class="ghost sm" type="submit">` + esc(moveLabel) + `</button></form>
+	for _, e := range items {
+		b.WriteString(renderIPItem(regionKey, listType, e))
+	}
+	b.WriteString(`</div></div>`)
+}
+
+func renderIPItem(regionKey, curType string, e *RegionIPEntry) string {
+	src := e.LastSource
+	if src == "" {
+		src = "-"
+	} else if src == "manual" {
+		src = "手动"
+	} else if len(src) > 6 {
+		src = src[:6]
+	}
+	lockBadge := ""
+	lockLabel := "锁定"
+	lockCls := "ghost sm"
+	if e.Locked {
+		lockBadge = `<span class="badge blue">已锁</span> `
+		lockLabel = "解锁"
+		lockCls = "sec sm"
+	}
+	var moveBtns strings.Builder
+	targets := []struct{ t, l string }{
+		{listTypeBlacklist, "→黑"},
+		{listTypeForceTest, "→观察"},
+		{listTypeExempt, "→免"},
+	}
+	for _, tgt := range targets {
+		if tgt.t == curType {
+			continue
+		}
+		moveBtns.WriteString(`<form method="post" action="/hub/lists/move" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><input type="hidden" name="to_type" value="` + esc(tgt.t) + `"><button class="ghost sm" type="submit">` + tgt.l + `</button></form>`)
+	}
+	return `<div class="ip-item" style="flex-direction:column;align-items:stretch;gap:4px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+    <div>` + lockBadge + `<code>` + esc(e.IP) + `</code> <span class="small">` + esc(src) + ` · ` + esc(fmtTime(e.UpdatedAt)) + `</span></div>
+  </div>
+  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+    <form method="post" action="/hub/lists/lock" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><button class="` + lockCls + `" type="submit">` + lockLabel + `</button></form>
+    ` + moveBtns.String() + `
     <form method="post" action="/hub/lists/delete" class="inline-form"><input type="hidden" name="region_key" value="` + esc(regionKey) + `"><input type="hidden" name="ip" value="` + esc(e.IP) + `"><button class="danger sm" type="submit">删除</button></form>
   </div>
 </div>`

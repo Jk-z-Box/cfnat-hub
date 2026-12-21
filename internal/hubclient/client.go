@@ -40,13 +40,17 @@ func profileSlug(name string) string {
 	return s
 }
 
-// SyncState tracks the last lists pushed by the server so local vs remote entries stay loop-free.
+// SyncState tracks the last 3-list state pushed by the server so local vs remote entries stay loop-free.
 type SyncState struct {
-	LastRegionKey   string   `json:"last_region_key"`
-	Version         int64    `json:"version"`
-	RemoteBlacklist []string `json:"remote_blacklist"`
-	RemoteExempt    []string `json:"remote_exempt"`
-	LastSyncAt      string   `json:"last_sync_at,omitempty"`
+	LastRegionKey    string   `json:"last_region_key"`
+	Version          int64    `json:"version"`
+	RemoteBlacklist  []string `json:"remote_blacklist"`
+	RemoteForceTest  []string `json:"remote_force_test"`
+	RemoteExempt     []string `json:"remote_exempt"`
+	BlacklistResetAt int64    `json:"blacklist_reset_at,omitempty"`
+	ForceTestResetAt int64    `json:"force_test_reset_at,omitempty"`
+	ExemptResetAt    int64    `json:"exempt_reset_at,omitempty"`
+	LastSyncAt       string   `json:"last_sync_at,omitempty"`
 }
 
 // Status captures the live node hub connection status for the Web UI and SSE stream.
@@ -66,7 +70,10 @@ type Status struct {
 	LastError            string                    `json:"last_error,omitempty"`
 	LastSyncAt           string                    `json:"last_sync_at,omitempty"`
 	ConflictPolicy       string                    `json:"conflict_policy,omitempty"`
+	BlacklistQuorum      int                       `json:"blacklist_quorum"`
+	SyncLists            bool                      `json:"sync_lists"`
 	RemoteBlacklistCount int                       `json:"remote_blacklist_count"`
+	RemoteForceTestCount int                       `json:"remote_force_test_count"`
 	RemoteExemptCount    int                       `json:"remote_exempt_count"`
 	AllowUpload          bool                      `json:"allow_upload"`
 	AllowDownload        bool                      `json:"allow_download"`
@@ -80,7 +87,7 @@ type Status struct {
 type Callbacks struct {
 	GetConfig      func() config.Config
 	SaveToken      func(token string) error
-	GetLocalLists  func() (blacklist []string, exempt []string)
+	GetLocalLists  func() (blacklist, forceTest, exempt []string)
 	ApplySyncLists func(syncPayload hubproto.RegionListsSyncPayload) error
 	OnIPSources    func(updatedProfiles []string)
 }
@@ -99,8 +106,9 @@ type Client struct {
 	state       string
 	lastError   string
 	lastSyncAt  string
-	policy      string
-	nodeInfo    hubproto.NodeInfo
+	policy          string
+	blacklistQuorum int
+	nodeInfo        hubproto.NodeInfo
 	profiles    []hubproto.ProfileSummary
 	pendingReps []hubproto.ListsReportPayload
 	syncState   SyncState
@@ -126,7 +134,44 @@ func New(logger *slog.Logger, version string, cb Callbacks) *Client {
 		stopAll:  make(chan struct{}),
 	}
 	c.loadSyncState()
+	c.loadPendingReports()
 	return c
+}
+
+func (c *Client) pendingPath() string {
+	return config.HubPendingPath(c.cb.GetConfig())
+}
+
+func (c *Client) loadPendingReports() {
+	data, err := os.ReadFile(c.pendingPath())
+	if err != nil {
+		return
+	}
+	var reps []hubproto.ListsReportPayload
+	if json.Unmarshal(data, &reps) == nil && len(reps) > 0 {
+		c.mu.Lock()
+		c.pendingReps = reps
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) savePendingReportsLocked() {
+	path := c.pendingPath()
+	if len(c.pendingReps) == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return
+	}
+	data, err := json.Marshal(c.pendingReps)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 func (c *Client) syncStatePath() string {
@@ -320,7 +365,10 @@ func (c *Client) Status() Status {
 		LastError:            c.lastError,
 		LastSyncAt:           c.lastSyncAt,
 		ConflictPolicy:       c.policy,
+		BlacklistQuorum:      c.blacklistQuorum,
+		SyncLists:            syncListsEnabled(cfg),
 		RemoteBlacklistCount: len(c.syncState.RemoteBlacklist),
+		RemoteForceTestCount: len(c.syncState.RemoteForceTest),
 		RemoteExemptCount:    len(c.syncState.RemoteExempt),
 		AllowUpload:          c.nodeInfo.AllowUpload,
 		AllowDownload:        c.nodeInfo.AllowDownload,
@@ -351,34 +399,60 @@ func (c *Client) cachedProfileCounts(nh config.NodeHubConfig) map[string]int {
 	return out
 }
 
-// GetSyncState returns a copy of the last synced remote lists state.
+func syncListsEnabled(nh config.NodeHubConfig) bool {
+	return nh.SyncLists || nh.SyncBlacklist || nh.SyncExempt
+}
+
+// GetSyncState returns a copy of the last synced remote 3-list state.
 func (c *Client) GetSyncState() SyncState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return SyncState{
-		LastRegionKey:   c.syncState.LastRegionKey,
-		Version:         c.syncState.Version,
-		RemoteBlacklist: append([]string(nil), c.syncState.RemoteBlacklist...),
-		RemoteExempt:    append([]string(nil), c.syncState.RemoteExempt...),
-		LastSyncAt:      c.syncState.LastSyncAt,
+		LastRegionKey:    c.syncState.LastRegionKey,
+		Version:          c.syncState.Version,
+		RemoteBlacklist:  append([]string(nil), c.syncState.RemoteBlacklist...),
+		RemoteForceTest:  append([]string(nil), c.syncState.RemoteForceTest...),
+		RemoteExempt:     append([]string(nil), c.syncState.RemoteExempt...),
+		BlacklistResetAt: c.syncState.BlacklistResetAt,
+		ForceTestResetAt: c.syncState.ForceTestResetAt,
+		ExemptResetAt:    c.syncState.ExemptResetAt,
+		LastSyncAt:       c.syncState.LastSyncAt,
 	}
 }
 
 // RecordAppliedSync persists the updated remote sync baseline after App applies it.
-func (c *Client) RecordAppliedSync(regionKey string, version int64, remoteBL, remoteEX []string) {
+func (c *Client) RecordAppliedSync(syncPayload hubproto.RegionListsSyncPayload) {
 	ts := time.Now().Format(time.RFC3339)
 	st := SyncState{
-		LastRegionKey:   regionKey,
-		Version:         version,
-		RemoteBlacklist: append([]string(nil), remoteBL...),
-		RemoteExempt:    append([]string(nil), remoteEX...),
-		LastSyncAt:      ts,
+		LastRegionKey:    syncPayload.RegionKey,
+		Version:          syncPayload.Version,
+		RemoteBlacklist:  append([]string(nil), syncPayload.Blacklist...),
+		RemoteForceTest:  append([]string(nil), syncPayload.ForceTest...),
+		RemoteExempt:     append([]string(nil), syncPayload.Exempt...),
+		BlacklistResetAt: syncPayload.BlacklistResetAt,
+		ForceTestResetAt: syncPayload.ForceTestResetAt,
+		ExemptResetAt:    syncPayload.ExemptResetAt,
+		LastSyncAt:       ts,
 	}
 	c.mu.Lock()
 	c.syncState = st
 	c.lastSyncAt = ts
+	c.policy = syncPayload.ConflictPolicy
+	if syncPayload.BlacklistQuorum > 0 {
+		c.blacklistQuorum = syncPayload.BlacklistQuorum
+	}
 	c.mu.Unlock()
 	_ = c.saveSyncState(st)
+}
+
+// ClearSyncBaseline clears local sync baseline and pending offline queue.
+func (c *Client) ClearSyncBaseline() {
+	c.mu.Lock()
+	c.syncState = SyncState{}
+	c.pendingReps = nil
+	c.savePendingReportsLocked()
+	c.mu.Unlock()
+	_ = os.Remove(c.syncStatePath())
 }
 
 func (c *Client) sendEnvelope(msgType string, payload any) bool {
@@ -401,37 +475,42 @@ func (c *Client) sendEnvelope(msgType string, payload any) bool {
 	}
 }
 
-// ReportLists reports local blacklist/exempt changes to the management server.
-// Entries are queued when offline and flushed automatically on reconnect.
-func (c *Client) ReportLists(addBL, remBL, addEX, remEX []string, snapshot bool) {
+// ReportPayload sends a full 3-list report payload, persisting it to disk if offline.
+func (c *Client) ReportPayload(rep hubproto.ListsReportPayload) {
 	cfg := c.cb.GetConfig().NodeHub
-	if !cfg.Enabled || !cfg.Region.IsSet() {
+	if !cfg.Enabled || !cfg.Region.IsSet() || !syncListsEnabled(cfg) {
 		return
 	}
-	if !cfg.SyncBlacklist {
-		addBL, remBL = nil, nil
-	}
-	if !cfg.SyncExempt {
-		addEX, remEX = nil, nil
-	}
-	if len(addBL) == 0 && len(remBL) == 0 && len(addEX) == 0 && len(remEX) == 0 {
+	if len(rep.AddBlacklist) == 0 && len(rep.RemoveBlacklist) == 0 &&
+		len(rep.AddForceTest) == 0 && len(rep.RemoveForceTest) == 0 &&
+		len(rep.AddExempt) == 0 && len(rep.RemoveExempt) == 0 &&
+		len(rep.MoveToForceTest) == 0 && len(rep.EvictExempt) == 0 {
 		return
 	}
-	rep := hubproto.ListsReportPayload{
+	st := c.GetSyncState()
+	rep.LastBlacklistResetAt = st.BlacklistResetAt
+	rep.LastForceTestResetAt = st.ForceTestResetAt
+	rep.LastExemptResetAt = st.ExemptResetAt
+	if c.sendEnvelope(hubproto.TypeListsReport, rep) {
+		return
+	}
+	c.mu.Lock()
+	if len(c.pendingReps) < 200 {
+		c.pendingReps = append(c.pendingReps, rep)
+		c.savePendingReportsLocked()
+	}
+	c.mu.Unlock()
+}
+
+// ReportLists reports basic blacklist/exempt changes to the management server.
+func (c *Client) ReportLists(addBL, remBL, addEX, remEX []string, snapshot bool) {
+	c.ReportPayload(hubproto.ListsReportPayload{
 		AddBlacklist:    addBL,
 		RemoveBlacklist: remBL,
 		AddExempt:       addEX,
 		RemoveExempt:    remEX,
 		Snapshot:        snapshot,
-	}
-	if c.sendEnvelope(hubproto.TypeListsReport, rep) {
-		return
-	}
-	c.mu.Lock()
-	if len(c.pendingReps) < 100 {
-		c.pendingReps = append(c.pendingReps, rep)
-	}
-	c.mu.Unlock()
+	})
 }
 
 // NotifyProfileUpdate immediately notifies the server of updated device name, region, or subscribed IP sources.
@@ -440,10 +519,15 @@ func (c *Client) NotifyProfileUpdate() {
 	if !cfg.Enabled {
 		return
 	}
+	st := c.GetSyncState()
 	c.sendEnvelope(hubproto.TypeProfileUpdate, hubproto.ProfileUpdatePayload{
-		DeviceName:         cfg.DeviceName,
-		Region:             cfg.Region.Normalize(),
-		SubscribedProfiles: cfg.SelectedProfiles,
+		DeviceName:           cfg.DeviceName,
+		Region:               cfg.Region.Normalize(),
+		SubscribedProfiles:   cfg.SelectedProfiles,
+		LastRegionKey:        st.LastRegionKey,
+		LastBlacklistResetAt: st.BlacklistResetAt,
+		LastForceTestResetAt: st.ForceTestResetAt,
+		LastExemptResetAt:    st.ExemptResetAt,
 	})
 }
 
@@ -472,39 +556,52 @@ func (c *Client) SyncNow() {
 		return
 	}
 	c.NotifyProfileUpdate()
-	if cfg.Region.IsSet() && c.cb.GetLocalLists != nil {
-		localBL, localEX := c.localOnlyLists()
-		c.ReportLists(localBL, nil, localEX, nil, true)
+	if cfg.Region.IsSet() && syncListsEnabled(cfg) && c.cb.GetLocalLists != nil {
+		st := c.GetSyncState()
+		// Prevent leaking old region lists if user just changed region.
+		if st.LastRegionKey == "" || st.LastRegionKey == cfg.Region.Key() {
+			localBL, localFT, localEX := c.localOnlyLists()
+			c.ReportPayload(hubproto.ListsReportPayload{
+				AddBlacklist: localBL,
+				AddForceTest: localFT,
+				AddExempt:    localEX,
+				Snapshot:     true,
+			})
+		}
 	}
 	if len(cfg.SelectedProfiles) > 0 {
 		c.RequestIPSources(cfg.SelectedProfiles)
 	}
 }
 
-func (c *Client) localOnlyLists() ([]string, []string) {
+func (c *Client) localOnlyLists() (outBL, outFT, outEX []string) {
 	if c.cb.GetLocalLists == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	curBL, curEX := c.cb.GetLocalLists()
+	curBL, curFT, curEX := c.cb.GetLocalLists()
 	st := c.GetSyncState()
-	regKey := c.cb.GetConfig().NodeHub.Region.Key()
-	// If region changed, treat all current entries as local to report to new region?
-	// No — only entries that weren't inherited from the previous region's remote sync.
 	oldBL := toSet(st.RemoteBlacklist)
+	oldFT := toSet(st.RemoteForceTest)
 	oldEX := toSet(st.RemoteExempt)
-	_ = regKey
-	var outBL, outEX []string
 	for _, ip := range curBL {
-		if !oldBL[strings.TrimSpace(ip)] {
-			outBL = append(outBL, strings.TrimSpace(ip))
+		ip = strings.TrimSpace(ip)
+		if ip != "" && !oldBL[ip] {
+			outBL = append(outBL, ip)
+		}
+	}
+	for _, ip := range curFT {
+		ip = strings.TrimSpace(ip)
+		if ip != "" && !oldFT[ip] {
+			outFT = append(outFT, ip)
 		}
 	}
 	for _, ip := range curEX {
-		if !oldEX[strings.TrimSpace(ip)] {
-			outEX = append(outEX, strings.TrimSpace(ip))
+		ip = strings.TrimSpace(ip)
+		if ip != "" && !oldEX[ip] {
+			outEX = append(outEX, ip)
 		}
 	}
-	return outBL, outEX
+	return outBL, outFT, outEX
 }
 
 func toSet(items []string) map[string]bool {
@@ -676,15 +773,20 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		mode = "pair"
 		secret = passcode
 	}
+	syncSt := c.GetSyncState()
 	authMsg, err := hubproto.Encode(hubproto.TypeAuth, hubproto.AuthPayload{
-		Mode:               mode,
-		NodeID:             cfg.NodeID,
-		DeviceName:         cfg.DeviceName,
-		Region:             cfg.Region.Normalize(),
-		ConnMode:           cfg.ConnectionMode,
-		Version:            c.version,
-		AuthHMAC:           hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
-		SubscribedProfiles: cfg.SelectedProfiles,
+		Mode:                 mode,
+		NodeID:               cfg.NodeID,
+		DeviceName:           cfg.DeviceName,
+		Region:               cfg.Region.Normalize(),
+		ConnMode:             cfg.ConnectionMode,
+		Version:              c.version,
+		AuthHMAC:             hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
+		SubscribedProfiles:   cfg.SelectedProfiles,
+		LastRegionKey:        syncSt.LastRegionKey,
+		LastBlacklistResetAt: syncSt.BlacklistResetAt,
+		LastForceTestResetAt: syncSt.ForceTestResetAt,
+		LastExemptResetAt:    syncSt.ExemptResetAt,
 	})
 	if err != nil {
 		return err, false, false
@@ -756,6 +858,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 	c.profiles = okPayload.Profiles
 	pending := c.pendingReps
 	c.pendingReps = nil
+	c.savePendingReportsLocked()
 	c.mu.Unlock()
 	connectedOK = true
 
@@ -770,8 +873,14 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 
 	c.logger.Info("已连接管理端 WebSocket", "url", wsURL, "node_id", cfg.NodeID, "region", cfg.Region.DisplayLabel())
 
-	// Apply initial region lists from server (only if region is set).
-	if okPayload.RegionLists != nil && cfg.Region.IsSet() && c.cb.ApplySyncLists != nil {
+	// Capture whether this is a first-time join or same-region reconnect BEFORE applying server lists.
+	prevRegionKey := c.GetSyncState().LastRegionKey
+	curRegionKey := cfg.Region.Key()
+	regionSwitched := prevRegionKey != "" && prevRegionKey != curRegionKey
+	allowInitialSnapshot := !regionSwitched
+
+	// Apply initial region lists from server (only if region is set and sync enabled).
+	if okPayload.RegionLists != nil && cfg.Region.IsSet() && syncListsEnabled(cfg) && c.cb.ApplySyncLists != nil {
 		if err := c.cb.ApplySyncLists(*okPayload.RegionLists); err != nil {
 			c.logger.Warn("应用管理端初始地区名单失败", "error", err)
 		}
@@ -809,24 +918,25 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		<-writerDone
 	}()
 
-	// Flush pending offline reports & initial local-only snapshot if region is set.
-	if cfg.Region.IsSet() {
-		for _, rep := range pending {
-			c.sendEnvelope(hubproto.TypeListsReport, rep)
+	// Flush pending offline reports & initial local-only snapshot if region matches (never leak across region switch!).
+	if cfg.Region.IsSet() && syncListsEnabled(cfg) {
+		if allowInitialSnapshot {
+			for _, rep := range pending {
+				c.sendEnvelope(hubproto.TypeListsReport, rep)
+			}
 		}
-		if c.cb.GetLocalLists != nil {
-			localBL, localEX := c.localOnlyLists()
-			if !cfg.SyncBlacklist {
-				localBL = nil
-			}
-			if !cfg.SyncExempt {
-				localEX = nil
-			}
-			if len(localBL) > 0 || len(localEX) > 0 {
+		if allowInitialSnapshot && c.cb.GetLocalLists != nil {
+			st := c.GetSyncState()
+			localBL, localFT, localEX := c.localOnlyLists()
+			if len(localBL) > 0 || len(localFT) > 0 || len(localEX) > 0 {
 				c.sendEnvelope(hubproto.TypeListsReport, hubproto.ListsReportPayload{
-					AddBlacklist: localBL,
-					AddExempt:    localEX,
-					Snapshot:     true,
+					AddBlacklist:         localBL,
+					AddForceTest:         localFT,
+					AddExempt:            localEX,
+					Snapshot:             true,
+					LastBlacklistResetAt: st.BlacklistResetAt,
+					LastForceTestResetAt: st.ForceTestResetAt,
+					LastExemptResetAt:    st.ExemptResetAt,
 				})
 			}
 		}
@@ -859,7 +969,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 			c.mu.Lock()
 			c.policy = syncPayload.ConflictPolicy
 			c.mu.Unlock()
-			if !curCfg.Region.IsSet() || c.cb.ApplySyncLists == nil {
+			if !curCfg.Region.IsSet() || !syncListsEnabled(curCfg) || c.cb.ApplySyncLists == nil {
 				continue
 			}
 			if err := c.cb.ApplySyncLists(syncPayload); err != nil {

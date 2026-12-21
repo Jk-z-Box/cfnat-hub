@@ -191,10 +191,12 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/auth/otp/revoke", s.requireAuth(s.handleHubOTPRevoke))
 
 	// Hub management: region lists.
-	m.HandleFunc("/hub/lists/policy", s.requireAuth(s.handleHubListsPolicy))
+	m.HandleFunc("/hub/lists/policy", s.requireAuth(s.handleHubListsSettings))
+	m.HandleFunc("/hub/lists/settings", s.requireAuth(s.handleHubListsSettings))
 	m.HandleFunc("/hub/lists/add", s.requireAuth(s.handleHubListsAdd))
 	m.HandleFunc("/hub/lists/delete", s.requireAuth(s.handleHubListsDelete))
 	m.HandleFunc("/hub/lists/move", s.requireAuth(s.handleHubListsMove))
+	m.HandleFunc("/hub/lists/lock", s.requireAuth(s.handleHubListsLock))
 	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.handleHubListsClear))
 	m.HandleFunc("/hub/lists/export", s.requireAuth(s.handleHubListsExport))
 }
@@ -767,15 +769,48 @@ func (s *Server) handleHubOTPRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 // Hub Region Lists Handlers
-func (s *Server) handleHubListsPolicy(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHubListsSettings(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
-	policy, err := s.hub.store.setConflictPolicy(r.FormValue("conflict_policy"))
+	cur := s.hub.store.getAuth()
+	policy := r.FormValue("conflict_policy")
+	if policy == "" {
+		policy = cur.ConflictPolicy
+	}
+	quorum := cur.BlacklistQuorum
+	if qRaw := strings.TrimSpace(r.FormValue("blacklist_quorum")); qRaw != "" {
+		if q, err := strconv.Atoi(qRaw); err == nil {
+			quorum = q
+		}
+	}
+	cooldown := cur.RecoverCooldownMinutes
+	if cRaw := strings.TrimSpace(r.FormValue("recover_cooldown_minutes")); cRaw != "" {
+		if c, err := strconv.Atoi(cRaw); err == nil {
+			cooldown = c
+		}
+	}
+	updated, err := s.hub.store.setListSettings(policy, quorum, cooldown)
 	if err != nil {
-		s.flashRedirect(w, r, "切换策略失败："+err.Error(), "/?tab=lists")
+		s.flashRedirect(w, r, "保存策略失败："+err.Error(), "/?tab=lists")
 		return
 	}
 	s.hub.BroadcastAllRegionLists()
-	s.flashRedirect(w, r, "冲突策略已更新为："+conflictPolicyLabel(policy)+"，已通知所有在线节点。", "/?tab=lists")
+	s.flashRedirect(w, r, fmt.Sprintf("三表协同策略已更新：%s · 拉黑门槛 %d 台 · 恢复冷却 %d 分钟，已广播给所有在线节点。", conflictPolicyLabel(updated.ConflictPolicy), updated.BlacklistQuorum, updated.RecoverCooldownMinutes), "/?tab=lists")
+}
+
+func (s *Server) handleHubListsLock(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	ip := strings.TrimSpace(r.FormValue("ip"))
+	locked, err := s.hub.store.manualToggleLock(regionKey, ip)
+	if err != nil {
+		s.flashRedirect(w, r, "切换锁定失败："+err.Error(), "/?tab=lists")
+		return
+	}
+	if locked {
+		s.flashRedirect(w, r, fmt.Sprintf("已锁定 %s（节点自动/手动操作均不可覆盖）。", ip), "/?tab=lists")
+	} else {
+		s.flashRedirect(w, r, fmt.Sprintf("已解锁 %s（恢复随测速生命周期自动演进）。", ip), "/?tab=lists")
+	}
 }
 
 func (s *Server) handleHubListsAdd(w http.ResponseWriter, r *http.Request) {
@@ -802,7 +837,7 @@ func (s *Server) handleHubListsDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
-	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已防复活）。", regionKey, ip), "/?tab=lists")
+	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已强制同步清理，未来新测速仍可重新收集）。", regionKey, ip), "/?tab=lists")
 }
 
 func (s *Server) handleHubListsMove(w http.ResponseWriter, r *http.Request) {
@@ -835,9 +870,12 @@ func (s *Server) handleHubListsExport(w http.ResponseWriter, r *http.Request) {
 	listType := strings.TrimSpace(r.URL.Query().Get("list_type"))
 	data := s.hub.store.exportRegionLists(regionKey)
 	var lines []string
-	if listType == listTypeExempt {
+	switch listType {
+	case listTypeForceTest:
+		lines = data.ForceTest
+	case listTypeExempt:
 		lines = data.Exempt
-	} else {
+	default:
 		listType = listTypeBlacklist
 		lines = data.Blacklist
 	}

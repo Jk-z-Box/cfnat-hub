@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,12 +18,18 @@ import (
 )
 
 const (
-	listTypeBlacklist = "blacklist"
-	listTypeExempt    = "exempt"
-	listTypeDeleted   = "deleted"
+	listTypeBlacklist = hubproto.ListBlacklist
+	listTypeForceTest = hubproto.ListForceTest
+	listTypeExempt    = hubproto.ListExempt
+	listTypeDeleted   = "deleted" // legacy v1.0.0 migration only
 
 	rateLimitMaxFails = 5
 	rateLimitBlockDur = 15 * time.Minute
+
+	recentDeleteTTL       = 7 * 24 * time.Hour
+	recentDeleteMaxCount  = 2000
+	defaultBlacklistQuorum = 1
+	defaultRecoverCooldown = 60 // minutes
 )
 
 type OneTimeCode struct {
@@ -38,14 +43,16 @@ type OneTimeCode struct {
 }
 
 type HubAuthConfig struct {
-	FixedEnabled      bool          `json:"fixed_enabled"`
-	FixedPasscode     string        `json:"fixed_passcode"`
-	TOTPEnabled       bool          `json:"totp_enabled"`
-	TOTPSecret        string        `json:"totp_secret"`
-	TOTPVerified      bool          `json:"totp_verified"`
-	TOTPPendingSecret string        `json:"totp_pending_secret,omitempty"`
-	OneTimeCodes      []OneTimeCode `json:"one_time_codes"`
-	ConflictPolicy    string        `json:"conflict_policy"`
+	FixedEnabled           bool          `json:"fixed_enabled"`
+	FixedPasscode          string        `json:"fixed_passcode"`
+	TOTPEnabled            bool          `json:"totp_enabled"`
+	TOTPSecret             string        `json:"totp_secret"`
+	TOTPVerified           bool          `json:"totp_verified"`
+	TOTPPendingSecret      string        `json:"totp_pending_secret,omitempty"`
+	OneTimeCodes           []OneTimeCode `json:"one_time_codes"`
+	ConflictPolicy         string        `json:"conflict_policy"`
+	BlacklistQuorum        int           `json:"blacklist_quorum"`
+	RecoverCooldownMinutes int           `json:"recover_cooldown_minutes"`
 }
 
 type NodeRecord struct {
@@ -65,22 +72,31 @@ type NodeRecord struct {
 	CreatedAt            time.Time     `json:"created_at"`
 	LastSeenAt           time.Time     `json:"last_seen_at"`
 	ContributedBlacklist int           `json:"contributed_blacklist"`
+	ContributedForceTest int           `json:"contributed_force_test"`
 	ContributedExempt    int           `json:"contributed_exempt"`
 }
 
 type RegionIPEntry struct {
-	IP        string    `json:"ip"`
-	ListType  string    `json:"list_type"` // "blacklist" | "exempt" | "deleted"
-	UpdatedAt time.Time `json:"updated_at"`
-	Sources   []string  `json:"sources,omitempty"`
-	Manual    bool      `json:"manual,omitempty"`
+	IP         string    `json:"ip"`
+	ListType   string    `json:"list_type"` // "blacklist" | "force_test" | "exempt"
+	UpdatedAt  time.Time `json:"updated_at"`
+	LastSource string    `json:"last_source,omitempty"`
+	Locked     bool      `json:"locked,omitempty"`
+	// Legacy v1.0.0 read compatibility only.
+	Sources []string `json:"sources,omitempty"`
+	Manual  bool     `json:"manual,omitempty"`
 }
 
 type RegionGroup struct {
-	Region    region.Region             `json:"region"`
-	Version   int64                     `json:"version"`
-	UpdatedAt time.Time                 `json:"updated_at"`
-	Entries   map[string]*RegionIPEntry `json:"entries"`
+	Region           region.Region             `json:"region"`
+	Version          int64                     `json:"version"`
+	UpdatedAt        time.Time                 `json:"updated_at"`
+	Entries          map[string]*RegionIPEntry `json:"entries"`
+	RecentDeletes    map[string]time.Time      `json:"recent_deletes,omitempty"`
+	BlacklistVotes   map[string][]string       `json:"blacklist_votes,omitempty"`
+	BlacklistResetAt time.Time                 `json:"blacklist_reset_at,omitempty"`
+	ForceTestResetAt time.Time                 `json:"force_test_reset_at,omitempty"`
+	ExemptResetAt    time.Time                 `json:"exempt_reset_at,omitempty"`
 }
 
 type rateLimitEntry struct {
@@ -107,7 +123,9 @@ func newHubStore(dataDir string) *hubStore {
 		nowFn:       time.Now,
 	}
 	hs.auth = HubAuthConfig{
-		ConflictPolicy: hubproto.PolicyBlacklistFirst,
+		ConflictPolicy:         hubproto.PolicyBlacklistFirst,
+		BlacklistQuorum:        defaultBlacklistQuorum,
+		RecoverCooldownMinutes: defaultRecoverCooldown,
 	}
 	_ = hs.reload()
 	return hs
@@ -124,13 +142,45 @@ func (h *hubStore) now() time.Time {
 	return time.Now()
 }
 
+func clampAuthConfig(a *HubAuthConfig) {
+	a.ConflictPolicy = hubproto.NormalizeConflictPolicy(a.ConflictPolicy)
+	if a.BlacklistQuorum < 1 {
+		a.BlacklistQuorum = 1
+	}
+	if a.BlacklistQuorum > 10 {
+		a.BlacklistQuorum = 10
+	}
+	if a.RecoverCooldownMinutes < 0 {
+		a.RecoverCooldownMinutes = 0
+	}
+	if a.RecoverCooldownMinutes > 10080 {
+		a.RecoverCooldownMinutes = 10080
+	}
+}
+
+func ensureGroupMaps(g *RegionGroup) {
+	if g.Entries == nil {
+		g.Entries = make(map[string]*RegionIPEntry)
+	}
+	if g.RecentDeletes == nil {
+		g.RecentDeletes = make(map[string]time.Time)
+	}
+	if g.BlacklistVotes == nil {
+		g.BlacklistVotes = make(map[string][]string)
+	}
+}
+
 func (h *hubStore) reload() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if data, err := os.ReadFile(h.authPath()); err == nil {
-		var a HubAuthConfig
+		a := HubAuthConfig{
+			ConflictPolicy:         hubproto.PolicyBlacklistFirst,
+			BlacklistQuorum:        defaultBlacklistQuorum,
+			RecoverCooldownMinutes: defaultRecoverCooldown,
+		}
 		if json.Unmarshal(data, &a) == nil {
-			a.ConflictPolicy = hubproto.NormalizeConflictPolicy(a.ConflictPolicy)
+			clampAuthConfig(&a)
 			h.auth = a
 		}
 	}
@@ -144,9 +194,26 @@ func (h *hubStore) reload() error {
 		var r map[string]*RegionGroup
 		if json.Unmarshal(data, &r) == nil && r != nil {
 			for k, g := range r {
-				if g.Entries == nil {
-					g.Entries = make(map[string]*RegionIPEntry)
+				ensureGroupMaps(g)
+				// Migrate legacy v1.0.0 entries seamlessly.
+				for ip, e := range g.Entries {
+					if e == nil {
+						delete(g.Entries, ip)
+						continue
+					}
+					if e.ListType == listTypeDeleted {
+						g.RecentDeletes[ip] = e.UpdatedAt
+						delete(g.Entries, ip)
+						continue
+					}
+					if e.LastSource == "" && len(e.Sources) > 0 {
+						e.LastSource = e.Sources[len(e.Sources)-1]
+					}
+					// Clear legacy sticky fields so v1.1.0 explicit lock governs cleanly.
+					e.Sources = nil
+					e.Manual = false
 				}
+				h.pruneRecentDeletesLocked(g)
 				r[k] = g
 			}
 			h.regions = r
@@ -155,17 +222,37 @@ func (h *hubStore) reload() error {
 	return nil
 }
 
-func (h *hubStore) saveAuthLocked() error {
-	return writeJSONAtomic(h.authPath(), h.auth)
+func (h *hubStore) pruneRecentDeletesLocked(g *RegionGroup) {
+	if len(g.RecentDeletes) == 0 {
+		return
+	}
+	cutoff := h.now().Add(-recentDeleteTTL)
+	for ip, ts := range g.RecentDeletes {
+		if ts.Before(cutoff) {
+			delete(g.RecentDeletes, ip)
+		}
+	}
+	if len(g.RecentDeletes) > recentDeleteMaxCount {
+		type kv struct {
+			ip string
+			ts time.Time
+		}
+		items := make([]kv, 0, len(g.RecentDeletes))
+		for ip, ts := range g.RecentDeletes {
+			items = append(items, kv{ip: ip, ts: ts})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].ts.After(items[j].ts) })
+		keep := make(map[string]time.Time, recentDeleteMaxCount)
+		for i := 0; i < recentDeleteMaxCount; i++ {
+			keep[items[i].ip] = items[i].ts
+		}
+		g.RecentDeletes = keep
+	}
 }
 
-func (h *hubStore) saveNodesLocked() error {
-	return writeJSONAtomic(h.nodesPath(), h.nodes)
-}
-
-func (h *hubStore) saveRegionsLocked() error {
-	return writeJSONAtomic(h.regionsPath(), h.regions)
-}
+func (h *hubStore) saveAuthLocked() error    { return writeJSONAtomic(h.authPath(), h.auth) }
+func (h *hubStore) saveNodesLocked() error   { return writeJSONAtomic(h.nodesPath(), h.nodes) }
+func (h *hubStore) saveRegionsLocked() error { return writeJSONAtomic(h.regionsPath(), h.regions) }
 
 func generateRandomCode(alphabet string, length int) string {
 	var b strings.Builder
@@ -197,6 +284,7 @@ func (h *hubStore) getAuth() HubAuthConfig {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	cp := h.auth
+	clampAuthConfig(&cp)
 	cp.OneTimeCodes = append([]OneTimeCode(nil), h.auth.OneTimeCodes...)
 	return cp
 }
@@ -204,7 +292,6 @@ func (h *hubStore) getAuth() HubAuthConfig {
 func (h *hubStore) pruneExpiredOTPLocked(now time.Time) {
 	kept := make([]OneTimeCode, 0, len(h.auth.OneTimeCodes))
 	for _, c := range h.auth.OneTimeCodes {
-		// Keep recently used or unexpired codes for visibility; prune expired unused older than 1h.
 		if !c.Used && now.After(c.ExpiresAt.Add(time.Hour)) {
 			continue
 		}
@@ -230,16 +317,35 @@ func (h *hubStore) saveFixedPasscode(enabled bool, passcode string) error {
 func (h *hubStore) setConflictPolicy(policy string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	norm := hubproto.NormalizeConflictPolicy(policy)
-	h.auth.ConflictPolicy = norm
+	h.auth.ConflictPolicy = hubproto.NormalizeConflictPolicy(policy)
+	clampAuthConfig(&h.auth)
 	for _, g := range h.regions {
+		h.enforceCIDRExclusivityLocked(g, h.auth.ConflictPolicy)
 		g.Version++
 		g.UpdatedAt = h.now()
 	}
 	if err := h.saveRegionsLocked(); err != nil {
-		return norm, err
+		return h.auth.ConflictPolicy, err
 	}
-	return norm, h.saveAuthLocked()
+	return h.auth.ConflictPolicy, h.saveAuthLocked()
+}
+
+func (h *hubStore) setListSettings(policy string, quorum, cooldownMins int) (HubAuthConfig, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.auth.ConflictPolicy = hubproto.NormalizeConflictPolicy(policy)
+	h.auth.BlacklistQuorum = quorum
+	h.auth.RecoverCooldownMinutes = cooldownMins
+	clampAuthConfig(&h.auth)
+	for _, g := range h.regions {
+		h.enforceCIDRExclusivityLocked(g, h.auth.ConflictPolicy)
+		g.Version++
+		g.UpdatedAt = h.now()
+	}
+	if err := h.saveRegionsLocked(); err != nil {
+		return h.auth, err
+	}
+	return h.auth, h.saveAuthLocked()
 }
 
 func (h *hubStore) startTOTPPending() (string, error) {
@@ -372,13 +478,10 @@ func (h *hubStore) recordAuthSuccess(ip string) {
 	delete(h.rateLimiter, ip)
 }
 
-// verifyPairHMAC checks the node's HMAC against enabled fixed passcode, verified TOTP, or unused one-time codes.
-// Returns matched source ("fixed" | "totp" | "onetime") or empty string.
 func (h *hubStore) verifyPairHMAC(nodeID, nonce, authHMAC, deviceName string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
-
 	if h.auth.FixedEnabled && strings.TrimSpace(h.auth.FixedPasscode) != "" {
 		if hubproto.VerifyAuthHMAC(h.auth.FixedPasscode, nonce, nodeID, authHMAC) {
 			return "fixed"
@@ -447,6 +550,7 @@ func (h *hubStore) registerOrUpdateNode(nodeID, deviceName string, reg region.Re
 		}
 		h.nodes[nodeID] = n
 	} else {
+		oldKey := n.Region.Key()
 		if n.Token == "" {
 			tok, err := hubproto.RandomHex(24)
 			if err != nil {
@@ -461,6 +565,9 @@ func (h *hubStore) registerOrUpdateNode(nodeID, deviceName string, reg region.Re
 		n.Version = version
 		n.SubscribedProfiles = dedupStrings(subscribed)
 		n.LastSeenAt = now
+		if oldKey != "" && oldKey != reg.Key() {
+			h.removeNodeVotesLocked(oldKey, nodeID)
+		}
 	}
 	if err := h.saveNodesLocked(); err != nil {
 		return nil, err
@@ -503,7 +610,11 @@ func (h *hubStore) updateNode(nodeID string, fn func(*NodeRecord)) (*NodeRecord,
 	if !ok {
 		return nil, errors.New("节点不存在。")
 	}
+	oldKey := n.Region.Key()
 	fn(n)
+	if newKey := n.Region.Key(); oldKey != "" && oldKey != newKey {
+		h.removeNodeVotesLocked(oldKey, nodeID)
+	}
 	if err := h.saveNodesLocked(); err != nil {
 		return nil, err
 	}
@@ -515,8 +626,48 @@ func (h *hubStore) updateNode(nodeID string, fn func(*NodeRecord)) (*NodeRecord,
 func (h *hubStore) deleteNode(nodeID string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if n := h.nodes[nodeID]; n != nil && n.Region.IsSet() {
+		h.removeNodeVotesLocked(n.Region.Key(), nodeID)
+	}
 	delete(h.nodes, nodeID)
 	return h.saveNodesLocked()
+}
+
+func (h *hubStore) removeNodeVotesLocked(regionKey, nodeID string) {
+	g := h.regions[regionKey]
+	if g == nil || len(g.BlacklistVotes) == 0 {
+		return
+	}
+	changed := false
+	for ip, voters := range g.BlacklistVotes {
+		filtered := voters[:0]
+		for _, v := range voters {
+			if v != nodeID {
+				filtered = append(filtered, v)
+			}
+		}
+		if len(filtered) != len(voters) {
+			changed = true
+		}
+		if len(filtered) == 0 {
+			delete(g.BlacklistVotes, ip)
+		} else {
+			g.BlacklistVotes[ip] = filtered
+		}
+	}
+	if changed {
+		_ = h.saveRegionsLocked()
+	}
+}
+
+func (h *hubStore) countNodesInRegionLocked(regionKey string) int {
+	cnt := 0
+	for _, n := range h.nodes {
+		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == regionKey {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (h *hubStore) touchNodeLastSeen(nodeID, remoteIP, connMode, version string) {
@@ -540,17 +691,7 @@ func (h *hubStore) touchNodeLastSeen(nodeID, remoteIP, connMode, version string)
 }
 
 func normalizeIPOrCIDR(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if p, err := netip.ParsePrefix(s); err == nil {
-		return p.Masked().String()
-	}
-	if a, err := netip.ParseAddr(s); err == nil {
-		return a.Unmap().String()
-	}
-	return ""
+	return hubproto.NormalizeIPOrCIDR(raw)
 }
 
 func dedupStrings(in []string) []string {
@@ -570,25 +711,52 @@ func dedupStrings(in []string) []string {
 	return out
 }
 
-func addSource(sources []string, src string) []string {
-	if src == "" || slices.Contains(sources, src) {
-		return sources
+func addVoter(voters []string, nodeID string) []string {
+	if nodeID == "" || slices.Contains(voters, nodeID) {
+		return voters
 	}
-	return append(sources, src)
+	return append(voters, nodeID)
 }
 
-func removeSource(sources []string, src string) []string {
-	out := sources[:0]
-	for _, s := range sources {
-		if s != src {
-			out = append(out, s)
+// enforceCIDRExclusivityLocked removes unlocked lower-priority entries covered by higher-priority CIDRs.
+func (h *hubStore) enforceCIDRExclusivityLocked(g *RegionGroup, policy string) bool {
+	var bl, ft, ex []string
+	for _, e := range g.Entries {
+		switch e.ListType {
+		case listTypeBlacklist:
+			bl = append(bl, e.IP)
+		case listTypeForceTest:
+			ft = append(ft, e.IP)
+		case listTypeExempt:
+			ex = append(ex, e.IP)
 		}
 	}
-	return out
+	keepBL, keepFT, keepEX := hubproto.NormalizeExclusiveThreeLists(bl, ft, ex, policy)
+	keepMap := make(map[string]string, len(keepBL)+len(keepFT)+len(keepEX))
+	for _, ip := range keepBL {
+		keepMap[ip] = listTypeBlacklist
+	}
+	for _, ip := range keepFT {
+		keepMap[ip] = listTypeForceTest
+	}
+	for _, ip := range keepEX {
+		keepMap[ip] = listTypeExempt
+	}
+	changed := false
+	for ip, e := range g.Entries {
+		if e.Locked {
+			continue
+		}
+		if keepType, ok := keepMap[ip]; !ok || keepType != e.ListType {
+			delete(g.Entries, ip)
+			changed = true
+		}
+	}
+	return changed
 }
 
-// applyNodeListsReport merges a node's blacklist/exempt report into its region group.
-// Returns changed=true if the exported region lists changed and should be broadcast.
+// applyNodeListsReport applies a node's 3-list delta/snapshot report into its region group.
+// Returns changed=true if the region's effective lists changed and should be broadcast.
 func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report hubproto.ListsReportPayload) (string, bool, error) {
 	reg = reg.Normalize()
 	if !reg.IsSet() {
@@ -603,40 +771,49 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 	if g == nil {
 		g = &RegionGroup{
 			Region:    reg,
-			Version:   0,
 			UpdatedAt: h.now(),
-			Entries:   make(map[string]*RegionIPEntry),
 		}
 		h.regions[key] = g
 	}
+	ensureGroupMaps(g)
+	h.pruneRecentDeletesLocked(g)
 	policy := hubproto.NormalizeConflictPolicy(h.auth.ConflictPolicy)
 	now := h.now()
-	changed := false
-	addedBL, addedEX := 0, 0
-
-	applyRemove := func(rawList []string, fromType string) {
-		for _, raw := range rawList {
-			ip := normalizeIPOrCIDR(raw)
-			if ip == "" {
-				continue
-			}
-			e, ok := g.Entries[ip]
-			if !ok || e.ListType != fromType {
-				continue
-			}
-			if e.Manual {
-				// Admin manual entry cannot be removed automatically by a node.
-				continue
-			}
-			e.Sources = removeSource(e.Sources, nodeID)
-			if len(e.Sources) == 0 {
-				delete(g.Entries, ip)
-				changed = true
-			}
-		}
+	recoverCooldown := time.Duration(h.auth.RecoverCooldownMinutes) * time.Minute
+	regionNodes := h.countNodesInRegionLocked(key)
+	effQuorum := h.auth.BlacklistQuorum
+	if effQuorum < 1 {
+		effQuorum = 1
+	}
+	if regionNodes > 0 && effQuorum > regionNodes {
+		effQuorum = regionNodes
 	}
 
-	applyAdd := func(rawList []string, toType string) {
+	changed := false
+	votesDirty := false
+	addedBL, addedFT, addedEX := 0, 0, 0
+
+	// Helper: check if snapshot entry is stale because of a recent delete or region reset.
+	skipSnapshotFor := func(ip, listType string) bool {
+		if !report.Snapshot {
+			return false
+		}
+		if _, deleted := g.RecentDeletes[ip]; deleted {
+			return true
+		}
+		switch listType {
+		case listTypeBlacklist:
+			return !g.BlacklistResetAt.IsZero() && g.BlacklistResetAt.Unix() > report.LastBlacklistResetAt
+		case listTypeForceTest:
+			return !g.ForceTestResetAt.IsZero() && g.ForceTestResetAt.Unix() > report.LastForceTestResetAt
+		case listTypeExempt:
+			return !g.ExemptResetAt.IsZero() && g.ExemptResetAt.Unix() > report.LastExemptResetAt
+		}
+		return false
+	}
+
+	// 1. Explicit removals (node manual delete, exempt cooling eviction, or force_test removal).
+	applyRemove := func(rawList []string, fromType string, recordDelete bool) {
 		for _, raw := range rawList {
 			ip := normalizeIPOrCIDR(raw)
 			if ip == "" {
@@ -644,73 +821,168 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 			}
 			e, ok := g.Entries[ip]
 			if !ok {
-				g.Entries[ip] = &RegionIPEntry{
-					IP:        ip,
-					ListType:  toType,
-					UpdatedAt: now,
-					Sources:   []string{nodeID},
+				if fromType == listTypeBlacklist {
+					if _, hasVote := g.BlacklistVotes[ip]; hasVote {
+						delete(g.BlacklistVotes, ip)
+						votesDirty = true
+					}
 				}
-				if toType == listTypeBlacklist {
-					addedBL++
-				} else {
-					addedEX++
-				}
-				changed = true
 				continue
 			}
-			// Respect manual deletion tombstone so offline nodes don't resurrect removed IPs.
-			if e.ListType == listTypeDeleted && e.Manual {
+			if e.ListType != fromType || e.Locked {
 				continue
 			}
-			if e.ListType == toType {
-				e.Sources = addSource(e.Sources, nodeID)
-				continue
+			delete(g.Entries, ip)
+			delete(g.BlacklistVotes, ip)
+			if recordDelete {
+				g.RecentDeletes[ip] = now
 			}
-			// Manual admin classification wins over automated node reports.
-			if e.Manual {
-				continue
-			}
-			// Conflict between blacklist and exempt.
-			switch policy {
-			case hubproto.PolicyBlacklistFirst:
-				if toType == listTypeBlacklist {
-					e.ListType = listTypeBlacklist
-					e.UpdatedAt = now
-					e.Sources = []string{nodeID}
-					addedBL++
-					changed = true
-				}
-				// Ignore exempt report when already blacklisted.
-			case hubproto.PolicyExemptFirst:
-				if toType == listTypeExempt {
-					e.ListType = listTypeExempt
-					e.UpdatedAt = now
-					e.Sources = []string{nodeID}
-					addedEX++
-					changed = true
-				}
-			case hubproto.PolicyLatestWins:
-				e.ListType = toType
-				e.UpdatedAt = now
-				e.Sources = []string{nodeID}
-				if toType == listTypeBlacklist {
-					addedBL++
-				} else {
-					addedEX++
-				}
-				changed = true
-			}
+			changed = true
 		}
 	}
 
-	applyRemove(report.RemoveBlacklist, listTypeBlacklist)
-	applyRemove(report.RemoveExempt, listTypeExempt)
-	applyAdd(report.AddBlacklist, listTypeBlacklist)
-	applyAdd(report.AddExempt, listTypeExempt)
+	// 2. Blacklist timed speed-test recovery -> ALWAYS enters force_test (never exempt!).
+	applyMoveToForceTest := func(rawList []string) {
+		for _, raw := range rawList {
+			ip := normalizeIPOrCIDR(raw)
+			if ip == "" {
+				continue
+			}
+			e, ok := g.Entries[ip]
+			if !ok || e.ListType != listTypeBlacklist || e.Locked {
+				continue
+			}
+			// Anti-ping-pong cooldown when another node just blacklisted it.
+			if !report.Manual && recoverCooldown > 0 && e.LastSource != nodeID && now.Sub(e.UpdatedAt) < recoverCooldown {
+				continue
+			}
+			e.ListType = listTypeForceTest
+			e.UpdatedAt = now
+			e.LastSource = nodeID
+			delete(g.BlacklistVotes, ip)
+			delete(g.RecentDeletes, ip)
+			addedFT++
+			changed = true
+		}
+	}
 
-	if addedBL > 0 || addedEX > 0 {
+	// 3. Additions / transitions with quorum & conflict rules.
+	applyAddBlacklist := func(rawList []string) {
+		for _, raw := range rawList {
+			ip := normalizeIPOrCIDR(raw)
+			if ip == "" || skipSnapshotFor(ip, listTypeBlacklist) {
+				continue
+			}
+			e, ok := g.Entries[ip]
+			if ok && e.Locked {
+				continue
+			}
+			if ok && e.ListType == listTypeBlacklist {
+				continue
+			}
+			if ok && e.ListType == listTypeExempt && policy == hubproto.PolicyExemptFirst && !report.Manual {
+				continue
+			}
+			// Multi-node quorum gate for automated (non-manual, non-snapshot) blacklist reports.
+			if !report.Manual && !report.Snapshot && effQuorum > 1 {
+				voters := addVoter(g.BlacklistVotes[ip], nodeID)
+				if len(voters) < effQuorum {
+					g.BlacklistVotes[ip] = voters
+					votesDirty = true
+					continue
+				}
+			}
+			g.Entries[ip] = &RegionIPEntry{
+				IP:         ip,
+				ListType:   listTypeBlacklist,
+				UpdatedAt:  now,
+				LastSource: nodeID,
+			}
+			delete(g.BlacklistVotes, ip)
+			delete(g.RecentDeletes, ip)
+			addedBL++
+			changed = true
+		}
+	}
+
+	applyAddForceTest := func(rawList []string) {
+		for _, raw := range rawList {
+			ip := normalizeIPOrCIDR(raw)
+			if ip == "" || skipSnapshotFor(ip, listTypeForceTest) {
+				continue
+			}
+			e, ok := g.Entries[ip]
+			if ok && e.Locked {
+				continue
+			}
+			if ok && e.ListType == listTypeForceTest {
+				continue
+			}
+			if ok && e.ListType == listTypeBlacklist && policy == hubproto.PolicyBlacklistFirst && !report.Manual {
+				continue
+			}
+			g.Entries[ip] = &RegionIPEntry{
+				IP:         ip,
+				ListType:   listTypeForceTest,
+				UpdatedAt:  now,
+				LastSource: nodeID,
+			}
+			delete(g.BlacklistVotes, ip)
+			delete(g.RecentDeletes, ip)
+			addedFT++
+			changed = true
+		}
+	}
+
+	applyAddExempt := func(rawList []string) {
+		for _, raw := range rawList {
+			ip := normalizeIPOrCIDR(raw)
+			if ip == "" || skipSnapshotFor(ip, listTypeExempt) {
+				continue
+			}
+			e, ok := g.Entries[ip]
+			if ok && e.Locked {
+				continue
+			}
+			if ok && e.ListType == listTypeExempt {
+				continue
+			}
+			// Crucial original cfnat-linux invariant: under blacklist_first (default),
+			// automated exempt reports NEVER override blacklist OR force_test!
+			if ok && !report.Manual && policy == hubproto.PolicyBlacklistFirst {
+				if e.ListType == listTypeBlacklist || e.ListType == listTypeForceTest {
+					continue
+				}
+			}
+			g.Entries[ip] = &RegionIPEntry{
+				IP:         ip,
+				ListType:   listTypeExempt,
+				UpdatedAt:  now,
+				LastSource: nodeID,
+			}
+			delete(g.RecentDeletes, ip)
+			addedEX++
+			changed = true
+		}
+	}
+
+	applyRemove(report.RemoveBlacklist, listTypeBlacklist, report.Manual)
+	applyRemove(report.RemoveForceTest, listTypeForceTest, report.Manual)
+	applyRemove(report.RemoveExempt, listTypeExempt, report.Manual)
+	applyRemove(report.EvictExempt, listTypeExempt, true)
+	applyMoveToForceTest(report.MoveToForceTest)
+	applyAddBlacklist(report.AddBlacklist)
+	applyAddForceTest(report.AddForceTest)
+	applyAddExempt(report.AddExempt)
+
+	if changed && h.enforceCIDRExclusivityLocked(g, policy) {
+		changed = true
+	}
+
+	if addedBL > 0 || addedFT > 0 || addedEX > 0 {
 		if n := h.nodes[nodeID]; n != nil {
 			n.ContributedBlacklist += addedBL
+			n.ContributedForceTest += addedFT
 			n.ContributedExempt += addedEX
 			_ = h.saveNodesLocked()
 		}
@@ -721,17 +993,21 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 		if err := h.saveRegionsLocked(); err != nil {
 			return key, false, err
 		}
+		return key, true, nil
 	}
-	return key, changed, nil
+	if votesDirty {
+		_ = h.saveRegionsLocked()
+	}
+	return key, false, nil
 }
 
-// manualAddIPs adds IPs manually from the admin panel (highest priority, clears tombstones).
+// manualAddIPs adds/moves IPs from admin panel (unlocked by default so future lifecycle updates work).
 func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (int, error) {
 	reg := region.ParseKey(regionKey)
 	if !reg.IsSet() {
 		return 0, errors.New("无效的地区分组。")
 	}
-	if listType != listTypeBlacklist && listType != listTypeExempt {
+	if listType != listTypeBlacklist && listType != listTypeForceTest && listType != listTypeExempt {
 		return 0, errors.New("无效的名单类型。")
 	}
 	h.mu.Lock()
@@ -739,12 +1015,10 @@ func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (in
 	key := reg.Key()
 	g := h.regions[key]
 	if g == nil {
-		g = &RegionGroup{
-			Region:  reg,
-			Entries: make(map[string]*RegionIPEntry),
-		}
+		g = &RegionGroup{Region: reg}
 		h.regions[key] = g
 	}
+	ensureGroupMaps(g)
 	now := h.now()
 	count := 0
 	for _, raw := range rawIPs {
@@ -752,16 +1026,23 @@ func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (in
 		if ip == "" {
 			continue
 		}
-		g.Entries[ip] = &RegionIPEntry{
-			IP:        ip,
-			ListType:  listType,
-			UpdatedAt: now,
-			Sources:   []string{"manual"},
-			Manual:    true,
+		locked := false
+		if old := g.Entries[ip]; old != nil {
+			locked = old.Locked
 		}
+		g.Entries[ip] = &RegionIPEntry{
+			IP:         ip,
+			ListType:   listType,
+			UpdatedAt:  now,
+			LastSource: "manual",
+			Locked:     locked,
+		}
+		delete(g.RecentDeletes, ip)
+		delete(g.BlacklistVotes, ip)
 		count++
 	}
 	if count > 0 {
+		h.enforceCIDRExclusivityLocked(g, h.auth.ConflictPolicy)
 		g.Version++
 		g.UpdatedAt = now
 		if err := h.saveRegionsLocked(); err != nil {
@@ -771,7 +1052,27 @@ func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (in
 	return count, nil
 }
 
-// manualDeleteIP marks an IP as manually deleted (tombstone prevents auto-resurrection).
+func (h *hubStore) manualToggleLock(regionKey, rawIP string) (bool, error) {
+	ip := normalizeIPOrCIDR(rawIP)
+	if ip == "" {
+		return false, errors.New("无效的 IP/CIDR。")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	g := h.regions[regionKey]
+	if g == nil || g.Entries[ip] == nil {
+		return false, errors.New("记录不存在。")
+	}
+	g.Entries[ip].Locked = !g.Entries[ip].Locked
+	g.Entries[ip].UpdatedAt = h.now()
+	g.UpdatedAt = h.now()
+	if err := h.saveRegionsLocked(); err != nil {
+		return false, err
+	}
+	return g.Entries[ip].Locked, nil
+}
+
+// manualDeleteIP removes an IP and records a short-lived delete event (NOT a permanent tombstone).
 func (h *hubStore) manualDeleteIP(regionKey, rawIP string) error {
 	ip := normalizeIPOrCIDR(rawIP)
 	if ip == "" {
@@ -783,20 +1084,19 @@ func (h *hubStore) manualDeleteIP(regionKey, rawIP string) error {
 	if g == nil {
 		return nil
 	}
+	ensureGroupMaps(g)
 	now := h.now()
-	g.Entries[ip] = &RegionIPEntry{
-		IP:        ip,
-		ListType:  listTypeDeleted,
-		UpdatedAt: now,
-		Sources:   []string{"manual"},
-		Manual:    true,
-	}
+	delete(g.Entries, ip)
+	delete(g.BlacklistVotes, ip)
+	g.RecentDeletes[ip] = now
+	h.pruneRecentDeletesLocked(g)
 	g.Version++
 	g.UpdatedAt = now
 	return h.saveRegionsLocked()
 }
 
-// manualClearGroup removes all entries of the specified listType (or all if listType == "").
+// manualClearGroup clears unlocked entries of listType (or all lists if "") and bumps reset_at watermark.
+// Does NOT write permanent tombstones so nodes can immediately collect fresh data again.
 func (h *hubStore) manualClearGroup(regionKey, listType string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -804,62 +1104,111 @@ func (h *hubStore) manualClearGroup(regionKey, listType string) error {
 	if g == nil {
 		return nil
 	}
+	ensureGroupMaps(g)
 	now := h.now()
-	if listType == "" {
-		g.Entries = make(map[string]*RegionIPEntry)
-	} else {
+	switch listType {
+	case listTypeBlacklist:
 		for ip, e := range g.Entries {
-			if e.ListType == listType {
-				g.Entries[ip] = &RegionIPEntry{
-					IP:        ip,
-					ListType:  listTypeDeleted,
-					UpdatedAt: now,
-					Sources:   []string{"manual"},
-					Manual:    true,
-				}
+			if e.ListType == listTypeBlacklist && !e.Locked {
+				delete(g.Entries, ip)
 			}
 		}
+		g.BlacklistVotes = make(map[string][]string)
+		g.BlacklistResetAt = now
+	case listTypeForceTest:
+		for ip, e := range g.Entries {
+			if e.ListType == listTypeForceTest && !e.Locked {
+				delete(g.Entries, ip)
+			}
+		}
+		g.ForceTestResetAt = now
+	case listTypeExempt:
+		for ip, e := range g.Entries {
+			if e.ListType == listTypeExempt && !e.Locked {
+				delete(g.Entries, ip)
+			}
+		}
+		g.ExemptResetAt = now
+	default:
+		for ip, e := range g.Entries {
+			if !e.Locked {
+				delete(g.Entries, ip)
+			}
+		}
+		g.BlacklistVotes = make(map[string][]string)
+		g.RecentDeletes = make(map[string]time.Time)
+		g.BlacklistResetAt = now
+		g.ForceTestResetAt = now
+		g.ExemptResetAt = now
 	}
 	g.Version++
 	g.UpdatedAt = now
 	return h.saveRegionsLocked()
 }
 
-// exportRegionLists returns the sorted blacklist and exempt lists for a region key.
 func (h *hubStore) exportRegionLists(regionKey string) hubproto.RegionListsSyncPayload {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	clampAuthConfig(&h.auth)
 	payload := hubproto.RegionListsSyncPayload{
-		RegionKey:      regionKey,
-		ConflictPolicy: hubproto.NormalizeConflictPolicy(h.auth.ConflictPolicy),
-		Blacklist:      []string{},
-		Exempt:         []string{},
+		RegionKey:       regionKey,
+		ConflictPolicy:  h.auth.ConflictPolicy,
+		BlacklistQuorum: h.auth.BlacklistQuorum,
+		Blacklist:       []string{},
+		ForceTest:       []string{},
+		Exempt:          []string{},
 	}
 	g := h.regions[regionKey]
 	if g == nil {
 		return payload
 	}
+	ensureGroupMaps(g)
+	h.pruneRecentDeletesLocked(g)
 	payload.Version = g.Version
+	if !g.BlacklistResetAt.IsZero() {
+		payload.BlacklistResetAt = g.BlacklistResetAt.Unix()
+	}
+	if !g.ForceTestResetAt.IsZero() {
+		payload.ForceTestResetAt = g.ForceTestResetAt.Unix()
+	}
+	if !g.ExemptResetAt.IsZero() {
+		payload.ExemptResetAt = g.ExemptResetAt.Unix()
+	}
 	for _, e := range g.Entries {
 		switch e.ListType {
 		case listTypeBlacklist:
 			payload.Blacklist = append(payload.Blacklist, e.IP)
+		case listTypeForceTest:
+			payload.ForceTest = append(payload.ForceTest, e.IP)
 		case listTypeExempt:
 			payload.Exempt = append(payload.Exempt, e.IP)
 		}
 	}
+	for ip := range g.RecentDeletes {
+		payload.Deleted = append(payload.Deleted, ip)
+	}
 	sort.Strings(payload.Blacklist)
+	sort.Strings(payload.ForceTest)
 	sort.Strings(payload.Exempt)
+	sort.Strings(payload.Deleted)
 	return payload
 }
 
+type PendingVoteView struct {
+	IP     string
+	Voters int
+	Needed int
+}
+
 type RegionViewGroup struct {
-	Key       string
-	Region    region.Region
-	Version   int64
-	UpdatedAt time.Time
-	Blacklist []*RegionIPEntry
-	Exempt    []*RegionIPEntry
+	Key          string
+	Region       region.Region
+	Version      int64
+	UpdatedAt    time.Time
+	Blacklist    []*RegionIPEntry
+	ForceTest    []*RegionIPEntry
+	Exempt       []*RegionIPEntry
+	PendingVotes []PendingVoteView
 }
 
 func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
@@ -873,6 +1222,7 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 		if g == nil {
 			continue
 		}
+		ensureGroupMaps(g)
 		vg := RegionViewGroup{
 			Key:       k,
 			Region:    g.Region,
@@ -881,23 +1231,34 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 		}
 		regionMatch := q != "" && strings.Contains(strings.ToLower(g.Region.DisplayLabel()+" "+k), q)
 		for _, e := range g.Entries {
-			if e.ListType == listTypeDeleted {
-				continue
-			}
 			if q != "" && !regionMatch && !strings.Contains(strings.ToLower(e.IP), q) {
 				continue
 			}
 			cp := *e
-			cp.Sources = append([]string(nil), e.Sources...)
-			if e.ListType == listTypeBlacklist {
+			switch e.ListType {
+			case listTypeBlacklist:
 				vg.Blacklist = append(vg.Blacklist, &cp)
-			} else if e.ListType == listTypeExempt {
+			case listTypeForceTest:
+				vg.ForceTest = append(vg.ForceTest, &cp)
+			case listTypeExempt:
 				vg.Exempt = append(vg.Exempt, &cp)
 			}
 		}
+		effQuorum := h.auth.BlacklistQuorum
+		if cnt := h.countNodesInRegionLocked(k); cnt > 0 && effQuorum > cnt {
+			effQuorum = cnt
+		}
+		for ip, voters := range g.BlacklistVotes {
+			if q != "" && !regionMatch && !strings.Contains(strings.ToLower(ip), q) {
+				continue
+			}
+			vg.PendingVotes = append(vg.PendingVotes, PendingVoteView{IP: ip, Voters: len(voters), Needed: effQuorum})
+		}
 		sort.Slice(vg.Blacklist, func(i, j int) bool { return vg.Blacklist[i].IP < vg.Blacklist[j].IP })
+		sort.Slice(vg.ForceTest, func(i, j int) bool { return vg.ForceTest[i].IP < vg.ForceTest[j].IP })
 		sort.Slice(vg.Exempt, func(i, j int) bool { return vg.Exempt[i].IP < vg.Exempt[j].IP })
-		if q != "" && !regionMatch && len(vg.Blacklist) == 0 && len(vg.Exempt) == 0 {
+		sort.Slice(vg.PendingVotes, func(i, j int) bool { return vg.PendingVotes[i].IP < vg.PendingVotes[j].IP })
+		if q != "" && !regionMatch && len(vg.Blacklist) == 0 && len(vg.ForceTest) == 0 && len(vg.Exempt) == 0 && len(vg.PendingVotes) == 0 {
 			continue
 		}
 		out = append(out, vg)
@@ -905,7 +1266,7 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 	return out
 }
 
-func (h *hubStore) regionStats() (groupCount, blTotal, exTotal int) {
+func (h *hubStore) regionStats() (groupCount, blTotal, ftTotal, exTotal int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, g := range h.regions {
@@ -918,6 +1279,9 @@ func (h *hubStore) regionStats() (groupCount, blTotal, exTotal int) {
 			case listTypeBlacklist:
 				blTotal++
 				hasAny = true
+			case listTypeForceTest:
+				ftTotal++
+				hasAny = true
 			case listTypeExempt:
 				exTotal++
 				hasAny = true
@@ -927,5 +1291,5 @@ func (h *hubStore) regionStats() (groupCount, blTotal, exTotal int) {
 			groupCount++
 		}
 	}
-	return groupCount, blTotal, exTotal
+	return groupCount, blTotal, ftTotal, exTotal
 }

@@ -16,7 +16,12 @@ const (
 	// DefaultWSPath is the WebSocket endpoint path shared between server and nodes.
 	DefaultWSPath = "/ws/node"
 
-	// Conflict policies for reconciling blacklist vs exempt list within the same region.
+	// List types for the 3-list mutually exclusive state machine.
+	ListBlacklist = "blacklist"
+	ListForceTest = "force_test"
+	ListExempt    = "exempt"
+
+	// Conflict policies for reconciling blacklist vs force_test vs exempt within the same region.
 	PolicyBlacklistFirst = "blacklist_first"
 	PolicyLatestWins     = "latest_wins"
 	PolicyExemptFirst    = "exempt_first"
@@ -143,13 +148,19 @@ type ProfileIPData struct {
 	Count     int    `json:"count"`
 }
 
-// RegionListsSyncPayload pushes deduplicated blacklist and exempt lists for a region.
+// RegionListsSyncPayload pushes deduplicated 3-list state for a region.
 type RegionListsSyncPayload struct {
-	RegionKey      string   `json:"region_key"`
-	Version        int64    `json:"version"`
-	ConflictPolicy string   `json:"conflict_policy"`
-	Blacklist      []string `json:"blacklist"`
-	Exempt         []string `json:"exempt"`
+	RegionKey        string   `json:"region_key"`
+	Version          int64    `json:"version"`
+	ConflictPolicy   string   `json:"conflict_policy"`
+	BlacklistQuorum  int      `json:"blacklist_quorum"`
+	Blacklist        []string `json:"blacklist"`
+	ForceTest        []string `json:"force_test"`
+	Exempt           []string `json:"exempt"`
+	Deleted          []string `json:"deleted,omitempty"`
+	BlacklistResetAt int64    `json:"blacklist_reset_at,omitempty"`
+	ForceTestResetAt int64    `json:"force_test_reset_at,omitempty"`
+	ExemptResetAt    int64    `json:"exempt_reset_at,omitempty"`
 }
 
 // NodeInfo summarizes server-side metadata for an authenticated node.
@@ -197,28 +208,44 @@ type NodeControlPayload struct {
 
 // Node -> Server payloads.
 type AuthPayload struct {
-	Mode               string        `json:"mode"` // "pair" | "token"
-	NodeID             string        `json:"node_id"`
-	DeviceName         string        `json:"device_name"`
-	Region             region.Region `json:"region"`
-	ConnMode           string        `json:"conn_mode"` // "port" | "cdn"
-	Version            string        `json:"version,omitempty"`
-	AuthHMAC           string        `json:"auth_hmac"`
-	SubscribedProfiles []string      `json:"subscribed_profiles,omitempty"`
+	Mode                 string        `json:"mode"` // "pair" | "token"
+	NodeID               string        `json:"node_id"`
+	DeviceName           string        `json:"device_name"`
+	Region               region.Region `json:"region"`
+	ConnMode             string        `json:"conn_mode"` // "port" | "cdn"
+	Version              string        `json:"version,omitempty"`
+	AuthHMAC             string        `json:"auth_hmac"`
+	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
+	LastRegionKey        string        `json:"last_region_key,omitempty"`
+	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt int64         `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt    int64         `json:"last_exempt_reset_at,omitempty"`
 }
 
 type ProfileUpdatePayload struct {
-	DeviceName         string        `json:"device_name"`
-	Region             region.Region `json:"region"`
-	SubscribedProfiles []string      `json:"subscribed_profiles,omitempty"`
+	DeviceName           string        `json:"device_name"`
+	Region               region.Region `json:"region"`
+	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
+	LastRegionKey        string        `json:"last_region_key,omitempty"`
+	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt int64         `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt    int64         `json:"last_exempt_reset_at,omitempty"`
 }
 
 type ListsReportPayload struct {
-	AddBlacklist    []string `json:"add_blacklist,omitempty"`
-	RemoveBlacklist []string `json:"remove_blacklist,omitempty"`
-	AddExempt       []string `json:"add_exempt,omitempty"`
-	RemoveExempt    []string `json:"remove_exempt,omitempty"`
-	Snapshot        bool     `json:"snapshot,omitempty"`
+	AddBlacklist         []string `json:"add_blacklist,omitempty"`
+	RemoveBlacklist      []string `json:"remove_blacklist,omitempty"`
+	AddForceTest         []string `json:"add_force_test,omitempty"`
+	RemoveForceTest      []string `json:"remove_force_test,omitempty"`
+	AddExempt            []string `json:"add_exempt,omitempty"`
+	RemoveExempt         []string `json:"remove_exempt,omitempty"`
+	MoveToForceTest      []string `json:"move_to_force_test,omitempty"`
+	EvictExempt          []string `json:"evict_exempt,omitempty"`
+	Manual               bool     `json:"manual,omitempty"`
+	Snapshot             bool     `json:"snapshot,omitempty"`
+	LastBlacklistResetAt int64    `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt int64    `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt    int64    `json:"last_exempt_reset_at,omitempty"`
 }
 
 type IPSourcesRequestPayload struct {

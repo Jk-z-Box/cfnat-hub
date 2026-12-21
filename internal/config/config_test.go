@@ -431,7 +431,7 @@ func TestMigrateBlacklistSpeedIntervalToHours(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ConfigVersion != 27 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
+	if got.ConfigVersion != 28 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
 		t.Fatalf("version=%d blacklist interval=%s", got.ConfigVersion, got.BlacklistSpeedTest.Interval.Value())
 	}
 }
@@ -610,8 +610,8 @@ func TestMigrateV26ToV27NodeHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after migration failed: %v", err)
 	}
-	if cfg.ConfigVersion != 27 {
-		t.Fatalf("expected config_version 27, got %d", cfg.ConfigVersion)
+	if cfg.ConfigVersion != 28 {
+		t.Fatalf("expected config_version 28, got %d", cfg.ConfigVersion)
 	}
 	if cfg.Update.Repository != "Jk-z-Box/cfnat-hub" {
 		t.Fatalf("expected repository migrated to Jk-z-Box/cfnat-hub, got %q", cfg.Update.Repository)
