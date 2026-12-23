@@ -164,6 +164,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/login", s.handleLogin)
 	m.HandleFunc("/logout", s.handleLogout)
 	m.HandleFunc("/download/", s.handleDownload)
+	m.HandleFunc("/download_raw/", s.handleDownloadRawPublic)
 
 	// Main Web UI.
 	m.HandleFunc("/", s.handleIndex)
@@ -363,6 +364,36 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="shodan_ips_%s.txt"`, slug))
+			_, _ = w.Write(data)
+			return
+		}
+	}
+	http.Error(w, "Profile download not found", http.StatusNotFound)
+}
+
+func (s *Server) handleDownloadRawPublic(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasSuffix(r.URL.Path, ".txt") {
+		http.NotFound(w, r)
+		return
+	}
+	slug := strings.TrimSuffix(filepath.Base(r.URL.Path), ".txt")
+	cfg := s.cfgStore.get()
+	for name, p := range cfg.Profiles {
+		if ProfileSlug(name) == slug {
+			if !p.DownloadEnabled {
+				http.Error(w, "Download link disabled", http.StatusNotFound)
+				return
+			}
+			data, err := os.ReadFile(s.profileRawPath(name))
+			if err != nil {
+				data, err = os.ReadFile(s.profileDownloadPath(name))
+				if err != nil {
+					http.Error(w, "File not found", http.StatusNotFound)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="shodan_ips_%s_raw.txt"`, slug))
 			_, _ = w.Write(data)
 			return
 		}

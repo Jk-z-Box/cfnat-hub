@@ -374,3 +374,71 @@ func TestSaveProfilePreservesNextVerifyRunAt(t *testing.T) {
 		t.Fatalf("expected recalculated NextVerifyRunAt ~12h from now, got %s", diff)
 	}
 }
+
+func TestPublicRawDownloadEndpoint(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.4.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	_, _ = srv.cfgStore.update(func(c *Config) error {
+		c.Profiles["HKALL"] = normalizeProfile("HKALL", &Profile{
+			Name:            "HKALL",
+			DownloadEnabled: false,
+		})
+		return nil
+	})
+	rawPath := srv.profileRawPath("HKALL")
+	dlPath := srv.profileDownloadPath("HKALL")
+	if err := os.WriteFile(rawPath, []byte("1.1.1.1\n2.2.2.2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dlPath, []byte("1.1.1.1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disabled DownloadEnabled -> 404 without auth.
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/download_raw/HKALL.txt", nil))
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DownloadEnabled=false, got %d", rr.Code)
+	}
+
+	// Enable DownloadEnabled.
+	_, _ = srv.cfgStore.update(func(c *Config) error {
+		c.Profiles["HKALL"].DownloadEnabled = true
+		return nil
+	})
+
+	// Public raw link -> 200 with raw content.
+	rrRaw := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrRaw, httptest.NewRequest(http.MethodGet, "/download_raw/HKALL.txt", nil))
+	if rrRaw.Code != http.StatusOK || rrRaw.Body.String() != "1.1.1.1\n2.2.2.2\n" {
+		t.Fatalf("unexpected /download_raw/HKALL.txt response: %d %q", rrRaw.Code, rrRaw.Body.String())
+	}
+
+	// Public verified link -> 200 with verified content.
+	rrVer := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrVer, httptest.NewRequest(http.MethodGet, "/download/HKALL.txt", nil))
+	if rrVer.Code != http.StatusOK || rrVer.Body.String() != "1.1.1.1\n" {
+		t.Fatalf("unexpected /download/HKALL.txt response: %d %q", rrVer.Code, rrVer.Body.String())
+	}
+
+	// Legacy admin query endpoint must remain protected (403 without cookie).
+	rrAdmin := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrAdmin, httptest.NewRequest(http.MethodGet, "/download_raw?profile_name=HKALL", nil))
+	if rrAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on legacy /download_raw without auth, got %d", rrAdmin.Code)
+	}
+
+	// Missing _raw.txt falls back to verified file.
+	if err := os.Remove(rawPath); err != nil {
+		t.Fatal(err)
+	}
+	rrFallback := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrFallback, httptest.NewRequest(http.MethodGet, "/download_raw/HKALL.txt", nil))
+	if rrFallback.Code != http.StatusOK || rrFallback.Body.String() != "1.1.1.1\n" {
+		t.Fatalf("expected fallback to verified file, got %d %q", rrFallback.Code, rrFallback.Body.String())
+	}
+}

@@ -349,9 +349,19 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 		dlBtn := `<button type="button" class="ghost sm" disabled>未开启下载</button>`
 		dlState := "未开启"
 		if p.DownloadEnabled {
-			if _, err := os.Stat(s.profileDownloadPath(name)); err == nil {
+			_, hasVerified := os.Stat(s.profileDownloadPath(name))
+			_, hasRaw := os.Stat(s.profileRawPath(name))
+			var btns []string
+			if hasVerified == nil {
 				dlURL := "/download/" + url.PathEscape(slug) + ".txt"
-				dlBtn = `<button type="button" class="sec sm" data-abs="1" data-copy="` + esc(dlURL) + `">复制下载链接</button>`
+				btns = append(btns, `<button type="button" class="sec sm" data-abs="1" data-copy="`+esc(dlURL)+`">复制下载链接</button>`)
+			}
+			if hasRaw == nil || hasVerified == nil {
+				rawURL := "/download_raw/" + url.PathEscape(slug) + ".txt"
+				btns = append(btns, `<button type="button" class="ghost sm" data-abs="1" data-copy="`+esc(rawURL)+`">复制原始链接</button>`)
+			}
+			if len(btns) > 0 {
+				dlBtn = strings.Join(btns, "")
 				dlState = "已开启"
 			} else {
 				dlBtn = `<button type="button" class="ghost sm" disabled>未生成文件</button>`
