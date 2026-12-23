@@ -419,6 +419,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				if authReq.MinMBps > 0 {
 					n.MinMBps = authReq.MinMBps
 				}
+				if authReq.SpeedMode != "" {
+					n.SpeedMode = strings.ToLower(authReq.SpeedMode)
+				}
+				if authReq.SpeedStreams > 0 {
+					n.SpeedStreams = authReq.SpeedStreams
+				}
 				n.Arch = authReq.Arch
 				n.InitSystem = authReq.InitSystem
 				n.OTAReady = authReq.OTAReady
@@ -466,6 +472,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if authReq.MinMBps > 0 {
 				n.MinMBps = authReq.MinMBps
+			}
+			if authReq.SpeedMode != "" {
+				n.SpeedMode = strings.ToLower(authReq.SpeedMode)
+			}
+			if authReq.SpeedStreams > 0 {
+				n.SpeedStreams = authReq.SpeedStreams
 			}
 			n.SubscribedProfiles = dedupStrings(authReq.SubscribedProfiles)
 			n.LastSeenAt = h.store.now()
@@ -562,6 +574,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				n.Region = newReg
 				if upd.MinMBps > 0 {
 					n.MinMBps = upd.MinMBps
+				}
+				if upd.SpeedMode != "" {
+					n.SpeedMode = strings.ToLower(upd.SpeedMode)
+				}
+				if upd.SpeedStreams > 0 {
+					n.SpeedStreams = upd.SpeedStreams
 				}
 				n.SubscribedProfiles = dedupStrings(upd.SubscribedProfiles)
 				n.LastSeenAt = h.store.now()

@@ -126,6 +126,12 @@ type RuntimeState struct {
 	Update        UpdateState                  `json:"update"`
 }
 
+type lowSpeedStrike struct {
+	Count   int
+	FirstAt time.Time
+	LastAt  time.Time
+}
+
 type App struct {
 	cfg                    config.Config
 	logger                 *slog.Logger
@@ -147,6 +153,7 @@ type App struct {
 	recoveryAt             map[netip.Addr]time.Time
 	recoveryOK             map[netip.Addr]int
 	failures               map[netip.Addr]int
+	lowSpeedStrikes        map[netip.Addr]lowSpeedStrike
 	pinnedEligible         map[netip.Addr]scanner.Result
 	scanPaused             bool
 	nextBlacklistSpeedTest time.Time
@@ -185,11 +192,12 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		otaMgr:         nodeota.NewManager(filepath.Dir(cfg.StateFile), configPath, version),
 		version:        version,
 		configPath:     configPath,
-		recoveryAt:     make(map[netip.Addr]time.Time),
-		recoveryOK:     make(map[netip.Addr]int),
-		failures:       make(map[netip.Addr]int),
-		pinnedEligible: make(map[netip.Addr]scanner.Result),
-		state:          state,
+		recoveryAt:      make(map[netip.Addr]time.Time),
+		recoveryOK:      make(map[netip.Addr]int),
+		failures:        make(map[netip.Addr]int),
+		lowSpeedStrikes: make(map[netip.Addr]lowSpeedStrike),
+		pinnedEligible:  make(map[netip.Addr]scanner.Result),
+		state:           state,
 	}
 	app.eventCond = sync.NewCond(&app.eventMu)
 	app.hubClient = hubclient.New(logger, version, hubclient.Callbacks{
@@ -1073,17 +1081,18 @@ func (a *App) runPostPoolSpeedTest(ctx context.Context) bool {
 		a.mu.Unlock()
 		a.saveState()
 
-		speed, err := scannerRef.DownloadSpeed(ctx, result.IP, cfg.PostPoolSpeedTest.Timeout.Value())
+		speed, err := scannerRef.DownloadSpeedWithThreshold(ctx, result.IP, cfg.PostPoolSpeedTest.Timeout.Value(), cfg.PostPoolSpeedTest.MinMBps)
 		if err != nil || speed <= 0 || speed < cfg.PostPoolSpeedTest.MinMBps {
 			forceBlacklisted := blacklistedAddr(result.IP, cfg.PostPoolSpeedTest.ForceTestList)
-			removedNow, syncNow := a.removeSlowPostPoolIP(result.IP, cfg.PostPoolSpeedTest.AutoBlacklist, forceBlacklisted)
+			shouldBL, strikeCount := a.recordPostPoolLowSpeed(result.IP, cfg.PostPoolSpeedTest.AutoBlacklist, forceBlacklisted, cfg.PostPoolSpeedTest.BlacklistFailThreshold, cfg.PostPoolSpeedTest.BlacklistFailWindow.Value())
+			removedNow, syncNow := a.removeSlowPostPoolIP(result.IP, shouldBL, forceBlacklisted)
 			if syncNow {
 				dnsNeedsSync = true
 			}
 			if err != nil {
-				a.logger.Warn("入池后测速失败，已实时剔除", "ip", result.IP.String(), "error", err, "removed", removedNow)
+				a.logger.Warn("入池后测速失败，已实时剔除", "ip", result.IP.String(), "error", err, "removed", removedNow, "blacklisted", shouldBL || forceBlacklisted, "strike", strikeCount)
 			} else {
-				a.logger.Warn("入池后测速低于门槛，已实时剔除", "ip", result.IP.String(), "speed_mbps", speed, "min_mbps", cfg.PostPoolSpeedTest.MinMBps, "removed", removedNow)
+				a.logger.Warn("入池后测速低于门槛，已实时剔除", "ip", result.IP.String(), "speed_mbps", speed, "min_mbps", cfg.PostPoolSpeedTest.MinMBps, "removed", removedNow, "blacklisted", shouldBL || forceBlacklisted, "strike", strikeCount)
 			}
 			a.mu.Lock()
 			now := time.Now().UTC()
@@ -1095,6 +1104,7 @@ func (a *App) runPostPoolSpeedTest(ctx context.Context) bool {
 			a.saveState()
 			continue
 		}
+		a.clearLowSpeedStrike(result.IP)
 		if cfg.PostPoolSpeedTest.ExemptEnabled && !blacklistedAddr(result.IP, cfg.PostPoolSpeedTest.ForceTestList) {
 			passedExempt = append(passedExempt, result.IP)
 		}
@@ -1136,6 +1146,54 @@ func (a *App) runPostPoolSpeedTest(ctx context.Context) bool {
 	a.saveState()
 	a.logger.Info("入池后逐个测速筛选完成", "checked", len(testPool), "skipped_exempt", skipped, "removed", removed, "remaining", remaining, "min_mbps", cfg.PostPoolSpeedTest.MinMBps, "auto_blacklist", cfg.PostPoolSpeedTest.AutoBlacklist)
 	return dnsNeedsSync
+}
+
+func (a *App) recordPostPoolLowSpeed(ip netip.Addr, autoBlacklist, forceBlacklisted bool, threshold int, window time.Duration) (bool, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lowSpeedStrikes == nil {
+		a.lowSpeedStrikes = make(map[netip.Addr]lowSpeedStrike)
+	}
+	if forceBlacklisted {
+		delete(a.lowSpeedStrikes, ip)
+		return true, max(threshold, 1)
+	}
+	if !autoBlacklist {
+		return false, 0
+	}
+	if threshold <= 1 {
+		delete(a.lowSpeedStrikes, ip)
+		return true, 1
+	}
+	now := time.Now()
+	if window > 0 && len(a.lowSpeedStrikes) > 512 {
+		for k, v := range a.lowSpeedStrikes {
+			if now.Sub(v.FirstAt) > window {
+				delete(a.lowSpeedStrikes, k)
+			}
+		}
+	}
+	st, exists := a.lowSpeedStrikes[ip]
+	if !exists || (window > 0 && now.Sub(st.FirstAt) > window) {
+		st = lowSpeedStrike{Count: 1, FirstAt: now, LastAt: now}
+	} else {
+		st.Count++
+		st.LastAt = now
+	}
+	if st.Count >= threshold {
+		delete(a.lowSpeedStrikes, ip)
+		return true, st.Count
+	}
+	a.lowSpeedStrikes[ip] = st
+	return false, st.Count
+}
+
+func (a *App) clearLowSpeedStrike(ip netip.Addr) {
+	a.mu.Lock()
+	if a.lowSpeedStrikes != nil {
+		delete(a.lowSpeedStrikes, ip)
+	}
+	a.mu.Unlock()
 }
 
 func (a *App) addPostPoolSpeedExemptIPs(ips []netip.Addr) bool {
@@ -1239,7 +1297,7 @@ func (a *App) runBlacklistSpeedTest(ctx context.Context, cfg config.Config) {
 					results <- result{ip: ip, err: ctx.Err()}
 					continue
 				}
-				speed, err := scannerRef.DownloadSpeed(ctx, ip, cfg.BlacklistSpeedTest.Timeout.Value())
+				speed, err := scannerRef.DownloadSpeedWithThreshold(ctx, ip, cfg.BlacklistSpeedTest.Timeout.Value(), cfg.PostPoolSpeedTest.MinMBps)
 				results <- result{ip: ip, speed: speed, err: err}
 			}
 		}()

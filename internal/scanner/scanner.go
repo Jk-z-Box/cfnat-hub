@@ -23,9 +23,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/gorilla/websocket"
 )
 
 type Result struct {
@@ -260,7 +262,7 @@ func (s *Scanner) filterByDownloadSpeed(ctx context.Context, candidates []netip.
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
-				speed, err := s.DownloadSpeed(testCtx, job.ip, s.cfg.SpeedTest.Timeout.Value())
+				speed, err := s.DownloadSpeedWithThreshold(testCtx, job.ip, s.cfg.SpeedTest.Timeout.Value(), s.cfg.SpeedTest.MinMBps)
 				select {
 				case results <- speedResult{index: job.index, ip: job.ip, speed: speed, err: err}:
 				case <-testCtx.Done():
@@ -363,71 +365,336 @@ func classifySpeedError(err error) string {
 	}
 }
 
+const browserSpeedUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 func (s *Scanner) DownloadSpeed(ctx context.Context, ip netip.Addr, timeout time.Duration) (float64, error) {
-	u, err := url.Parse(s.cfg.SpeedTest.URL)
-	if err != nil {
+	return s.DownloadSpeedWithThreshold(ctx, ip, timeout, 0)
+}
+
+func (s *Scanner) DownloadSpeedWithThreshold(ctx context.Context, ip netip.Addr, timeout time.Duration, minMBps float64) (float64, error) {
+	u, err := url.Parse(strings.TrimSpace(s.cfg.SpeedTest.URL))
+	if err != nil || u.Host == "" {
+		if err == nil {
+			err = errors.New("speed_test.url 不能为空")
+		}
 		return 0, err
 	}
+	isWS := strings.EqualFold(s.cfg.SpeedTest.Mode, "ws") || u.Scheme == "ws" || u.Scheme == "wss"
 	port := u.Port()
 	if port == "" {
-		if u.Scheme == "https" {
+		if u.Scheme == "https" || u.Scheme == "wss" {
 			port = "443"
 		} else {
 			port = "80"
 		}
 	}
 	target := net.JoinHostPort(ip.String(), port)
-	dialer := &net.Dialer{Timeout: s.cfg.DialTimeout.Value()}
+
+	streams := s.cfg.SpeedTest.Streams
+	if streams < 1 {
+		streams = 1
+	} else if streams > 4 {
+		streams = 4
+	}
+	handshakeTimeout := s.cfg.DialTimeout.Value()
+	if handshakeTimeout < 3*time.Second {
+		handshakeTimeout = 3 * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	warmup := s.cfg.SpeedTest.Warmup.Value()
+	if warmup < 0 {
+		warmup = 0
+	}
+	maxWarmup := timeout / 3
+	if warmup > maxWarmup {
+		warmup = maxWarmup
+	}
+
+	streamCtx, cancelStreams := context.WithCancel(ctx)
+	defer cancelStreams()
+
+	var totalBytes atomic.Int64
+	var startedNano atomic.Int64
+	startedCh := make(chan struct{}, 1)
+	markStarted := func() {
+		now := time.Now().UnixNano()
+		if startedNano.CompareAndSwap(0, now) {
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	errCh := make(chan error, streams)
+	var wg sync.WaitGroup
+	for i := 0; i < streams; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var sErr error
+			if isWS {
+				sErr = s.runWSSpeedStream(streamCtx, u, target, handshakeTimeout, &totalBytes, markStarted)
+			} else {
+				sErr = s.runHTTPSpeedStream(streamCtx, u, target, handshakeTimeout, &totalBytes, markStarted)
+			}
+			errCh <- sErr
+		}()
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	// Wait until first stream connects (or all fail / handshake timeout expires).
+	hsTimer := time.NewTimer(handshakeTimeout)
+	defer hsTimer.Stop()
+	select {
+	case <-startedCh:
+	case <-doneCh:
+		cancelStreams()
+		close(errCh)
+		var firstErr error
+		for e := range errCh {
+			if e != nil {
+				firstErr = e
+				break
+			}
+		}
+		if totalBytes.Load() == 0 {
+			if firstErr != nil {
+				return 0, firstErr
+			}
+			return 0, errors.New("speed test returned no data")
+		}
+	case <-hsTimer.C:
+		cancelStreams()
+		<-doneCh
+		if totalBytes.Load() == 0 {
+			return 0, context.DeadlineExceeded
+		}
+	case <-ctx.Done():
+		cancelStreams()
+		<-doneCh
+		return 0, ctx.Err()
+	}
+
+	// Measurement phase starts AFTER first stream connects (TCP/TLS/TTFB excluded!).
+	measureStart := time.Unix(0, startedNano.Load())
+	if measureStart.IsZero() {
+		measureStart = time.Now()
+	}
+	measureTimer := time.NewTimer(timeout)
+	defer measureTimer.Stop()
+	sampleTicker := time.NewTicker(250 * time.Millisecond)
+	defer sampleTicker.Stop()
+
+	var warmupCaptured bool
+	var warmupAt time.Time
+	var warmupBytes int64
+	var passStreak, failStreak int
+	var lastEvalAt time.Time
+
+sampleLoop:
+	for {
+		select {
+		case <-doneCh:
+			break sampleLoop
+		case <-measureTimer.C:
+			cancelStreams()
+			<-doneCh
+			break sampleLoop
+		case <-ctx.Done():
+			cancelStreams()
+			<-doneCh
+			break sampleLoop
+		case <-sampleTicker.C:
+			now := time.Now()
+			elapsed := now.Sub(measureStart)
+			cur := totalBytes.Load()
+			if !warmupCaptured && elapsed >= warmup {
+				warmupCaptured = true
+				warmupAt = now
+				warmupBytes = cur
+				lastEvalAt = now
+				continue
+			}
+			if !warmupCaptured || !s.cfg.SpeedTest.EarlyStop || minMBps <= 0 {
+				continue
+			}
+			// Evaluate every ~500ms after warmup.
+			if now.Sub(lastEvalAt) < 450*time.Millisecond {
+				continue
+			}
+			lastEvalAt = now
+			postElapsed := now.Sub(warmupAt).Seconds()
+			if postElapsed <= 0 {
+				continue
+			}
+			steadyMBps := float64(cur-warmupBytes) / 1000 / 1000 / postElapsed
+			if postElapsed >= 2.0 && steadyMBps >= minMBps*1.2 {
+				passStreak++
+				failStreak = 0
+				if passStreak >= 2 {
+					cancelStreams()
+					<-doneCh
+					break sampleLoop
+				}
+			} else if postElapsed >= 1.5 && steadyMBps < minMBps*0.25 {
+				failStreak++
+				passStreak = 0
+				if failStreak >= 2 {
+					cancelStreams()
+					<-doneCh
+					break sampleLoop
+				}
+			} else {
+				passStreak = 0
+				failStreak = 0
+			}
+		}
+	}
+
+	endAt := time.Now()
+	totalElapsed := endAt.Sub(measureStart).Seconds()
+	bytesRead := totalBytes.Load()
+	close(errCh)
+	var firstErr error
+	for e := range errCh {
+		if e != nil && !errors.Is(e, context.Canceled) {
+			if firstErr == nil {
+				firstErr = e
+			}
+		}
+	}
+	if bytesRead == 0 || totalElapsed <= 0 {
+		if firstErr != nil {
+			return 0, firstErr
+		}
+		return 0, errors.New("speed test returned no data")
+	}
+
+	if warmupCaptured {
+		postElapsed := endAt.Sub(warmupAt).Seconds()
+		postBytes := bytesRead - warmupBytes
+		if postElapsed >= 0.4 && postBytes > 0 {
+			return float64(postBytes) / 1000 / 1000 / postElapsed, nil
+		}
+	}
+	return float64(bytesRead) / 1000 / 1000 / totalElapsed, nil
+}
+
+func (s *Scanner) runHTTPSpeedStream(ctx context.Context, targetURL *url.URL, targetAddr string, handshakeTimeout time.Duration, totalBytes *atomic.Int64, markStarted func()) error {
+	dialer := &net.Dialer{Timeout: handshakeTimeout}
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, target)
+		DialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+			return dialer.DialContext(dctx, network, targetAddr)
 		},
-		TLSHandshakeTimeout: s.cfg.DialTimeout.Value(),
+		TLSHandshakeTimeout: handshakeTimeout,
 		ForceAttemptHTTP2:   false,
+		DisableCompression:  true,
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport}
-	testCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(testCtx, http.MethodGet, s.cfg.SpeedTest.URL, nil)
-	if err != nil {
-		return 0, err
+
+	httpURL := *targetURL
+	if httpURL.Scheme == "ws" {
+		httpURL.Scheme = "http"
+	} else if httpURL.Scheme == "wss" {
+		httpURL.Scheme = "https"
 	}
-	req.Header.Set("User-Agent", "cfnat-linux speed-test")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpURL.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", browserSpeedUserAgent)
+	if tok := strings.TrimSpace(s.cfg.SpeedTest.Token); tok != "" {
+		req.Header.Set("X-Speed-Token", tok)
+	}
+	client := &http.Client{Transport: transport}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("speed test HTTP %d", resp.StatusCode)
+		return fmt.Errorf("speed test HTTP %d", resp.StatusCode)
 	}
-	started := time.Now()
+	markStarted()
 	buf := make([]byte, 64*1024)
-	var bytesRead int64
 	for {
-		n, err := resp.Body.Read(buf)
+		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
-			bytesRead += int64(n)
+			totalBytes.Add(int64(n))
 		}
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(testCtx.Err(), context.DeadlineExceeded) {
-				break
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) || errors.Is(rErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				return nil
 			}
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return 0, err
+			return rErr
 		}
-		if testCtx.Err() != nil {
-			break
+		if ctx.Err() != nil {
+			return nil
 		}
 	}
-	elapsed := time.Since(started).Seconds()
-	if bytesRead == 0 || elapsed <= 0 {
-		return 0, errors.New("speed test returned no data")
+}
+
+func (s *Scanner) runWSSpeedStream(ctx context.Context, targetURL *url.URL, targetAddr string, handshakeTimeout time.Duration, totalBytes *atomic.Int64, markStarted func()) error {
+	wsURL := *targetURL
+	switch wsURL.Scheme {
+	case "https":
+		wsURL.Scheme = "wss"
+	case "http":
+		wsURL.Scheme = "ws"
 	}
-	return float64(bytesRead) / 1000 / 1000 / elapsed, nil
+	dialer := websocket.Dialer{
+		HandshakeTimeout:  handshakeTimeout,
+		EnableCompression: false,
+		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			d := net.Dialer{Timeout: handshakeTimeout}
+			return d.DialContext(dctx, network, targetAddr)
+		},
+	}
+	hdr := http.Header{}
+	hdr.Set("User-Agent", browserSpeedUserAgent)
+	if tok := strings.TrimSpace(s.cfg.SpeedTest.Token); tok != "" {
+		hdr.Set("X-Speed-Token", tok)
+	}
+	conn, resp, err := dialer.DialContext(ctx, wsURL.String(), hdr)
+	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("speed test WS HTTP %d", resp.StatusCode)
+		}
+		return err
+	}
+	defer conn.Close()
+	markStarted()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	for {
+		_, data, rErr := conn.ReadMessage()
+		if len(data) > 0 {
+			totalBytes.Add(int64(len(data)))
+		}
+		if rErr != nil {
+			if ctx.Err() != nil || websocket.IsCloseError(rErr, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				return nil
+			}
+			return rErr
+		}
+	}
 }
 
 func (s *Scanner) rankTCP(ctx context.Context, candidates []netip.Addr) ([]rankedIP, map[string]int) {

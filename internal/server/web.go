@@ -763,6 +763,18 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if n.MinMBps > 0 {
 			minMBpsText = fmtMBps(n.MinMBps)
 		}
+		speedCfgText := ""
+		if n.SpeedMode != "" || n.SpeedStreams > 0 {
+			sm := strings.ToUpper(n.SpeedMode)
+			if sm == "" {
+				sm = "HTTP"
+			}
+			ss := n.SpeedStreams
+			if ss <= 0 {
+				ss = 1
+			}
+			speedCfgText = " · " + sm + "·" + strconv.Itoa(ss) + "流"
+		}
 		archText := n.Arch
 		if archText == "" {
 			archText = "未知架构"
@@ -794,7 +806,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		}
 		b.WriteString(`<tr>
       <td>` + statusBadge + `</td>
-      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + `</div>` + otaProgress + `</td>
+      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + esc(speedCfgText) + `</div>` + otaProgress + `</td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +

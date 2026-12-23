@@ -57,7 +57,12 @@ type DNSConfig struct {
 
 type SpeedTestConfig struct {
 	Enabled       bool     `json:"enabled"`
+	Mode          string   `json:"mode,omitempty"`
 	URL           string   `json:"url"`
+	Token         string   `json:"token,omitempty"`
+	Streams       int      `json:"streams,omitempty"`
+	Warmup        Duration `json:"warmup,omitempty"`
+	EarlyStop     bool     `json:"early_stop"`
 	MinMBps       float64  `json:"min_mbps"`
 	Timeout       Duration `json:"timeout"`
 	MaxCandidates int      `json:"max_candidates"`
@@ -69,6 +74,8 @@ type PostPoolSpeedTestConfig struct {
 	MinMBps                    float64  `json:"min_mbps"`
 	Timeout                    Duration `json:"timeout"`
 	AutoBlacklist              bool     `json:"auto_blacklist"`
+	BlacklistFailThreshold     int      `json:"blacklist_fail_threshold,omitempty"`
+	BlacklistFailWindow        Duration `json:"blacklist_fail_window,omitempty"`
 	ExemptEnabled              bool     `json:"exempt_enabled"`
 	ExemptList                 []string `json:"exempt_list"`
 	ForceTestList              []string `json:"force_test_list"`
@@ -197,7 +204,7 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
-		ConfigVersion:              28,
+		ConfigVersion:              29,
 		Listen:                     "0.0.0.0:1234",
 		IPVersion:                  4,
 		IPSources:                  []string{"https://www.cloudflare.com/ips-v4"},
@@ -239,11 +246,14 @@ func Defaults() Config {
 			Marker: "managed-by:cfnat-linux", LatencySyncEnabled: false, LatencySyncInterval: Duration(5 * time.Minute),
 		},
 		SpeedTest: SpeedTestConfig{
-			Enabled: false, URL: "https://speed.cloudflare.com/__down?bytes=50000000",
+			Enabled: false, Mode: "http", URL: "https://speed.cloudflare.com/__down?bytes=50000000",
+			Streams: 1, Warmup: Duration(1500 * time.Millisecond), EarlyStop: true,
 			MinMBps: 5, Timeout: Duration(10 * time.Second), MaxCandidates: 50, Concurrency: 3,
 		},
 		PostPoolSpeedTest: PostPoolSpeedTestConfig{
-			Enabled: false, MinMBps: 1, Timeout: Duration(5 * time.Second), AutoBlacklist: false, ExemptEnabled: true, ExemptList: []string{}, ForceTestList: []string{},
+			Enabled: false, MinMBps: 1, Timeout: Duration(5 * time.Second), AutoBlacklist: false,
+			BlacklistFailThreshold: 2, BlacklistFailWindow: Duration(24 * time.Hour),
+			ExemptEnabled: true, ExemptList: []string{}, ForceTestList: []string{},
 			ExemptDirectPoolEnabled: true, ExemptLatencyFilterEnabled: true, ExemptMaxLatency: Duration(800 * time.Millisecond),
 			ExemptProbeMode: "tcp", ExemptLatencyConcurrency: 20,
 			ExemptRecoveryEvictEnabled: true, ExemptRecoveryWindow: Duration(24 * time.Hour),
@@ -389,7 +399,8 @@ func Migrate(path string) (bool, error) {
 	}
 	if _, ok := raw["speed_test"]; !ok {
 		raw["speed_test"] = map[string]any{
-			"enabled": false, "url": "https://speed.cloudflare.com/__down?bytes=50000000",
+			"enabled": false, "mode": "http", "url": "https://speed.cloudflare.com/__down?bytes=50000000",
+			"token": "", "streams": 1, "warmup": "1500ms", "early_stop": true,
 			"min_mbps": 5, "timeout": "10s", "max_candidates": 50, "concurrency": 3,
 		}
 		changed = true
@@ -402,10 +413,32 @@ func Migrate(path string) (bool, error) {
 			speed["concurrency"] = 3
 			changed = true
 		}
+		if _, ok := speed["mode"]; !ok {
+			speed["mode"] = "http"
+			changed = true
+		}
+		if _, ok := speed["token"]; !ok {
+			speed["token"] = ""
+			changed = true
+		}
+		if _, ok := speed["streams"]; !ok {
+			speed["streams"] = 1
+			changed = true
+		}
+		if _, ok := speed["warmup"]; !ok {
+			speed["warmup"] = "1500ms"
+			changed = true
+		}
+		if _, ok := speed["early_stop"]; !ok {
+			speed["early_stop"] = true
+			changed = true
+		}
 	}
 	if _, ok := raw["post_pool_speed_test"]; !ok {
 		raw["post_pool_speed_test"] = map[string]any{
-			"enabled": false, "min_mbps": 1, "timeout": "5s", "auto_blacklist": false, "exempt_enabled": true, "exempt_list": []any{}, "force_test_list": []any{},
+			"enabled": false, "min_mbps": 1, "timeout": "5s", "auto_blacklist": false,
+			"blacklist_fail_threshold": 2, "blacklist_fail_window": "24h",
+			"exempt_enabled": true, "exempt_list": []any{}, "force_test_list": []any{},
 			"exempt_direct_pool_enabled": true, "exempt_latency_filter_enabled": true, "exempt_max_latency": "800ms",
 			"exempt_probe_mode": "tcp", "exempt_latency_concurrency": 20,
 			"exempt_recovery_evict_enabled": true, "exempt_recovery_window": "24h",
@@ -427,6 +460,14 @@ func Migrate(path string) (bool, error) {
 		}
 		if _, ok := post["auto_blacklist"]; !ok {
 			post["auto_blacklist"] = false
+			changed = true
+		}
+		if _, ok := post["blacklist_fail_threshold"]; !ok {
+			post["blacklist_fail_threshold"] = 2
+			changed = true
+		}
+		if _, ok := post["blacklist_fail_window"]; !ok {
+			post["blacklist_fail_window"] = "24h"
 			changed = true
 		}
 		if _, ok := post["exempt_enabled"]; !ok {
@@ -618,8 +659,8 @@ func Migrate(path string) (bool, error) {
 			changed = true
 		}
 	}
-	if version, _ := raw["config_version"].(float64); int(version) < 28 {
-		raw["config_version"] = 28
+	if version, _ := raw["config_version"].(float64); int(version) < 29 {
+		raw["config_version"] = 29
 		changed = true
 	}
 	if normalizeRawExclusiveLists(raw) {
@@ -827,6 +868,34 @@ func Set(path, key, value string) error {
 			return errors.New("speed_test_concurrency 必须是整数")
 		}
 		cfg.SpeedTest.Concurrency = parsed
+	case "speed_test_mode":
+		m := strings.ToLower(strings.TrimSpace(value))
+		if m != "http" && m != "ws" {
+			return errors.New("speed_test_mode 只能是 http 或 ws")
+		}
+		cfg.SpeedTest.Mode = m
+	case "speed_test_url":
+		cfg.SpeedTest.URL = strings.TrimSpace(value)
+	case "speed_test_token":
+		cfg.SpeedTest.Token = strings.TrimSpace(value)
+	case "speed_test_streams":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("speed_test_streams 必须是整数")
+		}
+		cfg.SpeedTest.Streams = parsed
+	case "speed_test_warmup":
+		parsed, err := time.ParseDuration(value)
+		if err != nil {
+			return errors.New("speed_test_warmup 格式无效，请使用 1500ms、2s 或 0s")
+		}
+		cfg.SpeedTest.Warmup = Duration(parsed)
+	case "speed_test_early_stop":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("speed_test_early_stop 只能是 true 或 false")
+		}
+		cfg.SpeedTest.EarlyStop = parsed
 	case "post_pool_speed_test_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -851,6 +920,18 @@ func Set(path, key, value string) error {
 			return errors.New("post_pool_speed_test_auto_blacklist 只能是 true 或 false")
 		}
 		cfg.PostPoolSpeedTest.AutoBlacklist = parsed
+	case "post_pool_speed_test_blacklist_fail_threshold":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("post_pool_speed_test_blacklist_fail_threshold 必须是整数")
+		}
+		cfg.PostPoolSpeedTest.BlacklistFailThreshold = parsed
+	case "post_pool_speed_test_blacklist_fail_window":
+		parsed, err := time.ParseDuration(value)
+		if err != nil {
+			return errors.New("post_pool_speed_test_blacklist_fail_window 格式无效，请使用 24h、12h 或 0s")
+		}
+		cfg.PostPoolSpeedTest.BlacklistFailWindow = Duration(parsed)
 	case "post_pool_speed_test_exempt_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1300,6 +1381,28 @@ func (c *Config) Validate() error {
 	if c.Management.PasswordEnabled && c.Management.PasswordSHA256 == "" {
 		return errors.New("启用管理密码时 management.password_sha256 不能为空")
 	}
+	c.SpeedTest.Mode = strings.ToLower(strings.TrimSpace(c.SpeedTest.Mode))
+	if c.SpeedTest.Mode == "" {
+		c.SpeedTest.Mode = "http"
+	}
+	if c.SpeedTest.Mode != "http" && c.SpeedTest.Mode != "ws" {
+		return errors.New("speed_test.mode 只能是 http 或 ws")
+	}
+	if c.SpeedTest.Streams == 0 {
+		c.SpeedTest.Streams = 1
+	}
+	if c.SpeedTest.Streams < 1 || c.SpeedTest.Streams > 4 {
+		return errors.New("speed_test.streams 必须在 1-4 范围内")
+	}
+	if c.SpeedTest.Warmup.Value() < 0 || c.SpeedTest.Warmup.Value() > 10*time.Second {
+		return errors.New("speed_test.warmup 必须在 0s-10s 范围内")
+	}
+	if c.SpeedTest.URL != "" {
+		su, err := url.Parse(c.SpeedTest.URL)
+		if err != nil || su.Host == "" || (su.Scheme != "http" && su.Scheme != "https" && su.Scheme != "ws" && su.Scheme != "wss") {
+			return errors.New("speed_test.url 必须是有效的 http/https/ws/wss URL")
+		}
+	}
 	if c.SpeedTest.Enabled {
 		if c.SpeedTest.MinMBps <= 0 {
 			return errors.New("启用测速筛选时 speed_test.min_mbps 必须大于 0")
@@ -1313,6 +1416,15 @@ func (c *Config) Validate() error {
 		if c.SpeedTest.Concurrency < 1 {
 			return errors.New("speed_test.concurrency 必须大于 0")
 		}
+	}
+	if c.PostPoolSpeedTest.BlacklistFailThreshold == 0 {
+		c.PostPoolSpeedTest.BlacklistFailThreshold = 2
+	}
+	if c.PostPoolSpeedTest.BlacklistFailThreshold < 1 || c.PostPoolSpeedTest.BlacklistFailThreshold > 5 {
+		return errors.New("post_pool_speed_test.blacklist_fail_threshold 必须在 1-5 范围内")
+	}
+	if c.PostPoolSpeedTest.BlacklistFailWindow.Value() < 0 || c.PostPoolSpeedTest.BlacklistFailWindow.Value() > 720*time.Hour {
+		return errors.New("post_pool_speed_test.blacklist_fail_window 必须在 0-720h 范围内")
 	}
 	if c.PostPoolSpeedTest.Enabled {
 		if c.PostPoolSpeedTest.MinMBps <= 0 {

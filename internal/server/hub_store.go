@@ -68,6 +68,8 @@ type NodeRecord struct {
 	InitSystem           string        `json:"init_system,omitempty"`
 	OTAReady             bool          `json:"ota_ready,omitempty"`
 	MinMBps              float64       `json:"min_mbps,omitempty"`
+	SpeedMode            string        `json:"speed_mode,omitempty"`
+	SpeedStreams         int           `json:"speed_streams,omitempty"`
 	UpdateTaskID         string        `json:"update_task_id,omitempty"`
 	UpdateTargetVersion  string        `json:"update_target_version,omitempty"`
 	UpdateStage          string        `json:"update_stage,omitempty"`
@@ -777,34 +779,66 @@ func (h *hubStore) maxRegionMinMBpsLocked(regionKey string) float64 {
 }
 
 // regionMinMBpsMismatches reports human-readable warnings for regions whose enabled+uploading nodes
-// have different positive min_mbps speed thresholds.
+// have different positive min_mbps speed thresholds, speed_mode, or speed_streams.
 func regionMinMBpsMismatches(nodes []*NodeRecord) []string {
 	type info struct {
-		label string
-		vals  map[string]float64
+		label   string
+		vals    map[string]float64
+		modes   map[string]bool
+		streams map[int]bool
 	}
 	byReg := make(map[string]*info)
 	for _, n := range nodes {
-		if !n.Enabled || !n.AllowUpload || !n.Region.IsSet() || n.MinMBps <= 0 {
+		if !n.Enabled || !n.AllowUpload || !n.Region.IsSet() {
 			continue
 		}
 		k := n.Region.Key()
 		it := byReg[k]
 		if it == nil {
-			it = &info{label: n.Region.DisplayLabel(), vals: make(map[string]float64)}
+			it = &info{
+				label:   n.Region.DisplayLabel(),
+				vals:    make(map[string]float64),
+				modes:   make(map[string]bool),
+				streams: make(map[int]bool),
+			}
 			byReg[k] = it
 		}
-		it.vals[fmtMBps(n.MinMBps)] = n.MinMBps
+		if n.MinMBps > 0 {
+			it.vals[fmtMBps(n.MinMBps)] = n.MinMBps
+		}
+		if m := strings.ToLower(strings.TrimSpace(n.SpeedMode)); m != "" {
+			it.modes[m] = true
+		}
+		if n.SpeedStreams > 0 {
+			it.streams[n.SpeedStreams] = true
+		}
 	}
 	keys := sortedKeys(byReg)
 	var out []string
 	for _, k := range keys {
 		it := byReg[k]
-		if len(it.vals) <= 1 {
-			continue
+		var diffs []string
+		if len(it.vals) > 1 {
+			diffs = append(diffs, "门槛 "+strings.Join(sortedKeys(it.vals), " / "))
 		}
-		vs := sortedKeys(it.vals)
-		out = append(out, it.label+"："+strings.Join(vs, " / "))
+		if len(it.modes) > 1 {
+			ms := sortedKeys(it.modes)
+			for i := range ms {
+				ms[i] = strings.ToUpper(ms[i])
+			}
+			diffs = append(diffs, "模式 "+strings.Join(ms, " / "))
+		}
+		if len(it.streams) > 1 {
+			var ss []string
+			for s := range it.streams {
+				ss = append(ss, strconv.Itoa(s)+"流")
+			}
+			sort.Strings(ss)
+			diffs = append(diffs, "并发流 "+strings.Join(ss, " / "))
+		}
+		if len(diffs) > 0 {
+			out = append(out, it.label+"："+strings.Join(diffs, "，"))
+		}
 	}
 	return out
 }

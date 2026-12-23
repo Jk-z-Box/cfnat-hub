@@ -263,6 +263,8 @@ type AuthPayload struct {
 	InitSystem           string        `json:"init_system,omitempty"`
 	OTAReady             bool          `json:"ota_ready,omitempty"`
 	MinMBps              float64       `json:"min_mbps,omitempty"`
+	SpeedMode            string        `json:"speed_mode,omitempty"`
+	SpeedStreams         int           `json:"speed_streams,omitempty"`
 	AuthHMAC             string        `json:"auth_hmac"`
 	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
 	LastRegionKey        string        `json:"last_region_key,omitempty"`
@@ -275,6 +277,8 @@ type ProfileUpdatePayload struct {
 	DeviceName           string        `json:"device_name"`
 	Region               region.Region `json:"region"`
 	MinMBps              float64       `json:"min_mbps,omitempty"`
+	SpeedMode            string        `json:"speed_mode,omitempty"`
+	SpeedStreams         int           `json:"speed_streams,omitempty"`
 	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
 	LastRegionKey        string        `json:"last_region_key,omitempty"`
 	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`

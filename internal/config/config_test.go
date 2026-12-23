@@ -431,7 +431,7 @@ func TestMigrateBlacklistSpeedIntervalToHours(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ConfigVersion != 28 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
+	if got.ConfigVersion != 29 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
 		t.Fatalf("version=%d blacklist interval=%s", got.ConfigVersion, got.BlacklistSpeedTest.Interval.Value())
 	}
 }
@@ -610,8 +610,8 @@ func TestMigrateV26ToV27NodeHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after migration failed: %v", err)
 	}
-	if cfg.ConfigVersion != 28 {
-		t.Fatalf("expected config_version 28, got %d", cfg.ConfigVersion)
+	if cfg.ConfigVersion != 29 {
+		t.Fatalf("expected config_version 29, got %d", cfg.ConfigVersion)
 	}
 	if cfg.Update.Repository != "Jk-z-Box/cfnat-hub" {
 		t.Fatalf("expected repository migrated to Jk-z-Box/cfnat-hub, got %q", cfg.Update.Repository)
@@ -639,5 +639,47 @@ func TestAllowEmptyIPSources(t *testing.T) {
 	}
 	if len(cfg.IPSources) != 0 {
 		t.Fatalf("expected empty ip_sources, got %v", cfg.IPSources)
+	}
+}
+
+func TestV29SpeedTestAndBlacklistBuffer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data, _ := json.Marshal(Defaults())
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"speed_test_mode":                               "ws",
+		"speed_test_url":                                "wss://speed.example.com/ws",
+		"speed_test_token":                              "tok-xyz",
+		"speed_test_streams":                            "2",
+		"speed_test_warmup":                             "1500ms",
+		"speed_test_early_stop":                         "true",
+		"post_pool_speed_test_blacklist_fail_threshold": "3",
+		"post_pool_speed_test_blacklist_fail_window":    "12h",
+	} {
+		if err := Set(path, k, v); err != nil {
+			t.Fatalf("Set %s=%s failed: %v", k, v, err)
+		}
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.SpeedTest.Mode != "ws" || cfg.SpeedTest.Streams != 2 || cfg.SpeedTest.Token != "tok-xyz" || !cfg.SpeedTest.EarlyStop {
+		t.Fatalf("unexpected speed_test config: %+v", cfg.SpeedTest)
+	}
+	if cfg.PostPoolSpeedTest.BlacklistFailThreshold != 3 || cfg.PostPoolSpeedTest.BlacklistFailWindow.Value() != 12*time.Hour {
+		t.Fatalf("unexpected blacklist buffer config: %+v", cfg.PostPoolSpeedTest)
+	}
+	// Clearing speed_test_token and setting window=0s (never expire until restart) must be valid.
+	if err := Set(path, "speed_test_token", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "post_pool_speed_test_blacklist_fail_window", "0s"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "speed_test_streams", "5"); err == nil {
+		t.Fatal("expected streams=5 to fail validation")
 	}
 }

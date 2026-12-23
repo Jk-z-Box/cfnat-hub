@@ -1,0 +1,9 @@
+name = "cfnat-speed-worker"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# 可选：在 Cloudflare Dashboard -> Settings -> Variables and Secrets 中添加 SPEED_TOKEN（建议用 Secret 加密保存）
+# [vars]
+# DEFAULT_BYTES = "31457280"
+# MAX_BYTES = "52428800"
+# MAX_DURATION_MS = "15000"
