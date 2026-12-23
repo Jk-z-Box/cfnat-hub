@@ -323,6 +323,24 @@ func TestE2ERemoteOTAPushHubProxyAndCustom(t *testing.T) {
 		b, err := os.ReadFile(filepath.Join(dataDir, "hub_nodes.json"))
 		return err == nil && strings.Contains(string(b), `"update_target_version": "v1.2.1-custom"`)
 	})
+
+	// Simulate rollback failure after restart: disconnect, queue startup failure result, reconnect.
+	client.Disconnect()
+	waitFor(t, "node disconnected for rollback test", 3*time.Second, func() bool { return !client.Status().Connected })
+	client.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+		TaskID:        "rollback-task-1",
+		TargetVersion: "v1.2.1-custom",
+		Stage:         "failed",
+		Message:       "更新失败已回滚: simulated crash",
+		UpdatedAt:     time.Now().UTC(),
+	})
+	client.Reconnect()
+	waitFor(t, "node reconnected for rollback test", 5*time.Second, func() bool { return client.Status().Connected })
+	waitFor(t, "server records rollback failed status", 3*time.Second, func() bool {
+		b, err := os.ReadFile(filepath.Join(dataDir, "hub_nodes.json"))
+		return err == nil && strings.Contains(string(b), `"update_stage": "failed"`) && strings.Contains(string(b), "simulated crash")
+	})
+
 	cancel()
 	client.Disconnect()
 	client.Stop()

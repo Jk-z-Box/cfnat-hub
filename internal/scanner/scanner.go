@@ -660,6 +660,7 @@ func (s *Scanner) runWSSpeedStream(ctx context.Context, targetURL *url.URL, targ
 	}
 	hdr := http.Header{}
 	hdr.Set("User-Agent", browserSpeedUserAgent)
+	hdr.Set("X-Speed-Flow", "credit")
 	if tok := strings.TrimSpace(s.cfg.SpeedTest.Token); tok != "" {
 		hdr.Set("X-Speed-Token", tok)
 	}
@@ -683,10 +684,19 @@ func (s *Scanner) runWSSpeedStream(ctx context.Context, targetURL *url.URL, targ
 		}
 	}()
 
+	const wsAckStep = int64(512 * 1024)
+	var readBytes, ackedBytes int64
 	for {
 		_, data, rErr := conn.ReadMessage()
 		if len(data) > 0 {
-			totalBytes.Add(int64(len(data)))
+			n := int64(len(data))
+			totalBytes.Add(n)
+			readBytes += n
+			if ctx.Err() == nil && readBytes-ackedBytes >= wsAckStep {
+				ackedBytes += wsAckStep
+				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte("a"))
+			}
 		}
 		if rErr != nil {
 			if ctx.Err() != nil || websocket.IsCloseError(rErr, websocket.CloseNormalClosure, websocket.CloseGoingAway) {

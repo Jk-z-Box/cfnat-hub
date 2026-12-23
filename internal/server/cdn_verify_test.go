@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -305,5 +306,71 @@ func TestZeroPassCircuitBreakerAndAdHocEndpoint(t *testing.T) {
 	var ahRep VerifyReport
 	if err := json.Unmarshal(rrAH.Body.Bytes(), &ahRep); err != nil || ahRep.Total != 2 {
 		t.Fatalf("unexpected /verify_adhoc JSON: err=%v rep=%+v", err, ahRep)
+	}
+}
+
+func TestSaveProfilePreservesNextVerifyRunAt(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.4.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	future := time.Now().Add(18 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	_, _ = srv.cfgStore.update(func(c *Config) error {
+		c.Profiles["default"] = normalizeProfile("default", &Profile{
+			Name:                        "default",
+			VerifyEnabled:               true,
+			VerifyScheduleEnabled:       true,
+			VerifyScheduleIntervalHours: 24,
+			NextVerifyRunAt:             future,
+		})
+		return nil
+	})
+
+	sid := srv.sessions.create("admin")
+	postSave := func(vals url.Values) {
+		req := httptest.NewRequest(http.MethodPost, "/save", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 redirect from /save, got %d", rr.Code)
+		}
+	}
+
+	// Saving unrelated field (fetch_count) must preserve existing future NextVerifyRunAt.
+	postSave(url.Values{
+		"profile_name":                   {"default"},
+		"fetch_count":                    {"300"},
+		"verify_enabled":                 {"1"},
+		"verify_schedule_enabled":        {"1"},
+		"verify_schedule_interval_hours": {"24"},
+	})
+	got := srv.cfgStore.get().Profiles["default"]
+	if got.NextVerifyRunAt != future {
+		t.Fatalf("expected NextVerifyRunAt preserved as %s, got %s", future, got.NextVerifyRunAt)
+	}
+
+	// Changing verify_schedule_interval_hours must recalculate NextVerifyRunAt (~12h from now).
+	postSave(url.Values{
+		"profile_name":                   {"default"},
+		"fetch_count":                    {"300"},
+		"verify_enabled":                 {"1"},
+		"verify_schedule_enabled":        {"1"},
+		"verify_schedule_interval_hours": {"12"},
+	})
+	got2 := srv.cfgStore.get().Profiles["default"]
+	if got2.NextVerifyRunAt == future {
+		t.Fatalf("expected NextVerifyRunAt recalculated when interval changed, still %s", future)
+	}
+	parsed, err := time.Parse(time.RFC3339, got2.NextVerifyRunAt)
+	if err != nil {
+		t.Fatalf("invalid recalculated NextVerifyRunAt %q: %v", got2.NextVerifyRunAt, err)
+	}
+	diff := time.Until(parsed)
+	if diff < 11*time.Hour || diff > 13*time.Hour {
+		t.Fatalf("expected recalculated NextVerifyRunAt ~12h from now, got %s", diff)
 	}
 }

@@ -16,14 +16,22 @@ const STATIC_CHUNK = (() => {
   return buf;
 })();
 
-const DEFAULT_BYTES = 30 * 1024 * 1024; // 30 MiB
-const MIN_BYTES = 1 * 1024 * 1024;      // 1 MiB
-const MAX_BYTES = 50 * 1024 * 1024;     // 50 MiB
-const MAX_DURATION_MS = 15000;          // 15 s
+const DEFAULT_BYTES = 30 * 1024 * 1024;       // 30 MiB (HTTP / legacy WS)
+const MIN_BYTES = 1 * 1024 * 1024;            // 1 MiB
+const MAX_BYTES = 50 * 1024 * 1024;           // 50 MiB (HTTP / legacy WS)
+const WS_CREDIT_DEFAULT_BYTES = 100 * 1024 * 1024; // 100 MiB (credit flow-controlled WS)
+const WS_CREDIT_MAX_BYTES = 150 * 1024 * 1024;     // 150 MiB
+const WS_INITIAL_CREDITS = 2 * 1024 * 1024;   // 2 MiB in-flight window
+const WS_ACK_STEP = 512 * 1024;               // 512 KiB per ACK message
+const WS_YIELD_STEP = 512 * 1024;             // yield to event loop every 512 KiB
+const WS_IDLE_TIMEOUT_MS = 5000;              // 5 s idle watchdog
+const WS_LEGACY_BURST_BYTES = 256 * 1024;     // 4 x 64 KiB per 10ms (~25 MB/s cap for legacy clients)
+const WS_LEGACY_INTERVAL_MS = 10;
+const MAX_DURATION_MS = 15000;                // 15 s hard deadline
 
-function clampBytes(raw, env) {
-  const def = Number(env.DEFAULT_BYTES) || DEFAULT_BYTES;
-  const max = Number(env.MAX_BYTES) || MAX_BYTES;
+function clampBytes(raw, env, fallbackDefault = DEFAULT_BYTES, fallbackMax = MAX_BYTES) {
+  const def = Number(env.DEFAULT_BYTES) || fallbackDefault;
+  const max = Number(env.MAX_BYTES) || fallbackMax;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return Math.min(def, max);
   return Math.max(MIN_BYTES, Math.min(Math.floor(n), max));
@@ -47,44 +55,133 @@ function isAuthorized(request, url, env) {
   return timingSafeEqual(headerToken, expected) || timingSafeEqual(queryToken, expected);
 }
 
-function handleWebSocket(url, env) {
+function handleWebSocket(request, url, env) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
 
-  const maxBytes = clampBytes(url.searchParams.get("bytes"), env);
+  const useCredit =
+    (request.headers.get("X-Speed-Flow") || "").toLowerCase() === "credit" ||
+    url.searchParams.get("flow") === "credit";
+
+  const maxBytes = useCredit
+    ? clampBytes(url.searchParams.get("bytes"), env, WS_CREDIT_DEFAULT_BYTES, WS_CREDIT_MAX_BYTES)
+    : clampBytes(url.searchParams.get("bytes"), env, DEFAULT_BYTES, MAX_BYTES);
   const maxDurationMs = Number(env.MAX_DURATION_MS) || MAX_DURATION_MS;
   const startedAt = Date.now();
   let sent = 0;
   let closed = false;
+  let pumpScheduled = false;
+  let deadlineTimer = null;
+  let idleTimer = null;
+  let credits = WS_INITIAL_CREDITS;
 
-  server.addEventListener("close", () => { closed = true; });
-  server.addEventListener("error", () => { closed = true; });
-
-  const pump = () => {
-    while (!closed && sent < maxBytes && Date.now() - startedAt < maxDurationMs) {
-      const remaining = maxBytes - sent;
-      const chunk = remaining >= CHUNK_SIZE ? STATIC_CHUNK : STATIC_CHUNK.subarray(0, remaining);
-      try {
-        server.send(chunk);
-        sent += chunk.byteLength;
-      } catch {
-        closed = true;
-        break;
-      }
-      // Yield briefly in microtask loop to let close events fire cleanly
-      if (sent % (1024 * 1024) === 0) {
-        setTimeout(pump, 0);
-        return;
-      }
+  const clearTimers = () => {
+    if (deadlineTimer !== null) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = null;
     }
-    if (!closed) {
-      closed = true;
-      try { server.close(1000, "done"); } catch {}
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
     }
   };
 
-  setTimeout(pump, 0);
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    try { server.close(1000, "done"); } catch {}
+  };
+
+  const resetIdle = () => {
+    if (!useCredit || closed) return;
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleTimer = setTimeout(finish, WS_IDLE_TIMEOUT_MS);
+  };
+
+  server.addEventListener("close", () => {
+    closed = true;
+    clearTimers();
+  });
+  server.addEventListener("error", () => {
+    closed = true;
+    clearTimers();
+  });
+
+  if (useCredit) {
+    const schedulePump = () => {
+      if (closed || pumpScheduled) return;
+      pumpScheduled = true;
+      setTimeout(() => {
+        pumpScheduled = false;
+        pumpCredit();
+      }, 0);
+    };
+
+    const pumpCredit = () => {
+      let burst = 0;
+      while (!closed && sent < maxBytes && credits > 0 && Date.now() - startedAt < maxDurationMs) {
+        const remaining = Math.min(maxBytes - sent, credits);
+        const chunk = remaining >= CHUNK_SIZE ? STATIC_CHUNK : STATIC_CHUNK.subarray(0, remaining);
+        try {
+          server.send(chunk);
+          sent += chunk.byteLength;
+          credits -= chunk.byteLength;
+          burst += chunk.byteLength;
+        } catch {
+          closed = true;
+          clearTimers();
+          return;
+        }
+        if (burst >= WS_YIELD_STEP) {
+          schedulePump();
+          return;
+        }
+      }
+      if (!closed && (sent >= maxBytes || Date.now() - startedAt >= maxDurationMs)) {
+        finish();
+      }
+    };
+
+    server.addEventListener("message", () => {
+      if (closed) return;
+      credits = Math.min(WS_INITIAL_CREDITS, credits + WS_ACK_STEP);
+      resetIdle();
+      schedulePump();
+    });
+
+    deadlineTimer = setTimeout(finish, maxDurationMs);
+    resetIdle();
+    schedulePump();
+  } else {
+    // Legacy paced fallback for v1.4.0 clients without X-Speed-Flow: credit
+    const pumpLegacy = () => {
+      let burst = 0;
+      while (!closed && sent < maxBytes && Date.now() - startedAt < maxDurationMs && burst < WS_LEGACY_BURST_BYTES) {
+        const remaining = Math.min(maxBytes - sent, WS_LEGACY_BURST_BYTES - burst);
+        const chunk = remaining >= CHUNK_SIZE ? STATIC_CHUNK : STATIC_CHUNK.subarray(0, remaining);
+        try {
+          server.send(chunk);
+          sent += chunk.byteLength;
+          burst += chunk.byteLength;
+        } catch {
+          closed = true;
+          clearTimers();
+          return;
+        }
+      }
+      if (!closed && sent < maxBytes && Date.now() - startedAt < maxDurationMs) {
+        setTimeout(pumpLegacy, WS_LEGACY_INTERVAL_MS);
+      } else {
+        finish();
+      }
+    };
+
+    deadlineTimer = setTimeout(finish, maxDurationMs);
+    setTimeout(pumpLegacy, 0);
+  }
+
   return new Response(null, { status: 101, webSocket: client });
 }
 
@@ -138,7 +235,7 @@ export default {
       if (upgrade !== "websocket") {
         return new Response("Expected Upgrade: websocket", { status: 426 });
       }
-      return handleWebSocket(url, env);
+      return handleWebSocket(request, url, env);
     }
     return handleHTTPStream(url, env);
   },

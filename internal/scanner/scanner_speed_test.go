@@ -144,3 +144,119 @@ func TestShortFileDuringWarmupFallsBackToFullAverage(t *testing.T) {
 		t.Fatalf("expected positive fallback speed, got %.2f", speed)
 	}
 }
+
+func TestWSSpeedTestCreditFlowControl(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	const (
+		chunkSize    = 64 * 1024
+		initCredits  = 2 * 1024 * 1024
+		ackStep      = 512 * 1024
+		targetBytes  = 3 * 1024 * 1024 // > 2 MiB initial window so ACKs are required
+	)
+	chunk := bytes.Repeat([]byte{0xEF}, chunkSize)
+	var mu sync.Mutex
+	var gotFlow string
+	var gotAcks int
+	var totalSent int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotFlow = r.Header.Get("X-Speed-Flow")
+		mu.Unlock()
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		credits := initCredits
+		ackCh := make(chan struct{}, 32)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				select {
+				case ackCh <- struct{}{}:
+				default:
+				}
+			}
+		}()
+
+		sent := 0
+		for sent < targetBytes {
+			for credits <= 0 {
+				select {
+				case <-ackCh:
+					mu.Lock()
+					gotAcks++
+					mu.Unlock()
+					credits += ackStep
+					if credits > initCredits {
+						credits = initCredits
+					}
+				case <-done:
+					return
+				case <-time.After(3 * time.Second):
+					return
+				}
+			}
+			// Drain any ready ACKs non-blockingly.
+			for {
+				select {
+				case <-ackCh:
+					mu.Lock()
+					gotAcks++
+					mu.Unlock()
+					credits += ackStep
+					if credits > initCredits {
+						credits = initCredits
+					}
+				default:
+					goto sendChunk
+				}
+			}
+		sendChunk:
+			if err := conn.WriteMessage(websocket.BinaryMessage, chunk); err != nil {
+				return
+			}
+			sent += chunkSize
+			credits -= chunkSize
+			mu.Lock()
+			totalSent = sent
+			mu.Unlock()
+		}
+		_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "done"))
+	}))
+	defer srv.Close()
+
+	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://") + "/ws"
+	cfg := config.Defaults()
+	cfg.SpeedTest.Mode = "ws"
+	cfg.SpeedTest.URL = wsURL
+	cfg.SpeedTest.Streams = 1
+	cfg.SpeedTest.Warmup = config.Duration(0)
+	cfg.SpeedTest.EarlyStop = false
+
+	sc := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	speed, err := sc.DownloadSpeedWithThreshold(context.Background(), netip.MustParseAddr("127.0.0.1"), 5*time.Second, 0)
+	if err != nil {
+		t.Fatalf("credit WS speed test failed: %v", err)
+	}
+	if speed <= 0 {
+		t.Fatalf("expected positive speed, got %.2f", speed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotFlow != "credit" {
+		t.Fatalf("expected X-Speed-Flow=credit, got %q", gotFlow)
+	}
+	if totalSent < targetBytes {
+		t.Fatalf("expected server to stream full %d bytes across credit window, sent %d", targetBytes, totalSent)
+	}
+	if gotAcks < 2 {
+		t.Fatalf("expected at least 2 client ACK messages, got %d", gotAcks)
+	}
+}

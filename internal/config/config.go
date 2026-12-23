@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -61,7 +62,7 @@ type SpeedTestConfig struct {
 	URL           string   `json:"url"`
 	Token         string   `json:"token,omitempty"`
 	Streams       int      `json:"streams,omitempty"`
-	Warmup        Duration `json:"warmup,omitempty"`
+	Warmup        Duration `json:"warmup"`
 	EarlyStop     bool     `json:"early_stop"`
 	MinMBps       float64  `json:"min_mbps"`
 	Timeout       Duration `json:"timeout"`
@@ -75,7 +76,7 @@ type PostPoolSpeedTestConfig struct {
 	Timeout                    Duration `json:"timeout"`
 	AutoBlacklist              bool     `json:"auto_blacklist"`
 	BlacklistFailThreshold     int      `json:"blacklist_fail_threshold,omitempty"`
-	BlacklistFailWindow        Duration `json:"blacklist_fail_window,omitempty"`
+	BlacklistFailWindow        Duration `json:"blacklist_fail_window"`
 	ExemptEnabled              bool     `json:"exempt_enabled"`
 	ExemptList                 []string `json:"exempt_list"`
 	ForceTestList              []string `json:"force_test_list"`
@@ -288,7 +289,7 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	dec := json.NewDecoder(strings.NewReader(os.ExpandEnv(string(data))))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return cfg, err
@@ -680,11 +681,24 @@ func Migrate(path string) (bool, error) {
 	return true, os.WriteFile(path, append(out, '\n'), info.Mode().Perm())
 }
 
-func Set(path, key, value string) error {
-	cfg, err := Load(path)
-	if err != nil {
+type KeyValue struct {
+	Key   string
+	Value string
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return err
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func applyKey(cfg *Config, key, value string) error {
 	switch key {
 	case "listen":
 		cfg.Listen = value
@@ -896,6 +910,18 @@ func Set(path, key, value string) error {
 			return errors.New("speed_test_early_stop 只能是 true 或 false")
 		}
 		cfg.SpeedTest.EarlyStop = parsed
+	case "speed_test_timeout":
+		parsed, err := time.ParseDuration(value)
+		if err != nil {
+			return errors.New("speed_test_timeout 格式无效，请使用 5s、10s 等格式")
+		}
+		cfg.SpeedTest.Timeout = Duration(parsed)
+	case "speed_test_max_candidates":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("speed_test_max_candidates 必须是整数")
+		}
+		cfg.SpeedTest.MaxCandidates = parsed
 	case "post_pool_speed_test_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1019,6 +1045,17 @@ func Set(path, key, value string) error {
 	default:
 		return fmt.Errorf("不允许修改的配置项: %s", key)
 	}
+	return nil
+}
+
+func Set(path, key, value string) error {
+	cfg, err := Load(path)
+	if err != nil {
+		return err
+	}
+	if err := applyKey(&cfg, key, value); err != nil {
+		return err
+	}
 	cfg.normalizeExclusiveListsForWinner(key)
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -1033,7 +1070,36 @@ func Set(path, key, value string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, info.Mode().Perm())
+	return writeFileAtomic(path, data, info.Mode().Perm())
+}
+
+// ApplyUpdates applies multiple key/value updates in deterministic order, validates once,
+// and atomically writes the config file. If any update or validation fails, disk is untouched.
+func ApplyUpdates(path string, updates []KeyValue) error {
+	cfg, err := Load(path)
+	if err != nil {
+		return err
+	}
+	for _, kv := range updates {
+		if err := applyKey(&cfg, kv.Key, kv.Value); err != nil {
+			return fmt.Errorf("%s = %s: %w", kv.Key, kv.Value, err)
+		}
+	}
+	cfg.normalizeExclusiveLists()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	cfg.normalizeProbeModes()
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, info.Mode().Perm())
 }
 
 // Save validates and writes a full Config struct preserving the existing file's permissions.
@@ -1052,7 +1118,7 @@ func Save(path string, cfg Config) error {
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
 	}
-	return os.WriteFile(path, data, perm)
+	return writeFileAtomic(path, data, perm)
 }
 
 // HubPendingPath returns the local path persisting offline list reports across restarts.
@@ -1397,10 +1463,13 @@ func (c *Config) Validate() error {
 	if c.SpeedTest.Warmup.Value() < 0 || c.SpeedTest.Warmup.Value() > 10*time.Second {
 		return errors.New("speed_test.warmup 必须在 0s-10s 范围内")
 	}
-	if c.SpeedTest.URL != "" {
+	if c.SpeedTest.URL != "" || c.SpeedTest.Enabled || c.PostPoolSpeedTest.Enabled || c.BlacklistSpeedTest.Enabled {
 		su, err := url.Parse(c.SpeedTest.URL)
-		if err != nil || su.Host == "" || (su.Scheme != "http" && su.Scheme != "https" && su.Scheme != "ws" && su.Scheme != "wss") {
-			return errors.New("speed_test.url 必须是有效的 http/https/ws/wss URL")
+		if err != nil || su.Hostname() == "" || (su.Scheme != "http" && su.Scheme != "https" && su.Scheme != "ws" && su.Scheme != "wss") {
+			return fmt.Errorf("speed_test.url 无效，必须是 http/https/ws/wss URL: %q", c.SpeedTest.URL)
+		}
+		if c.SpeedTest.Mode == "ws" && (c.SpeedTest.Enabled || c.PostPoolSpeedTest.Enabled || c.BlacklistSpeedTest.Enabled) && strings.EqualFold(su.Hostname(), "speed.cloudflare.com") {
+			return errors.New("WebSocket 测速模式不支持默认的 speed.cloudflare.com，请填写自建 Cloudflare Worker 地址（如 wss://你的域名/ws）")
 		}
 	}
 	if c.SpeedTest.Enabled {
@@ -1464,12 +1533,6 @@ func (c *Config) Validate() error {
 		}
 		if c.PostPoolSpeedTest.MinMBps <= 0 {
 			return errors.New("启用黑名单 IP 定时测速时 post_pool_speed_test.min_mbps 必须大于 0")
-		}
-	}
-	if c.SpeedTest.Enabled || c.PostPoolSpeedTest.Enabled || c.BlacklistSpeedTest.Enabled {
-		u, err := url.Parse(c.SpeedTest.URL)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return fmt.Errorf("speed_test.url 无效: %q", c.SpeedTest.URL)
 		}
 	}
 	if c.DNS.LatencySyncInterval.Value() <= 0 {

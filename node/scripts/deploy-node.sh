@@ -154,7 +154,7 @@ else
   DEV_SUFFIX="$(head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   cat > "${CONFIG_PATH}" <<EOF
 {
-  "config_version": 27,
+  "config_version": 29,
   "listen": "${LISTEN}",
   "ip_version": ${IP_VER},
   "ip_sources": ["${IP_SRC}"],
@@ -196,7 +196,12 @@ else
   "log_level": "info",
   "speed_test": {
     "enabled": false,
+    "mode": "http",
     "url": "https://speed.cloudflare.com/__down?bytes=50000000",
+    "token": "",
+    "streams": 1,
+    "warmup": "1500ms",
+    "early_stop": true,
     "min_mbps": 5,
     "timeout": "10s",
     "max_candidates": 50,
@@ -207,6 +212,8 @@ else
     "min_mbps": 1,
     "timeout": "5s",
     "auto_blacklist": false,
+    "blacklist_fail_threshold": 2,
+    "blacklist_fail_window": "24h",
     "exempt_enabled": true,
     "exempt_list": [],
     "force_test_list": [],

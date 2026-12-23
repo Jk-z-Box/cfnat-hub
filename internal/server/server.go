@@ -401,6 +401,10 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.ScheduleWeekday = r.FormValue("schedule_weekday")
 		p.ScheduleMonthday = r.FormValue("schedule_monthday")
 
+		prevVerifySchedEnabled := p.VerifyEnabled && p.VerifyScheduleEnabled
+		prevVerifyInterval := p.VerifyScheduleIntervalHours
+		prevNextVerifyRunAt := p.NextVerifyRunAt
+
 		p.VerifyEnabled = r.FormValue("verify_enabled") == "1"
 		if vp, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_port"))); err == nil && vp >= 0 && vp <= 65535 {
 			p.VerifyPort = vp
@@ -433,7 +437,17 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 			p.NextRunAt = ""
 		}
 		if p.VerifyEnabled && p.VerifyScheduleEnabled {
-			p.NextVerifyRunAt = time.Now().Add(time.Duration(p.VerifyScheduleIntervalHours) * time.Hour).Format(time.RFC3339)
+			preserve := false
+			if prevVerifySchedEnabled && prevVerifyInterval == p.VerifyScheduleIntervalHours && prevNextVerifyRunAt != "" {
+				if t, err := time.Parse(time.RFC3339, prevNextVerifyRunAt); err == nil && t.After(time.Now()) {
+					preserve = true
+				}
+			}
+			if preserve {
+				p.NextVerifyRunAt = prevNextVerifyRunAt
+			} else {
+				p.NextVerifyRunAt = time.Now().Add(time.Duration(p.VerifyScheduleIntervalHours) * time.Hour).Format(time.RFC3339)
+			}
 		} else {
 			p.NextVerifyRunAt = ""
 		}

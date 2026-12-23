@@ -107,8 +107,6 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 		oldTLS != cfg.NodeHub.UseTLS
 	if connChanged {
 		w.app.hubClient.Reconnect()
-	} else if connChanged {
-		w.app.hubClient.Reconnect()
 	} else {
 		w.app.hubClient.NotifyProfileUpdate()
 		if cfg.NodeHub.Region.Key() != oldRegionKey && cfg.NodeHub.Region.IsSet() {

@@ -128,9 +128,10 @@ type Client struct {
 	pairCode            string
 	pairResult          chan error
 	lastDialURL         string
-	updateStage         string
-	updateTargetVersion string
-	updateMessage       string
+	updateStage          string
+	updateTargetVersion  string
+	updateMessage        string
+	pendingStartupUpdate *hubproto.NodeUpdateStatusPayload
 }
 
 func New(logger *slog.Logger, version string, cb Callbacks) *Client {
@@ -416,6 +417,29 @@ func (c *Client) ReportUpdateStatus(st hubproto.NodeUpdateStatusPayload) {
 		st.UpdatedAt = time.Now().UTC()
 	}
 	c.sendEnvelope(hubproto.TypeNodeUpdateStatus, st)
+}
+
+// SetStartupUpdateResult caches a post-restart OTA result (e.g. rollback failure) and delivers it
+// immediately if connected, or as soon as the WebSocket reconnects.
+func (c *Client) SetStartupUpdateResult(st hubproto.NodeUpdateStatusPayload) {
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now().UTC()
+	}
+	c.mu.Lock()
+	c.updateStage = st.Stage
+	c.updateTargetVersion = st.TargetVersion
+	c.updateMessage = st.Message
+	connected := c.connected
+	if !connected {
+		cp := st
+		c.pendingStartupUpdate = &cp
+	} else {
+		c.pendingStartupUpdate = nil
+	}
+	c.mu.Unlock()
+	if connected {
+		c.sendEnvelope(hubproto.TypeNodeUpdateStatus, st)
+	}
 }
 
 func (c *Client) cachedProfileCounts(nh config.NodeHubConfig) map[string]int {
@@ -971,6 +995,15 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		close(stopConn)
 		<-writerDone
 	}()
+
+	// Deliver any pending post-restart OTA result (success or rollback failure).
+	c.mu.Lock()
+	startupUpd := c.pendingStartupUpdate
+	c.pendingStartupUpdate = nil
+	c.mu.Unlock()
+	if startupUpd != nil {
+		c.sendEnvelope(hubproto.TypeNodeUpdateStatus, *startupUpd)
+	}
 
 	// Flush pending offline reports & initial local-only snapshot if region matches (never leak across region switch!).
 	if cfg.Region.IsSet() && syncListsEnabled(cfg) {

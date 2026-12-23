@@ -450,6 +450,9 @@ func (v *cdnVerifier) runBatch(ctx context.Context, profile string, rawIPs []str
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
 					res := v.verifyOne(ctx, ips[idx], opts)
 					mu.Lock()
 					report.Results[idx] = res
@@ -646,6 +649,11 @@ func newVerifyManager(srv *Server) *verifyManager {
 }
 
 func (vm *verifyManager) Start(stop <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-stop
+		cancel()
+	}()
 	go func() {
 		for {
 			select {
@@ -662,7 +670,7 @@ func (vm *verifyManager) Start(stop <-chan struct{}) {
 						return
 					default:
 					}
-					vm.runProfile(context.Background(), job.profile, job.scheduled)
+					vm.runProfile(ctx, job.profile, job.scheduled)
 				}
 			}
 		}

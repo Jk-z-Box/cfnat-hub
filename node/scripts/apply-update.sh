@@ -57,11 +57,15 @@ if ! "${STAGED}" version >/dev/null 2>&1; then
   exit 1
 fi
 
-if ! OUT="$("${STAGED}" -config "${CONFIG_PATH}" check-config 2>&1)"; then
+CHECK_CFG="${STATE_DIR}/update-staging/config.check.json"
+cp -f "${CONFIG_PATH}" "${CHECK_CFG}"
+"${STAGED}" -config "${CHECK_CFG}" migrate-config >/dev/null 2>&1 || true
+if ! OUT="$("${STAGED}" -config "${CHECK_CFG}" check-config 2>&1)"; then
+  rm -f "${CHECK_CFG}" "${STAGED}" "${REQ_JSON}"
   write_result "failed" "staged check-config failed: ${OUT}" "${TARGET_VER}"
-  rm -f "${STAGED}" "${REQ_JSON}"
   exit 1
 fi
+rm -f "${CHECK_CFG}"
 
 if [ -f "${INSTALL_BIN}" ]; then
   cp -f "${INSTALL_BIN}" "${BACKUP_BIN}"

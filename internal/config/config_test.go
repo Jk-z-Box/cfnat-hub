@@ -683,3 +683,81 @@ func TestV29SpeedTestAndBlacklistBuffer(t *testing.T) {
 		t.Fatal("expected streams=5 to fail validation")
 	}
 }
+
+func TestV141ConfigRegressions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := Defaults()
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. wss:// and ws:// must be valid when speed_test / post_pool_speed_test / blacklist_speed_test are enabled.
+	if err := ApplyUpdates(path, []KeyValue{
+		{Key: "speed_test_enabled", Value: "true"},
+		{Key: "speed_test_mode", Value: "ws"},
+		{Key: "speed_test_url", Value: "wss://speed.example.com/ws"},
+		{Key: "speed_test_token", Value: "my$secret$token"},
+		{Key: "speed_test_warmup", Value: "0s"},
+		{Key: "speed_test_timeout", Value: "7s"},
+		{Key: "speed_test_max_candidates", Value: "80"},
+		{Key: "post_pool_speed_test_enabled", Value: "true"},
+		{Key: "post_pool_speed_test_blacklist_fail_window", Value: "0s"},
+	}); err != nil {
+		t.Fatalf("ApplyUpdates wss:// failed: %v", err)
+	}
+
+	// 2. warmup=0s, blacklist_fail_window=0s, and '$' in token must survive Load -> Migrate -> Load.
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if got.SpeedTest.Warmup.Value() != 0 {
+		t.Fatalf("expected warmup=0s persisted, got %s", got.SpeedTest.Warmup.Value())
+	}
+	if got.PostPoolSpeedTest.BlacklistFailWindow.Value() != 0 {
+		t.Fatalf("expected blacklist_fail_window=0s persisted, got %s", got.PostPoolSpeedTest.BlacklistFailWindow.Value())
+	}
+	if got.SpeedTest.Token != "my$secret$token" {
+		t.Fatalf("expected literal $ preserved in token, got %q", got.SpeedTest.Token)
+	}
+	if got.SpeedTest.Timeout.Value() != 7*time.Second || got.SpeedTest.MaxCandidates != 80 {
+		t.Fatalf("unexpected speed_test timeout/max_candidates: %+v", got.SpeedTest)
+	}
+	_, _ = Migrate(path)
+	got2, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after Migrate failed: %v", err)
+	}
+	if got2.SpeedTest.Warmup.Value() != 0 || got2.PostPoolSpeedTest.BlacklistFailWindow.Value() != 0 {
+		t.Fatalf("zero durations reverted after Migrate: warmup=%s window=%s", got2.SpeedTest.Warmup.Value(), got2.PostPoolSpeedTest.BlacklistFailWindow.Value())
+	}
+
+	// 3. ws:// must also pass validation.
+	if err := Set(path, "speed_test_url", "ws://speed.example.com/ws"); err != nil {
+		t.Fatalf("expected ws:// URL to be valid, got %v", err)
+	}
+
+	// 4. ws mode must reject default speed.cloudflare.com when speed test is enabled.
+	if err := Set(path, "speed_test_url", "https://speed.cloudflare.com/__down?bytes=50000000"); err == nil {
+		t.Fatal("expected ws mode to reject speed.cloudflare.com")
+	}
+
+	// 5. ApplyUpdates must be atomic: invalid later field leaves config.json untouched.
+	beforeRaw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyUpdates(path, []KeyValue{
+		{Key: "max_candidates", Value: "1234"},
+		{Key: "speed_test_url", Value: "ftp://invalid.example.com/file"},
+	}); err == nil {
+		t.Fatal("expected invalid ApplyUpdates to fail")
+	}
+	afterRaw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforeRaw) != string(afterRaw) {
+		t.Fatalf("ApplyUpdates modified config.json despite failure:\nbefore: %s\nafter: %s", string(beforeRaw), string(afterRaw))
+	}
+}

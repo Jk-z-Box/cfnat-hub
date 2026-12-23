@@ -260,8 +260,26 @@ func (a *App) Run(ctx context.Context) error {
 	if res := nodeota.ConsumeStartupResult(filepath.Dir(a.cfg.StateFile)); res != nil {
 		if res.Status == "failed" {
 			a.logger.Error("上次远程 OTA 更新失败（已回滚）", "task_id", res.TaskID, "error", res.Error)
+			if a.hubClient != nil {
+				a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+					TaskID:        res.TaskID,
+					TargetVersion: res.Version,
+					Stage:         "failed",
+					Message:       "更新失败已回滚: " + res.Error,
+					UpdatedAt:     time.Now().UTC(),
+				})
+			}
 		} else {
 			a.logger.Info("远程 OTA 更新完成", "task_id", res.TaskID, "version", res.Version)
+			if a.hubClient != nil {
+				a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+					TaskID:        res.TaskID,
+					TargetVersion: res.Version,
+					Stage:         "success",
+					Message:       "已成功升级至 " + a.version,
+					UpdatedAt:     time.Now().UTC(),
+				})
+			}
 		}
 	}
 	if a.hubClient != nil {
