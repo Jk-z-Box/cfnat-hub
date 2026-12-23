@@ -44,6 +44,7 @@ type Server struct {
 	sessions *sessionStore
 	hub      *wsHub
 	ota      *otaManager
+	verifier *verifyManager
 
 	statusMu sync.Mutex
 	fetchMu  sync.Mutex
@@ -91,11 +92,13 @@ func New(opts Options) (*Server, error) {
 	}
 	s.hub = newWSHub(s, s.dataDir)
 	s.ota = newOTAManager(s)
+	s.verifier = newVerifyManager(s)
 	s.mux = http.NewServeMux()
 	s.registerRoutes()
 	if !opts.DisableSched {
 		go s.schedulerLoop(s.stopCh)
 	}
+	s.verifier.Start(s.stopCh)
 	return s, nil
 }
 
@@ -173,6 +176,10 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/fetch", s.requireAuth(s.handleFetch))
 	m.HandleFunc("/toggle_download", s.requireAuth(s.handleToggleDownload))
 	m.HandleFunc("/toggle_node_share", s.requireAuth(s.handleToggleNodeShare))
+	m.HandleFunc("/verify_profile", s.requireAuth(s.handleVerifyProfile))
+	m.HandleFunc("/verify_report", s.requireAuth(s.handleVerifyReport))
+	m.HandleFunc("/download_raw", s.requireAuth(s.handleDownloadRaw))
+	m.HandleFunc("/verify_adhoc", s.requireAuth(s.handleVerifyAdHoc))
 
 	// Backup & panel settings.
 	m.HandleFunc("/backup/create", s.requireAuth(s.handleBackupCreate))
@@ -393,11 +400,42 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.ScheduleTime = r.FormValue("schedule_time")
 		p.ScheduleWeekday = r.FormValue("schedule_weekday")
 		p.ScheduleMonthday = r.FormValue("schedule_monthday")
+
+		p.VerifyEnabled = r.FormValue("verify_enabled") == "1"
+		if vp, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_port"))); err == nil && vp >= 0 && vp <= 65535 {
+			p.VerifyPort = vp
+		} else {
+			p.VerifyPort = 0
+		}
+		p.VerifyL2SNI = r.FormValue("verify_l2_sni") == "1"
+		p.VerifyL2Host = strings.TrimSpace(r.FormValue("verify_l2_host"))
+		p.VerifyL3Host = strings.TrimSpace(r.FormValue("verify_l3_host"))
+		p.VerifyL3Path = strings.TrimSpace(r.FormValue("verify_l3_path"))
+		p.VerifyL3WebSocket = r.FormValue("verify_l3_websocket") == "1"
+		p.VerifyL3ExpectStatus = strings.TrimSpace(r.FormValue("verify_l3_expect_status"))
+		p.VerifyIdentityFilter = strings.TrimSpace(r.FormValue("verify_identity_filter"))
+		p.VerifyColoFilter = strings.TrimSpace(r.FormValue("verify_colo_filter"))
+		if vc, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_concurrency"))); err == nil {
+			p.VerifyConcurrency = vc
+		}
+		if vt, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_timeout_sec"))); err == nil {
+			p.VerifyTimeoutSec = vt
+		}
+		p.VerifyScheduleEnabled = r.FormValue("verify_schedule_enabled") == "1"
+		if vi, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_schedule_interval_hours"))); err == nil {
+			p.VerifyScheduleIntervalHours = vi
+		}
+
 		p = normalizeProfile(name, p)
 		if p.ScheduleEnabled {
 			p.NextRunAt = nextScheduleAfter(p, time.Now()).Format(time.RFC3339)
 		} else {
 			p.NextRunAt = ""
+		}
+		if p.VerifyEnabled && p.VerifyScheduleEnabled {
+			p.NextVerifyRunAt = time.Now().Add(time.Duration(p.VerifyScheduleIntervalHours) * time.Hour).Format(time.RFC3339)
+		} else {
+			p.NextVerifyRunAt = ""
 		}
 		c.Profiles[name] = p
 		return nil

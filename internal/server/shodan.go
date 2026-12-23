@@ -404,13 +404,24 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		})
 		return
 	}
-	profileCopy := s.profileDownloadPath(profileName)
-	if err := os.WriteFile(profileCopy, []byte(text), 0o600); err != nil {
+	rawCopy := s.profileRawPath(profileName)
+	if err := os.WriteFile(rawCopy, []byte(text), 0o600); err != nil {
 		s.setStatus(func(st *Status) {
 			st.State = "error"
 			st.LastError = err.Error()
 		})
 		return
+	}
+	profileCopy := s.profileDownloadPath(profileName)
+	verifyEnabled := prof.VerifyEnabled
+	if !verifyEnabled {
+		if err := os.WriteFile(profileCopy, []byte(text), 0o600); err != nil {
+			s.setStatus(func(st *Status) {
+				st.State = "error"
+				st.LastError = err.Error()
+			})
+			return
+		}
 	}
 	ts := nowISO()
 	meta := map[string]any{
@@ -422,12 +433,15 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		"unique_ips_written":  len(uniqueIPs),
 		"generated_at":        ts,
 		"file":                outputPath,
+		"raw_copy":            rawCopy,
 		"profile_copy":        profileCopy,
+		"verify_enabled":      verifyEnabled,
 	}
 	_ = writeJSONAtomic(strings.TrimSuffix(outputPath, ".txt")+".json", meta)
 
 	var downloadEnabled bool
 	var shared bool
+	var writtenCount int
 	_, _ = s.cfgStore.update(func(c *Config) error {
 		p := c.Profiles[profileName]
 		if p == nil {
@@ -435,7 +449,11 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		}
 		p.LastSuccessAt = ts
 		p.ReportedTotal = total
-		p.UniqueIPsWritten = len(uniqueIPs)
+		p.RawIPsCount = len(uniqueIPs)
+		if !verifyEnabled {
+			p.UniqueIPsWritten = len(uniqueIPs)
+		}
+		writtenCount = p.UniqueIPsWritten
 		p.LastFile = outputPath
 		p.LastQuery = query
 		if scheduled {
@@ -453,11 +471,16 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		st.ActiveProfile = profileName
 		st.ReportedTotal = total
 		st.RawMatchesFetched = len(rawIPs)
-		st.UniqueIPsWritten = len(uniqueIPs)
+		st.UniqueIPsWritten = writtenCount
 		st.LastFile = outputPath
 		st.DownloadEnabled = downloadEnabled
 	})
 
+	if verifyEnabled && s.verifier != nil {
+		// Release fetchMu before enqueuing background verification (independent verify queue).
+		s.verifier.Enqueue(profileName, scheduled)
+		return
+	}
 	if s.hub != nil && shared {
 		s.hub.BroadcastProfilesCatalog()
 		s.hub.PushProfileIPsToSubscribers(profileName)
@@ -480,24 +503,40 @@ func (s *Server) schedulerLoop(stop <-chan struct{}) {
 func (s *Server) runDueSchedules() {
 	now := time.Now()
 	var due []string
+	var verifyDue []string
 	_, _ = s.cfgStore.update(func(c *Config) error {
 		for name, p := range c.Profiles {
-			if !p.ScheduleEnabled {
-				continue
+			if p.ScheduleEnabled {
+				nextRun, err := time.Parse(time.RFC3339, p.NextRunAt)
+				if err != nil || p.NextRunAt == "" {
+					p.NextRunAt = nextScheduleAfter(p, now).Format(time.RFC3339)
+				} else if !nextRun.After(now) {
+					p.NextRunAt = nextScheduleAfter(p, now.Add(30*time.Second)).Format(time.RFC3339)
+					due = append(due, name)
+				}
 			}
-			nextRun, err := time.Parse(time.RFC3339, p.NextRunAt)
-			if err != nil || p.NextRunAt == "" {
-				p.NextRunAt = nextScheduleAfter(p, now).Format(time.RFC3339)
-				continue
-			}
-			if !nextRun.After(now) {
-				p.NextRunAt = nextScheduleAfter(p, now.Add(30*time.Second)).Format(time.RFC3339)
-				due = append(due, name)
+			if p.VerifyEnabled && p.VerifyScheduleEnabled {
+				hours := p.VerifyScheduleIntervalHours
+				if hours <= 0 {
+					hours = 24
+				}
+				nextV, err := time.Parse(time.RFC3339, p.NextVerifyRunAt)
+				if err != nil || p.NextVerifyRunAt == "" {
+					p.NextVerifyRunAt = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
+				} else if !nextV.After(now) {
+					p.NextVerifyRunAt = now.Add(time.Duration(hours) * time.Hour).Format(time.RFC3339)
+					verifyDue = append(verifyDue, name)
+				}
 			}
 		}
 		return nil
 	})
 	for _, name := range due {
 		s.runFetch(name, true)
+	}
+	if s.verifier != nil {
+		for _, name := range verifyDue {
+			s.verifier.Enqueue(name, true)
+		}
 	}
 }

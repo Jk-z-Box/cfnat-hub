@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -319,9 +320,23 @@ func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, shar
 }
 
 func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string) {
+	liveV := s.verifier.LiveStatus()
 	b.WriteString(`<section>
-  <h2>Shodan 配置管理</h2>
-  <form method="post" action="/new_profile" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+    <h2 style="margin:0;">Shodan 配置管理</h2>
+    <button type="button" class="sec sm" onclick="document.getElementById('adhoc-verify-modal').showModal()">临时批量检测 CDN 能力</button>
+  </div>`)
+	if liveV.Running {
+		qText := ""
+		if len(liveV.Queued) > 0 {
+			qText = " · 排队：" + strings.Join(liveV.Queued, ", ")
+		}
+		b.WriteString(`<div style="margin-bottom:12px;padding:10px 12px;background:#eef4ff;border:1px solid #bfdbfe;border-radius:8px;font-size:13px;color:#1e3a8a;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+    <span><strong>CDN 预清洗进行中：</strong>` + esc(liveV.Profile) + `（` + esc(liveV.Checked) + `/` + esc(liveV.Total) + `，合格 ` + esc(liveV.Passed) + `）` + esc(qText) + `</span>
+    <a class="btn ghost sm" href="/?tab=profiles">刷新进度</a>
+  </div>`)
+	}
+	b.WriteString(`<form method="post" action="/new_profile" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
     <div style="flex:1;min-width:220px;"><label style="margin-top:0;">新增配置名</label><input name="profile_name" placeholder="例如: sg-aws-cloudflare" required></div>
     <button type="submit">新增配置</button>
   </form>`)
@@ -351,6 +366,11 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 			shareBtnLabel = "关闭共享"
 			shareBtnClass = "ok sm"
 		}
+		effPort := EffectiveVerifyPort(p)
+		verifyBadge := ""
+		if p.VerifyEnabled {
+			verifyBadge = `<span class="badge blue">CDN预清洗:` + esc(effPort) + `</span>`
+		}
 		delDisabled := ""
 		if len(names) <= 1 {
 			delDisabled = " disabled"
@@ -359,10 +379,30 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 		if p.ReportedTotal != nil {
 			reported = *p.ReportedTotal
 		}
+		verifyLine := ""
+		if p.LastVerifyAt != "" {
+			pct := 0
+			if p.LastVerifyRaw > 0 {
+				pct = p.LastVerifyPassed * 100 / p.LastVerifyRaw
+			}
+			coloPart := ""
+			if p.LastVerifyTopColos != "" {
+				coloPart = " · " + p.LastVerifyTopColos
+			}
+			verifyLine = `<div class="small" style="margin-top:3px;"><strong>最近验证：</strong>原始 ` + esc(p.LastVerifyRaw) + ` → 合格 ` + esc(p.LastVerifyPassed) + ` (` + esc(pct) + `%) · 反代 ` + esc(p.LastVerifyProxyCount) + ` / 官方 ` + esc(p.LastVerifyOfficialCount) + esc(coloPart) + ` · ` + esc(p.LastVerifyAt) + `</div>`
+		}
+		if p.LastVerifyWarning != "" {
+			verifyLine += `<div class="small" style="color:var(--danger);margin-top:2px;">⚠ ` + esc(p.LastVerifyWarning) + `</div>`
+		}
+		verifyPortVal := ""
+		if p.VerifyPort > 0 {
+			verifyPortVal = strconv.Itoa(p.VerifyPort)
+		}
 		b.WriteString(`<div class="profile-row">
   <div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + shareBadge + `</div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + shareBadge + verifyBadge + `</div>
     <div class="small" style="margin-top:4px;">最新：` + esc(orDash(p.LastSuccessAt)) + ` · IP：` + esc(p.UniqueIPsWritten) + ` · Shodan：` + esc(reported) + ` · 下载：` + esc(dlState) + `</div>
+    ` + verifyLine + `
     <pre>` + esc(orText(q, "未设置查询语法")) + `</pre>
     <div class="small">定时：` + esc(scheduleSummary(p)) + `</div>
   </div>
@@ -370,6 +410,8 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
     <button type="button" class="sm" onclick="document.getElementById('edit-` + esc(slug) + `').showModal()">编辑</button>
     <form method="post" action="/toggle_node_share"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="` + shareBtnClass + `" type="submit">` + shareBtnLabel + `</button></form>
     ` + dlBtn + `
+    <form method="post" action="/verify_profile"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="sec sm" type="submit">立即验证</button></form>
+    <button type="button" class="ghost sm" data-verify-detail="` + esc(name) + `">验证详情</button>
     <form method="post" action="/fetch"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="sm" type="submit">获取最新数据</button></form>
     <form method="post" action="/delete_profile" onsubmit="return confirm('确认删除此配置？');"><input type="hidden" name="profile_name" value="` + esc(name) + `"><button class="danger sm" type="submit"` + delDisabled + `>删除</button></form>
   </div>
@@ -406,12 +448,138 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 			weekdayOpts(p.ScheduleWeekday) + `</select></div>
       <div><label>每月日期</label><input name="schedule_monthday" type="number" min="1" max="31" value="` + esc(p.ScheduleMonthday) + `"></div>
     </div>
+    <details class="group" style="margin-top:14px;">
+      <summary><span><span class="group-caret"></span>CDN 节点能力预清洗（方式 A：按目标端口对齐）</span><span class="badge ` + condStr(p.VerifyEnabled, "on", "") + `">` + condStr(p.VerifyEnabled, "已启用", "未启用") + `</span></summary>
+      <label class="checkline"><input type="checkbox" name="verify_enabled" value="1"` + checked(p.VerifyEnabled) + `> 拉取 Shodan 后自动验证 CDN 能力（仅分发通过验证的 IP）</label>
+      <div class="grid">
+        <div><label>验证端口（留空自动取 Port 首项，当前默认 ` + esc(effPort) + `）</label><input name="verify_port" type="number" min="1" max="65535" value="` + esc(verifyPortVal) + `" placeholder="` + esc(effPort) + `"></div>
+        <div><label>并发数（1-50）</label><input name="verify_concurrency" type="number" min="1" max="50" value="` + esc(p.VerifyConcurrency) + `"></div>
+        <div><label>单 IP 超时（秒，1-15）</label><input name="verify_timeout_sec" type="number" min="1" max="15" value="` + esc(p.VerifyTimeoutSec) + `"></div>
+        <div><label>身份过滤（L4）</label><select name="verify_identity_filter">` +
+			opt("all", "全部保留（官方 + 第三方反代）", p.VerifyIdentityFilter) +
+			opt("proxy_only", "仅保留第三方反代（ProxyIP）", p.VerifyIdentityFilter) +
+			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select></div>
+      </div>
+      <label class="checkline"><input type="checkbox" name="verify_l2_sni" value="1"` + checked(p.VerifyL2SNI) + `> 启用 L2 双域名 SNI 透传校验（筛除单站反代）</label>
+      <div class="grid">
+        <div><label>L2 第二验证域名</label><input name="verify_l2_host" value="` + esc(p.VerifyL2Host) + `" placeholder="speed.cloudflare.com"></div>
+        <div><label>L4 Colo 机房白名单（仅作用于第三方反代，逗号分隔）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="例如: HKG,SIN,NRT"></div>
+      </div>
+      <p class="hint">注：管理端在海外，官方 Anycast IP 的 Colo 无法代表国内节点落地机房，因此 Colo 过滤仅对第三方反代 IP 生效。</p>
+      <div class="grid">
+        <div><label>L3 自定义业务域名（可选，不含 https）</label><input name="verify_l3_host" value="` + esc(p.VerifyL3Host) + `" placeholder="例如: ws.example.com"></div>
+        <div><label>L3 探测路径</label><input name="verify_l3_path" value="` + esc(p.VerifyL3Path) + `" placeholder="/"></div>
+        <div><label>L3 预期状态码（逗号分隔）</label><input name="verify_l3_expect_status" value="` + esc(p.VerifyL3ExpectStatus) + `" placeholder="WS 默认 101，普通 HTTP 默认 200"></div>
+      </div>
+      <label class="checkline"><input type="checkbox" name="verify_l3_websocket" value="1"` + checked(p.VerifyL3WebSocket) + `> L3 发送 WebSocket 握手请求（Upgrade: websocket）</label>
+      <div class="grid">
+        <div><label class="checkline" style="margin-top:26px;"><input type="checkbox" name="verify_schedule_enabled" value="1"` + checked(p.VerifyScheduleEnabled) + `> 开启独立定时复验（不消耗 Shodan 额度）</label></div>
+        <div><label>复验间隔（小时，1-720）</label><input name="verify_schedule_interval_hours" type="number" min="1" max="720" value="` + esc(p.VerifyScheduleIntervalHours) + `"></div>
+      </div>
+    </details>
     <div class="actions"><button type="submit">保存配置</button></div>
   </form>
 </section></dialog>`)
 	}
 	b.WriteString(`</section>`)
 	b.WriteString(dialogs.String())
+	b.WriteString(`<dialog id="verify-detail-modal" class="modal"><section>
+  <div class="modal-head"><h2 id="vd-title">验证详情</h2><button type="button" class="ghost sm" onclick="document.getElementById('verify-detail-modal').close()">关闭</button></div>
+  <div id="vd-summary" class="small" style="margin-bottom:8px;">加载中...</div>
+  <div id="vd-reasons" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;"></div>
+  <div class="actions" style="margin-bottom:10px;">
+    <a id="vd-raw-link" class="btn ghost sm" href="#" target="_blank">下载原始 IP</a>
+    <button type="button" class="sec sm" id="vd-copy-passed">复制全部合格 IP</button>
+  </div>
+  <div class="table-wrap" style="max-height:420px;overflow:auto;"><table><thead><tr><th>IP:端口</th><th>结果</th><th>身份</th><th>Colo</th><th>延迟</th><th>L1/L2/L3</th><th>说明</th></tr></thead><tbody id="vd-tbody"></tbody></table></div>
+</section></dialog>
+<dialog id="adhoc-verify-modal" class="modal"><section>
+  <div class="modal-head"><h2>临时批量检测 CDN 能力</h2><button type="button" class="ghost sm" onclick="document.getElementById('adhoc-verify-modal').close()">关闭</button></div>
+  <div class="grid">
+    <div style="grid-column:1/-1;"><label style="margin-top:0;">待检测 IP 列表（每行或逗号分隔，单次最多 200 个）</label><textarea id="ah-ips" style="min-height:90px;" placeholder="1.2.3.4&#10;5.6.7.8"></textarea></div>
+    <div><label>验证端口</label><input id="ah-port" type="number" min="1" max="65535" value="443"></div>
+    <div><label>并发数</label><input id="ah-conc" type="number" min="1" max="50" value="15"></div>
+    <div><label>超时（秒）</label><input id="ah-timeout" type="number" min="1" max="15" value="4"></div>
+    <div><label>身份过滤</label><select id="ah-id-filter"><option value="all">全部</option><option value="proxy_only">仅第三方反代</option><option value="official_only">仅官方 CF</option></select></div>
+    <div><label>L2 第二域名</label><input id="ah-l2-host" value="speed.cloudflare.com"></div>
+    <div><label>L4 Colo 白名单</label><input id="ah-colo" placeholder="HKG,SIN"></div>
+    <div><label>L3 自定义域名（可选）</label><input id="ah-l3-host" placeholder="ws.example.com"></div>
+    <div><label>L3 路径</label><input id="ah-l3-path" placeholder="/"></div>
+    <div><label>L3 预期状态码</label><input id="ah-l3-status" placeholder="WS 默认 101"></div>
+  </div>
+  <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;">
+    <label class="checkline"><input type="checkbox" id="ah-l2" checked> 启用 L2 双域名 SNI</label>
+    <label class="checkline"><input type="checkbox" id="ah-ws"> L3 发送 WebSocket 握手</label>
+  </div>
+  <div class="actions"><button type="button" id="ah-run-btn" onclick="runAdHocVerify()">开始检测</button><button type="button" class="sec" id="ah-copy-btn" disabled>复制合格 IP</button></div>
+  <div id="ah-summary" class="small" style="margin:10px 0;"></div>
+  <div class="table-wrap" style="max-height:360px;overflow:auto;"><table><thead><tr><th>IP:端口</th><th>结果</th><th>身份</th><th>Colo</th><th>延迟</th><th>L1/L2/L3</th><th>说明</th></tr></thead><tbody id="ah-tbody"></tbody></table></div>
+</section></dialog>
+<script>
+function _fmtId(id){return id==='official_cf'?'官方 CF':'第三方反代';}
+function _renderVerifyRows(tbody, results){
+  tbody.innerHTML='';
+  (results||[]).forEach(r=>{
+    const tr=document.createElement('tr');
+    const st=r.passed?'<span class="badge on">通过</span>':'<span class="badge off">'+escHTML(r.reason||'失败')+'</span>';
+    const chk=(r.l1_ok?'✓':'✗')+'/'+(r.l2_ok?'✓':'-')+'/'+(r.l3_ok?'✓':(r.l3_status?r.l3_status:'-'));
+    const info=[r.detail||'',r.note||''].filter(Boolean).join(' · ');
+    tr.innerHTML='<td><code>'+escHTML(r.ip)+':'+escHTML(r.port)+'</code></td><td>'+st+'</td><td>'+_fmtId(r.identity)+'</td><td>'+escHTML(r.colo||'-')+'</td><td>'+(r.latency_ms?r.latency_ms+'ms':'-')+'</td><td>'+escHTML(chk)+'</td><td class="small">'+escHTML(info)+'</td>';
+    tbody.appendChild(tr);
+  });
+}
+function escHTML(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+document.querySelectorAll('[data-verify-detail]').forEach(btn=>{
+  btn.addEventListener('click',async ()=>{
+    const name=btn.dataset.verifyDetail;
+    const dlg=document.getElementById('verify-detail-modal');
+    document.getElementById('vd-title').textContent='验证详情：'+name;
+    document.getElementById('vd-raw-link').href='/download_raw?profile_name='+encodeURIComponent(name);
+    document.getElementById('vd-summary').textContent='加载中...';
+    document.getElementById('vd-reasons').innerHTML='';
+    document.getElementById('vd-tbody').innerHTML='';
+    dlg.showModal();
+    try{
+      const resp=await fetch('/verify_report?profile_name='+encodeURIComponent(name));
+      if(!resp.ok){document.getElementById('vd-summary').textContent='暂无验证报告，请先点击「立即验证」。';return;}
+      const d=await resp.json();
+      const pct=d.total?Math.round(d.passed*100/d.total):0;
+      document.getElementById('vd-summary').textContent='端口 '+d.port+' · 原始 '+d.total+' → 合格 '+d.passed+' ('+pct+'%) · 第三方反代 '+d.proxy_count+' / 官方 '+d.official_count+' · '+d.finished_at+(d.warning?' · ⚠ '+d.warning:'');
+      const rb=document.getElementById('vd-reasons');
+      Object.entries(d.fail_reasons||{}).forEach(([k,v])=>{const sp=document.createElement('span');sp.className='badge off';sp.textContent=k+': '+v;rb.appendChild(sp);});
+      _renderVerifyRows(document.getElementById('vd-tbody'),d.results);
+      document.getElementById('vd-copy-passed').onclick=async ()=>{try{await navigator.clipboard.writeText((d.passed_ips||[]).join('\n'));alert('已复制 '+(d.passed_ips||[]).length+' 个合格 IP');}catch(e){}};
+    }catch(e){document.getElementById('vd-summary').textContent='读取报告失败：'+e;}
+  });
+});
+async function runAdHocVerify(){
+  const btn=document.getElementById('ah-run-btn'),copyBtn=document.getElementById('ah-copy-btn'),sum=document.getElementById('ah-summary'),tb=document.getElementById('ah-tbody');
+  btn.disabled=true;sum.textContent='正在检测...';tb.innerHTML='';copyBtn.disabled=true;
+  try{
+    const resp=await fetch('/verify_adhoc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      ips:document.getElementById('ah-ips').value,
+      port:parseInt(document.getElementById('ah-port').value,10)||443,
+      concurrency:parseInt(document.getElementById('ah-conc').value,10)||15,
+      timeout_sec:parseInt(document.getElementById('ah-timeout').value,10)||4,
+      identity_filter:document.getElementById('ah-id-filter').value,
+      l2_sni:document.getElementById('ah-l2').checked,
+      l2_host:document.getElementById('ah-l2-host').value,
+      colo_filter:document.getElementById('ah-colo').value,
+      l3_host:document.getElementById('ah-l3-host').value,
+      l3_path:document.getElementById('ah-l3-path').value,
+      l3_websocket:document.getElementById('ah-ws').checked,
+      l3_expect_status:document.getElementById('ah-l3-status').value
+    })});
+    const d=await resp.json();
+    const pct=d.total?Math.round(d.passed*100/d.total):0;
+    sum.textContent='检测完成：共 '+d.total+' → 合格 '+d.passed+' ('+pct+'%) · 第三方反代 '+d.proxy_count+' / 官方 '+d.official_count+(d.warning?' · ⚠ '+d.warning:'');
+    _renderVerifyRows(tb,d.results);
+    copyBtn.disabled=!(d.passed_ips&&d.passed_ips.length);
+    copyBtn.onclick=async ()=>{try{await navigator.clipboard.writeText((d.passed_ips||[]).join('\n'));copyBtn.textContent='已复制 '+d.passed_ips.length+' 个';setTimeout(()=>copyBtn.textContent='复制合格 IP',1500);}catch(e){}};
+  }catch(e){sum.textContent='检测失败：'+e;}
+  finally{btn.disabled=false;}
+}
+</script>`)
 	b.WriteString(`<section>
   <h2>填写格式速查</h2>
   <table>

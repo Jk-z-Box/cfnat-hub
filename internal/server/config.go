@@ -58,6 +58,33 @@ type Profile struct {
 	UniqueIPsWritten   int    `json:"unique_ips_written"`
 	LastFile           string `json:"last_file"`
 	LastQuery          string `json:"last_query"`
+
+	// CDN node capability pre-cleaning (Option A: aligned to a single target port).
+	VerifyEnabled               bool   `json:"verify_enabled,omitempty"`
+	VerifyPort                  int    `json:"verify_port,omitempty"`
+	VerifyL2SNI                 bool   `json:"verify_l2_sni,omitempty"`
+	VerifyL2Host                string `json:"verify_l2_host,omitempty"`
+	VerifyL3Host                string `json:"verify_l3_host,omitempty"`
+	VerifyL3Path                string `json:"verify_l3_path,omitempty"`
+	VerifyL3WebSocket           bool   `json:"verify_l3_websocket,omitempty"`
+	VerifyL3ExpectStatus        string `json:"verify_l3_expect_status,omitempty"`
+	VerifyIdentityFilter        string `json:"verify_identity_filter,omitempty"`
+	VerifyColoFilter            string `json:"verify_colo_filter,omitempty"`
+	VerifyConcurrency           int    `json:"verify_concurrency,omitempty"`
+	VerifyTimeoutSec            int    `json:"verify_timeout_sec,omitempty"`
+	VerifyScheduleEnabled       bool   `json:"verify_schedule_enabled,omitempty"`
+	VerifyScheduleIntervalHours int    `json:"verify_schedule_interval_hours,omitempty"`
+	NextVerifyRunAt             string `json:"next_verify_run_at,omitempty"`
+
+	// Summary stats of latest raw fetch & verification run.
+	RawIPsCount             int    `json:"raw_ips_count,omitempty"`
+	LastVerifyAt            string `json:"last_verify_at,omitempty"`
+	LastVerifyRaw           int    `json:"last_verify_raw,omitempty"`
+	LastVerifyPassed        int    `json:"last_verify_passed,omitempty"`
+	LastVerifyProxyCount    int    `json:"last_verify_proxy_count,omitempty"`
+	LastVerifyOfficialCount int    `json:"last_verify_official_count,omitempty"`
+	LastVerifyTopColos      string `json:"last_verify_top_colos,omitempty"`
+	LastVerifyWarning       string `json:"last_verify_warning,omitempty"`
 }
 
 type Status struct {
@@ -169,7 +196,82 @@ func normalizeProfile(name string, p *Profile) *Profile {
 	if out.ScheduleMonthday == "" {
 		out.ScheduleMonthday = "1"
 	}
+	if out.VerifyPort < 0 || out.VerifyPort > 65535 {
+		out.VerifyPort = 0
+	}
+	out.VerifyL2Host = strings.TrimSpace(out.VerifyL2Host)
+	if out.VerifyL2Host == "" {
+		out.VerifyL2Host = "speed.cloudflare.com"
+	}
+	out.VerifyL3Host = strings.TrimSpace(out.VerifyL3Host)
+	out.VerifyL3Path = strings.TrimSpace(out.VerifyL3Path)
+	out.VerifyL3ExpectStatus = strings.TrimSpace(out.VerifyL3ExpectStatus)
+	switch out.VerifyIdentityFilter {
+	case "proxy_only", "official_only":
+	default:
+		out.VerifyIdentityFilter = "all"
+	}
+	out.VerifyColoFilter = normalizeColoList(out.VerifyColoFilter)
+	if out.VerifyConcurrency <= 0 {
+		out.VerifyConcurrency = 15
+	} else if out.VerifyConcurrency > 50 {
+		out.VerifyConcurrency = 50
+	}
+	if out.VerifyTimeoutSec <= 0 {
+		out.VerifyTimeoutSec = 4
+	} else if out.VerifyTimeoutSec > 15 {
+		out.VerifyTimeoutSec = 15
+	}
+	if out.VerifyScheduleIntervalHours <= 0 {
+		out.VerifyScheduleIntervalHours = 24
+	} else if out.VerifyScheduleIntervalHours > 720 {
+		out.VerifyScheduleIntervalHours = 720
+	}
 	return &out
+}
+
+func normalizeColoList(raw string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ';'
+	}) {
+		c := strings.ToUpper(strings.TrimSpace(part))
+		if len(c) != 3 {
+			continue
+		}
+		valid := true
+		for i := 0; i < 3; i++ {
+			if c[i] < 'A' || c[i] > 'Z' {
+				valid = false
+				break
+			}
+		}
+		if !valid || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return strings.Join(out, ",")
+}
+
+// EffectiveVerifyPort returns the explicit VerifyPort if set, else the first valid port from Ports, else 443.
+func EffectiveVerifyPort(p *Profile) int {
+	if p == nil {
+		return 443
+	}
+	if p.VerifyPort >= 1 && p.VerifyPort <= 65535 {
+		return p.VerifyPort
+	}
+	for _, part := range strings.FieldsFunc(p.Ports, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\n' || r == '\r'
+	}) {
+		if port, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && port >= 1 && port <= 65535 {
+			return port
+		}
+	}
+	return 443
 }
 
 func writeJSONAtomic(path string, v any) error {
@@ -261,6 +363,14 @@ func sortedKeys[V any](m map[string]V) []string {
 
 func (s *Server) profileDownloadPath(name string) string {
 	return filepath.Join(s.dataDir, "shodan_ips_"+ProfileSlug(name)+".txt")
+}
+
+func (s *Server) profileRawPath(name string) string {
+	return filepath.Join(s.dataDir, "shodan_ips_"+ProfileSlug(name)+"_raw.txt")
+}
+
+func (s *Server) profileVerifyReportPath(name string) string {
+	return filepath.Join(s.dataDir, "shodan_verify_"+ProfileSlug(name)+".json")
 }
 
 func (s *Server) configPath() string { return filepath.Join(s.dataDir, "config.json") }
@@ -402,6 +512,15 @@ func (s *Server) createBackupWithPrefix(prefix string) (string, error) {
 	}
 	matches, _ := filepath.Glob(filepath.Join(s.dataDir, "shodan_ips_*.txt"))
 	for _, m := range matches {
+		if err := addFile(m); err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			_ = f.Close()
+			return "", err
+		}
+	}
+	vMatches, _ := filepath.Glob(filepath.Join(s.dataDir, "shodan_verify_*.json"))
+	for _, m := range vMatches {
 		if err := addFile(m); err != nil {
 			_ = tw.Close()
 			_ = gz.Close()
