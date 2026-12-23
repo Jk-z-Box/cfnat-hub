@@ -761,3 +761,44 @@ func TestV141ConfigRegressions(t *testing.T) {
 		t.Fatalf("ApplyUpdates modified config.json despite failure:\nbefore: %s\nafter: %s", string(beforeRaw), string(afterRaw))
 	}
 }
+
+func TestWriteFallbackInReadOnlyDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping permission test when running as root")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	cfg := Defaults()
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	if err := ApplyUpdates(path, []KeyValue{{Key: "max_candidates", Value: "1500"}}); err != nil {
+		t.Fatalf("ApplyUpdates in read-only dir failed: %v", err)
+	}
+	if err := Set(path, "speed_test_max_candidates", "75"); err != nil {
+		t.Fatalf("Set in read-only dir failed: %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.PoolSize = 8
+	if err := Save(path, got); err != nil {
+		t.Fatalf("Save in read-only dir failed: %v", err)
+	}
+	final, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.MaxCandidates != 1500 || final.SpeedTest.MaxCandidates != 75 || final.PoolSize != 8 {
+		t.Fatalf("unexpected config after fallback writes: max=%d speed_max=%d pool=%d", final.MaxCandidates, final.SpeedTest.MaxCandidates, final.PoolSize)
+	}
+}
