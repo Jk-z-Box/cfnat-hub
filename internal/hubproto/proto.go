@@ -27,14 +27,16 @@ const (
 	PolicyExemptFirst    = "exempt_first"
 
 	// Message types (Server -> Node).
-	TypeChallenge       = "challenge"
-	TypeAuthOK          = "auth_ok"
-	TypeAuthError       = "auth_error"
-	TypeRegionListsSync = "region_lists_sync"
-	TypeProfilesCatalog = "profiles_catalog"
-	TypeIPSourcesData   = "ip_sources_data"
-	TypeNodeControl     = "node_control"
-	TypeNodeUpdate      = "node_update"
+	TypeChallenge        = "challenge"
+	TypeAuthOK           = "auth_ok"
+	TypeAuthError        = "auth_error"
+	TypeRegionListsSync  = "region_lists_sync"
+	TypeRegionConfigSync = "region_config_sync"
+	TypeProfilesCatalog  = "profiles_catalog"
+	TypeIPSourcesData    = "ip_sources_data"
+	TypeNodeControl      = "node_control"
+	TypeNodeUpdate       = "node_update"
+	TypeNodeRPCRequest   = "node_rpc_request"
 
 	// Message types (Node -> Server).
 	TypeAuth             = "auth"
@@ -42,6 +44,12 @@ const (
 	TypeListsReport      = "lists_report"
 	TypeIPSourcesRequest = "ip_sources_request"
 	TypeNodeUpdateStatus = "node_update_status"
+	TypeRegionConfigAck  = "region_config_ack"
+	TypeNodeRPCResponse  = "node_rpc_response"
+
+	// Capability strings advertised by nodes in AuthPayload.
+	CapRemoteConfig = "remote_config"
+	CapRegionConfig = "region_config"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -189,13 +197,156 @@ type RegionListsSyncPayload struct {
 
 // NodeInfo summarizes server-side metadata for an authenticated node.
 type NodeInfo struct {
-	NodeID         string        `json:"node_id"`
-	DeviceName     string        `json:"device_name"`
-	Region         region.Region `json:"region"`
-	Enabled        bool          `json:"enabled"`
-	AllowUpload    bool          `json:"allow_upload"`
-	AllowDownload  bool          `json:"allow_download"`
-	AllowIPSources bool          `json:"allow_ip_sources"`
+	NodeID            string        `json:"node_id"`
+	DeviceName        string        `json:"device_name"`
+	Region            region.Region `json:"region"`
+	Enabled           bool          `json:"enabled"`
+	AllowUpload       bool          `json:"allow_upload"`
+	AllowDownload     bool          `json:"allow_download"`
+	AllowIPSources    bool          `json:"allow_ip_sources"`
+	AllowRegionConfig bool          `json:"allow_region_config,omitempty"`
+}
+
+// RegionNodePolicy defines optional per-region unified node settings.
+// Nil pointer fields are unmanaged and do not overwrite node local values.
+type RegionNodePolicy struct {
+	Enabled   bool      `json:"enabled"`
+	Version   int64     `json:"version"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+
+	MaxLatencyMS *int    `json:"max_latency_ms,omitempty"`
+	CheckURL     *string `json:"check_url,omitempty"`
+	ProbeMode    *string `json:"probe_mode,omitempty"`
+
+	SpeedTestEnabled *bool    `json:"speed_test_enabled,omitempty"`
+	SpeedMode        *string  `json:"speed_mode,omitempty"`
+	SpeedURL         *string  `json:"speed_url,omitempty"`
+	SpeedToken       *string  `json:"speed_token,omitempty"`
+	SpeedTokenSet    bool     `json:"speed_token_set,omitempty"`
+	SpeedStreams     *int     `json:"speed_streams,omitempty"`
+	SpeedWarmupMS    *int     `json:"speed_warmup_ms,omitempty"`
+	SpeedEarlyStop   *bool    `json:"speed_early_stop,omitempty"`
+	SpeedMinMBps     *float64 `json:"speed_min_mbps,omitempty"`
+
+	PostPoolEnabled          *bool    `json:"post_pool_enabled,omitempty"`
+	PostPoolMinMBps          *float64 `json:"post_pool_min_mbps,omitempty"`
+	AutoBlacklist            *bool    `json:"auto_blacklist,omitempty"`
+	BlacklistFailThreshold   *int     `json:"blacklist_fail_threshold,omitempty"`
+	BlacklistFailWindowHours *int     `json:"blacklist_fail_window_hours,omitempty"`
+
+	ExemptEnabled      *bool `json:"exempt_enabled,omitempty"`
+	ExemptMaxLatencyMS *int  `json:"exempt_max_latency_ms,omitempty"`
+
+	BlacklistRetestEnabled       *bool `json:"blacklist_retest_enabled,omitempty"`
+	BlacklistRetestIntervalHours *int  `json:"blacklist_retest_interval_hours,omitempty"`
+}
+
+// ManagedFieldNames returns the list of JSON keys actively managed by this policy.
+func (p *RegionNodePolicy) ManagedFieldNames() []string {
+	if p == nil || !p.Enabled {
+		return nil
+	}
+	var out []string
+	if p.MaxLatencyMS != nil {
+		out = append(out, "max_latency_ms")
+	}
+	if p.CheckURL != nil {
+		out = append(out, "check_url")
+	}
+	if p.ProbeMode != nil {
+		out = append(out, "probe_mode")
+	}
+	if p.SpeedTestEnabled != nil {
+		out = append(out, "speed_test_enabled")
+	}
+	if p.SpeedMode != nil {
+		out = append(out, "speed_mode")
+	}
+	if p.SpeedURL != nil {
+		out = append(out, "speed_url")
+	}
+	if p.SpeedToken != nil {
+		out = append(out, "speed_token")
+	}
+	if p.SpeedStreams != nil {
+		out = append(out, "speed_streams")
+	}
+	if p.SpeedWarmupMS != nil {
+		out = append(out, "speed_warmup_ms")
+	}
+	if p.SpeedEarlyStop != nil {
+		out = append(out, "speed_early_stop")
+	}
+	if p.SpeedMinMBps != nil {
+		out = append(out, "speed_min_mbps")
+	}
+	if p.PostPoolEnabled != nil {
+		out = append(out, "post_pool_enabled")
+	}
+	if p.PostPoolMinMBps != nil {
+		out = append(out, "post_pool_min_mbps")
+	}
+	if p.AutoBlacklist != nil {
+		out = append(out, "auto_blacklist")
+	}
+	if p.BlacklistFailThreshold != nil {
+		out = append(out, "blacklist_fail_threshold")
+	}
+	if p.BlacklistFailWindowHours != nil {
+		out = append(out, "blacklist_fail_window_hours")
+	}
+	if p.ExemptEnabled != nil {
+		out = append(out, "exempt_enabled")
+	}
+	if p.ExemptMaxLatencyMS != nil {
+		out = append(out, "exempt_max_latency_ms")
+	}
+	if p.BlacklistRetestEnabled != nil {
+		out = append(out, "blacklist_retest_enabled")
+	}
+	if p.BlacklistRetestIntervalHours != nil {
+		out = append(out, "blacklist_retest_interval_hours")
+	}
+	return out
+}
+
+// SanitizedCopy returns a shallow copy with SpeedToken value redacted.
+func (p *RegionNodePolicy) SanitizedCopy() *RegionNodePolicy {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if cp.SpeedToken != nil {
+		cp.SpeedTokenSet = *cp.SpeedToken != ""
+		cp.SpeedToken = nil
+	}
+	return &cp
+}
+
+type RegionConfigSyncPayload struct {
+	RegionKey string            `json:"region_key"`
+	Policy    *RegionNodePolicy `json:"policy,omitempty"`
+}
+
+type RegionConfigAckPayload struct {
+	RegionKey string    `json:"region_key"`
+	Version   int64     `json:"version"`
+	Applied   bool      `json:"applied"`
+	Error     string    `json:"error,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type NodeRPCRequestPayload struct {
+	RequestID string          `json:"request_id"`
+	Method    string          `json:"method"` // "get_config" | "set_config" | "get_runtime" | "action"
+	Params    json.RawMessage `json:"params,omitempty"`
+}
+
+type NodeRPCResponsePayload struct {
+	RequestID string          `json:"request_id"`
+	OK        bool            `json:"ok"`
+	Error     string          `json:"error,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
 }
 
 // Server -> Node payloads.
@@ -204,12 +355,13 @@ type ChallengePayload struct {
 }
 
 type AuthOKPayload struct {
-	NodeToken      string                  `json:"node_token"`
-	NodeInfo       NodeInfo                `json:"node_info"`
-	ConflictPolicy string                  `json:"conflict_policy"`
-	Profiles       []ProfileSummary        `json:"profiles"`
-	RegionLists    *RegionListsSyncPayload `json:"region_lists,omitempty"`
-	ServerTime     time.Time               `json:"server_time"`
+	NodeToken      string                   `json:"node_token"`
+	NodeInfo       NodeInfo                 `json:"node_info"`
+	ConflictPolicy string                   `json:"conflict_policy"`
+	Profiles       []ProfileSummary         `json:"profiles"`
+	RegionLists    *RegionListsSyncPayload  `json:"region_lists,omitempty"`
+	RegionConfig   *RegionConfigSyncPayload `json:"region_config,omitempty"`
+	ServerTime     time.Time                `json:"server_time"`
 }
 
 type AuthErrorPayload struct {
@@ -266,11 +418,13 @@ type AuthPayload struct {
 	SpeedMode            string        `json:"speed_mode,omitempty"`
 	SpeedStreams         int           `json:"speed_streams,omitempty"`
 	AuthHMAC             string        `json:"auth_hmac"`
-	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
-	LastRegionKey        string        `json:"last_region_key,omitempty"`
-	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`
-	LastForceTestResetAt int64         `json:"last_force_test_reset_at,omitempty"`
-	LastExemptResetAt    int64         `json:"last_exempt_reset_at,omitempty"`
+	SubscribedProfiles      []string `json:"subscribed_profiles,omitempty"`
+	LastRegionKey           string   `json:"last_region_key,omitempty"`
+	LastBlacklistResetAt    int64    `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt    int64    `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt       int64    `json:"last_exempt_reset_at,omitempty"`
+	Capabilities            []string `json:"capabilities,omitempty"`
+	LastRegionPolicyVersion int64    `json:"last_region_policy_version,omitempty"`
 }
 
 type ProfileUpdatePayload struct {
@@ -279,11 +433,13 @@ type ProfileUpdatePayload struct {
 	MinMBps              float64       `json:"min_mbps,omitempty"`
 	SpeedMode            string        `json:"speed_mode,omitempty"`
 	SpeedStreams         int           `json:"speed_streams,omitempty"`
-	SubscribedProfiles   []string      `json:"subscribed_profiles,omitempty"`
-	LastRegionKey        string        `json:"last_region_key,omitempty"`
-	LastBlacklistResetAt int64         `json:"last_blacklist_reset_at,omitempty"`
-	LastForceTestResetAt int64         `json:"last_force_test_reset_at,omitempty"`
-	LastExemptResetAt    int64         `json:"last_exempt_reset_at,omitempty"`
+	SubscribedProfiles      []string `json:"subscribed_profiles,omitempty"`
+	LastRegionKey           string   `json:"last_region_key,omitempty"`
+	LastBlacklistResetAt    int64    `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt    int64    `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt       int64    `json:"last_exempt_reset_at,omitempty"`
+	Capabilities            []string `json:"capabilities,omitempty"`
+	LastRegionPolicyVersion int64    `json:"last_region_policy_version,omitempty"`
 }
 
 type ListsReportPayload struct {

@@ -763,12 +763,14 @@ func (vm *verifyManager) runProfile(ctx context.Context, profileName string, sch
 	vm.mu.Lock()
 	vm.total = len(dedupIPList(rawIPs))
 	vm.mu.Unlock()
+	vm.srv.notifyAdminState()
 
 	report := vm.verifier.runBatch(ctx, profileName, rawIPs, opts, func(checked, passed int) {
 		vm.mu.Lock()
 		vm.checked = checked
 		vm.passed = passed
 		vm.mu.Unlock()
+		vm.srv.notifyAdminState()
 	})
 
 	// Zero-pass circuit breaker: never overwrite an existing non-empty list with 0 IPs.
@@ -824,6 +826,12 @@ func (vm *verifyManager) runProfile(ctx context.Context, profileName string, sch
 		return nil
 	})
 
+	if circuitOpen {
+		vm.srv.emitAdminAlert("warn", fmt.Sprintf("配置 %s CDN 预清洗 0 通过，已触发熔断保留旧列表", profileName))
+	} else {
+		vm.srv.emitAdminAlert("ok", fmt.Sprintf("配置 %s CDN 预清洗完成：%d → %d 通过", profileName, report.Total, report.Passed))
+	}
+	vm.srv.notifyAdminState()
 	if !circuitOpen && vm.srv.hub != nil && shared {
 		vm.srv.hub.BroadcastProfilesCatalog()
 		vm.srv.hub.PushProfileIPsToSubscribers(profileName)

@@ -299,7 +299,7 @@ func TestThreeListStateMachineQuorumCIDRAndLock(t *testing.T) {
 	}
 
 	// Clear resets watermark and rejects stale snapshot, then allows fresh report!
-	if err := hs.manualClearGroup(key, listTypeBlacklist); err != nil {
+	if _, err := hs.manualClearGroup(key, listTypeBlacklist, false); err != nil {
 		t.Fatal(err)
 	}
 	expAfterClear := hs.exportRegionLists(key)
@@ -413,10 +413,10 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 
 	// Default: all collapsed (no `open` attribute on region-group).
 	htmlDefault := getHTML("/?tab=lists")
-	if strings.Count(htmlDefault, `<details class="group region-group">`) != 2 {
-		t.Fatalf("expected 2 collapsed region groups by default")
+	if strings.Count(htmlDefault, `<details class="group region-group"`) != 2 {
+		t.Fatalf("expected 2 region groups by default")
 	}
-	if strings.Contains(htmlDefault, `<details class="group region-group" open>`) {
+	if strings.Contains(htmlDefault, ` open>`) {
 		t.Fatalf("expected no region group open by default")
 	}
 	if !strings.Contains(htmlDefault, "全部展开") || !strings.Contains(htmlDefault, "全部折叠") {
@@ -425,21 +425,21 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 
 	// Search: matching region auto-expanded.
 	htmlSearch := getHTML("/?tab=lists&q=1.1.1.1")
-	if strings.Count(htmlSearch, `<details class="group region-group" open>`) != 1 {
+	if strings.Count(htmlSearch, ` open>`) != 1 {
 		t.Fatalf("expected 1 open region group when searching")
 	}
 
 	// open=<key>: only that region expanded.
 	keyA := regA.Key()
 	htmlOpen := getHTML("/?tab=lists&open=" + url.QueryEscape(keyA))
-	if strings.Count(htmlOpen, `<details class="group region-group" open>`) != 1 {
+	if strings.Count(htmlOpen, ` open>`) != 1 {
 		t.Fatalf("expected exactly 1 open region group when open=%s", keyA)
 	}
-	if strings.Count(htmlOpen, `<details class="group region-group">`) != 1 {
-		t.Fatalf("expected the other region group to remain collapsed")
+	if strings.Count(htmlOpen, `<details class="group region-group"`) != 2 {
+		t.Fatalf("expected both region groups rendered")
 	}
 
-	// Edit redirect preserves open=<regionKey>.
+	// Edit redirect lands cleanly on "/" while persisting tab and open region in cookies.
 	form := url.Values{"region_key": {keyA}, "list_type": {listTypeBlacklist}, "ips": {"3.3.3.3"}}
 	req := httptest.NewRequest(http.MethodPost, "/hub/lists/add", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -447,9 +447,24 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	loc := rr.Header().Get("Location")
-	wantLoc := "/?tab=lists&open=" + url.QueryEscape(keyA)
-	if loc != wantLoc {
-		t.Fatalf("expected redirect %q, got %q", wantLoc, loc)
+	if loc != "/" {
+		t.Fatalf("expected clean redirect %q, got %q", "/", loc)
+	}
+	var gotTab, gotOpen string
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == tabCookieName {
+			gotTab = c.Value
+		}
+		if c.Name == openRegionCookieName {
+			if u, err := url.QueryUnescape(c.Value); err == nil {
+				gotOpen = u
+			} else {
+				gotOpen = c.Value
+			}
+		}
+	}
+	if gotTab != "lists" || gotOpen != keyA {
+		t.Fatalf("expected cookies tab=lists open=%q, got tab=%q open=%q", keyA, gotTab, gotOpen)
 	}
 }
 

@@ -1,0 +1,455 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/gorilla/websocket"
+)
+
+const (
+	adminWSPingPeriod  = 25 * time.Second
+	adminWSPongWait    = 75 * time.Second
+	adminWSWriteWait   = 10 * time.Second
+	adminWSThrottleDur = 300 * time.Millisecond
+)
+
+type adminWSClient struct {
+	hub  *adminWSHub
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *adminWSClient) enqueue(data []byte) bool {
+	select {
+	case c.send <- data:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *adminWSClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+func (c *adminWSClient) writePump() {
+	ticker := time.NewTicker(adminWSPingPeriod)
+	defer func() {
+		ticker.Stop()
+		c.close()
+	}()
+	for {
+		select {
+		case <-c.done:
+			return
+		case msg := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(adminWSWriteWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(adminWSWriteWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+type adminWSHub struct {
+	srv     *Server
+	mu      sync.Mutex
+	clients map[*adminWSClient]struct{}
+
+	throttleMu sync.Mutex
+	timer      *time.Timer
+	pending    bool
+}
+
+func newAdminWSHub(srv *Server) *adminWSHub {
+	return &adminWSHub{
+		srv:     srv,
+		clients: make(map[*adminWSClient]struct{}),
+	}
+}
+
+func (h *adminWSHub) hasClients() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients) > 0
+}
+
+func (h *adminWSHub) register(c *adminWSClient) {
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *adminWSHub) unregister(c *adminWSClient) {
+	h.mu.Lock()
+	delete(h.clients, c)
+	h.mu.Unlock()
+}
+
+func (h *adminWSHub) broadcast(data []byte) {
+	h.mu.Lock()
+	list := make([]*adminWSClient, 0, len(h.clients))
+	for c := range h.clients {
+		list = append(list, c)
+	}
+	h.mu.Unlock()
+	for _, c := range list {
+		c.enqueue(data)
+	}
+}
+
+func (h *adminWSHub) closeAll() {
+	h.throttleMu.Lock()
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
+	h.pending = false
+	h.throttleMu.Unlock()
+
+	h.mu.Lock()
+	list := make([]*adminWSClient, 0, len(h.clients))
+	for c := range h.clients {
+		list = append(list, c)
+	}
+	h.clients = make(map[*adminWSClient]struct{})
+	h.mu.Unlock()
+	for _, c := range list {
+		c.close()
+	}
+}
+
+// NotifyStateChanged schedules a coalesced snapshot push (300ms throttle).
+func (h *adminWSHub) NotifyStateChanged() {
+	if !h.hasClients() {
+		return
+	}
+	h.throttleMu.Lock()
+	if h.pending {
+		h.throttleMu.Unlock()
+		return
+	}
+	h.pending = true
+	h.timer = time.AfterFunc(adminWSThrottleDur, func() {
+		h.throttleMu.Lock()
+		h.pending = false
+		h.timer = nil
+		h.throttleMu.Unlock()
+		if !h.hasClients() {
+			return
+		}
+		h.pushSnapshotNow()
+	})
+	h.throttleMu.Unlock()
+}
+
+func (h *adminWSHub) pushSnapshotNow() {
+	snap := h.buildSnapshot()
+	data, err := json.Marshal(map[string]any{
+		"type": "snapshot",
+		"data": snap,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcast(data)
+}
+
+// EmitAlert immediately broadcasts a real-time toast alert to all connected admin browsers.
+func (h *adminWSHub) EmitAlert(level, message string) {
+	if strings.TrimSpace(message) == "" || !h.hasClients() {
+		return
+	}
+	if level == "" {
+		level = "info"
+	}
+	data, err := json.Marshal(map[string]any{
+		"type": "alert",
+		"data": map[string]any{
+			"level":   level,
+			"message": message,
+			"time":    time.Now().Local().Format("15:04:05"),
+		},
+	})
+	if err != nil {
+		return
+	}
+	h.broadcast(data)
+}
+
+type adminProfileLive struct {
+	Name                    string `json:"name"`
+	UniqueIPsWritten        int    `json:"unique_ips_written"`
+	ReportedTotal           int    `json:"reported_total"`
+	LastSuccessAt           string `json:"last_success_at"`
+	LastVerifyAt            string `json:"last_verify_at"`
+	LastVerifyRaw           int    `json:"last_verify_raw"`
+	LastVerifyPassed        int    `json:"last_verify_passed"`
+	LastVerifyProxyCount    int    `json:"last_verify_proxy_count"`
+	LastVerifyOfficialCount int    `json:"last_verify_official_count"`
+	LastVerifyTopColos      string `json:"last_verify_top_colos"`
+	LastVerifyWarning       string `json:"last_verify_warning"`
+}
+
+type adminNodeLive struct {
+	NodeID               string  `json:"node_id"`
+	DeviceName           string  `json:"device_name"`
+	Online               bool    `json:"online"`
+	Enabled              bool    `json:"enabled"`
+	Version              string  `json:"version"`
+	RegionLabel          string  `json:"region_label"`
+	RegionKey            string  `json:"region_key"`
+	LastSeenAt           string  `json:"last_seen_at"`
+	UpdateStage          string  `json:"update_stage"`
+	UpdateStageLabel     string  `json:"update_stage_label"`
+	UpdateTargetVersion  string  `json:"update_target_version"`
+	UpdateMessage        string  `json:"update_message"`
+	UpdateRetryAttempt   int     `json:"update_retry_attempt"`
+	UpdateRetryMax       int     `json:"update_retry_max"`
+	UpdateRetryState     string  `json:"update_retry_state"`
+	RegionPolicyVersion  int64   `json:"region_policy_version"`
+	RegionPolicyError    string  `json:"region_policy_error"`
+	AllowRegionConfig    bool    `json:"allow_region_config"`
+	RemoteCapable        bool    `json:"remote_capable"`
+	OTAReady             bool    `json:"ota_ready"`
+	MinMBps              float64 `json:"min_mbps"`
+	SpeedMode            string  `json:"speed_mode"`
+	SpeedStreams         int     `json:"speed_streams"`
+	ContributedBlacklist int     `json:"contributed_blacklist"`
+	ContributedForceTest int     `json:"contributed_force_test"`
+	ContributedExempt    int     `json:"contributed_exempt"`
+}
+
+type adminRegionLive struct {
+	Key           string `json:"key"`
+	Version       int64  `json:"version"`
+	BL            int    `json:"bl"`
+	FT            int    `json:"ft"`
+	EX            int    `json:"ex"`
+	PendingVotes  int    `json:"pending_votes"`
+	PolicyEnabled bool   `json:"policy_enabled"`
+	PolicyVersion int64  `json:"policy_version"`
+}
+
+type adminSnapshot struct {
+	ServerTime string                      `json:"server_time"`
+	Fetch      Status                      `json:"fetch"`
+	FetchLabel string                      `json:"fetch_label"`
+	Verify     VerifyLiveStatus            `json:"verify"`
+	Counts     map[string]int              `json:"counts"`
+	Profiles   map[string]adminProfileLive `json:"profiles"`
+	Nodes      []adminNodeLive             `json:"nodes"`
+	Regions    []adminRegionLive           `json:"regions"`
+}
+
+func (h *adminWSHub) buildSnapshot() adminSnapshot {
+	s := h.srv
+	cfg := s.cfgStore.get()
+	st := s.getStatus()
+	nodes := s.hub.store.listNodes()
+	onlineMap := s.hub.onlineIDs()
+	regGroups, blTotal, ftTotal, exTotal := s.hub.store.regionStats()
+	regViews := s.hub.store.listRegionViews("")
+	var verLive VerifyLiveStatus
+	if s.verifier != nil {
+		verLive = s.verifier.LiveStatus()
+	}
+
+	ipSum := 0
+	sharedCount := 0
+	profiles := make(map[string]adminProfileLive, len(cfg.Profiles))
+	for name, p := range cfg.Profiles {
+		if p == nil {
+			continue
+		}
+		ipSum += p.UniqueIPsWritten
+		if p.NodeShareEnabled {
+			sharedCount++
+		}
+		rep := 0
+		if p.ReportedTotal != nil {
+			rep = *p.ReportedTotal
+		}
+		profiles[name] = adminProfileLive{
+			Name:                    name,
+			UniqueIPsWritten:        p.UniqueIPsWritten,
+			ReportedTotal:           rep,
+			LastSuccessAt:           p.LastSuccessAt,
+			LastVerifyAt:            p.LastVerifyAt,
+			LastVerifyRaw:           p.LastVerifyRaw,
+			LastVerifyPassed:        p.LastVerifyPassed,
+			LastVerifyProxyCount:    p.LastVerifyProxyCount,
+			LastVerifyOfficialCount: p.LastVerifyOfficialCount,
+			LastVerifyTopColos:      p.LastVerifyTopColos,
+			LastVerifyWarning:       p.LastVerifyWarning,
+		}
+	}
+
+	nodeLives := make([]adminNodeLive, 0, len(nodes))
+	for _, n := range nodes {
+		nodeLives = append(nodeLives, adminNodeLive{
+			NodeID:               n.NodeID,
+			DeviceName:           n.DeviceName,
+			Online:               onlineMap[n.NodeID],
+			Enabled:              n.Enabled,
+			Version:              n.Version,
+			RegionLabel:          n.Region.DisplayLabel(),
+			RegionKey:            n.Region.Key(),
+			LastSeenAt:           fmtTime(n.LastSeenAt),
+			UpdateStage:          n.UpdateStage,
+			UpdateStageLabel:     otaStageLabel(n.UpdateStage),
+			UpdateTargetVersion:  n.UpdateTargetVersion,
+			UpdateMessage:        n.UpdateMessage,
+			UpdateRetryAttempt:   n.UpdateRetryAttempt,
+			UpdateRetryMax:       n.UpdateRetryMax,
+			UpdateRetryState:     n.UpdateRetryState,
+			RegionPolicyVersion:  n.RegionPolicyVersion,
+			RegionPolicyError:    n.RegionPolicyError,
+			AllowRegionConfig:    n.RegionConfigAllowed(),
+			RemoteCapable:        n.HasCapability(hubproto.CapRemoteConfig),
+			OTAReady:             n.OTAReady,
+			MinMBps:              n.MinMBps,
+			SpeedMode:            n.SpeedMode,
+			SpeedStreams:         n.SpeedStreams,
+			ContributedBlacklist: n.ContributedBlacklist,
+			ContributedForceTest: n.ContributedForceTest,
+			ContributedExempt:    n.ContributedExempt,
+		})
+	}
+
+	regLives := make([]adminRegionLive, 0, len(regViews))
+	for _, rv := range regViews {
+		rl := adminRegionLive{
+			Key:          rv.Key,
+			Version:      rv.Version,
+			BL:           len(rv.Blacklist),
+			FT:           len(rv.ForceTest),
+			EX:           len(rv.Exempt),
+			PendingVotes: len(rv.PendingVotes),
+		}
+		if rv.Policy != nil {
+			rl.PolicyEnabled = rv.Policy.Enabled
+			rl.PolicyVersion = rv.Policy.Version
+		}
+		regLives = append(regLives, rl)
+	}
+
+	return adminSnapshot{
+		ServerTime: time.Now().Local().Format("2006-01-02 15:04:05"),
+		Fetch:      st,
+		FetchLabel: stateLabel(st.State),
+		Verify:     verLive,
+		Counts: map[string]int{
+			"online_nodes":    len(onlineMap),
+			"total_nodes":     len(nodes),
+			"profiles_count":  len(cfg.Profiles),
+			"shared_profiles": sharedCount,
+			"ip_sum":          ipSum,
+			"region_groups":   regGroups,
+			"bl_total":        blTotal,
+			"ft_total":        ftTotal,
+			"ex_total":        exTotal,
+			"lists_total":     blTotal + ftTotal + exTotal,
+		},
+		Profiles: profiles,
+		Nodes:    nodeLives,
+		Regions:  regLives,
+	}
+}
+
+func sameOriginHost(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+var adminWSUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 8192,
+	CheckOrigin:     sameOriginHost,
+}
+
+func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthed(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !sameOriginHost(r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	conn, err := adminWSUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	client := &adminWSClient{
+		hub:  s.adminWS,
+		conn: conn,
+		send: make(chan []byte, 32),
+		done: make(chan struct{}),
+	}
+	s.adminWS.register(client)
+	defer func() {
+		s.adminWS.unregister(client)
+		client.close()
+	}()
+
+	_ = conn.SetReadDeadline(time.Now().Add(adminWSPongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(adminWSPongWait))
+		return nil
+	})
+
+	go client.writePump()
+
+	// Send immediate initial snapshot on connect.
+	if data, err := json.Marshal(map[string]any{
+		"type": "snapshot",
+		"data": s.adminWS.buildSnapshot(),
+	}); err == nil {
+		client.enqueue(data)
+	}
+
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(adminWSPongWait))
+	}
+}
+
+func (s *Server) notifyAdminState() {
+	if s != nil && s.adminWS != nil {
+		s.adminWS.NotifyStateChanged()
+	}
+}
+
+func (s *Server) emitAdminAlert(level, msg string) {
+	if s != nil && s.adminWS != nil {
+		s.adminWS.EmitAlert(level, msg)
+	}
+}

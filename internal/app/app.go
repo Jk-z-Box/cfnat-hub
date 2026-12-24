@@ -219,6 +219,12 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		ApplySyncLists: func(syncPayload hubproto.RegionListsSyncPayload) error {
 			return app.applyHubSyncLists(context.Background(), syncPayload)
 		},
+		ApplyRegionConfig: func(syncPayload hubproto.RegionConfigSyncPayload) error {
+			return app.applyHubRegionConfig(syncPayload)
+		},
+		HandleNodeRPC: func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload {
+			return app.handleHubNodeRPC(ctx, req)
+		},
 		OnIPSources: func(updatedProfiles []string) {
 			app.logger.Info("已从管理端更新共享 IP 源缓存", "profiles", updatedProfiles)
 			app.broadcastState()

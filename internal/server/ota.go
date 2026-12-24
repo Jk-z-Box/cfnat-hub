@@ -82,9 +82,39 @@ type ReleaseCacheState struct {
 }
 
 type PushUpdateRequest struct {
-	Source  string // "hub_proxy" | "github" | "custom"
-	Version string // release tag or custom tag
-	Force   bool
+	Source     string // "hub_proxy" | "github" | "custom"
+	Version    string // release tag or custom tag
+	Force      bool
+	MaxRetries int // 0-5 auto retries on retryable failures
+}
+
+type otaRetryEntry struct {
+	NodeID          string
+	TaskID          string
+	Req             PushUpdateRequest
+	Payload         hubproto.NodeUpdatePayload
+	Attempt         int
+	MaxRetries      int
+	State           string // "running" | "waiting_retry" | "waiting_online"
+	Timer           *time.Timer
+	RestartTimer    *time.Timer
+	WaitOnlineUntil time.Time
+}
+
+var (
+	otaRetryBackoffs    = []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second}
+	otaWaitOnlineWindow = 3 * time.Minute
+	otaRestartWatchdog  = 90 * time.Second
+)
+
+func isNonRetryableOTAError(msg string) bool {
+	low := strings.ToLower(msg)
+	for _, kw := range []string{"rollback", "回滚", "未装更新器", "未知架构", "已禁用", "不存在", "未启用远程更新"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 type PushSummary struct {
@@ -117,6 +147,8 @@ type otaManager struct {
 	state       ReleaseCacheState
 	cacheLocks  map[string]*sync.Mutex
 	selfUpdLock sync.Mutex
+	retryMu     sync.Mutex
+	retries     map[string]*otaRetryEntry
 }
 
 func newOTAManager(srv *Server) *otaManager {
@@ -139,6 +171,7 @@ func newOTAManager(srv *Server) *otaManager {
 		rawBase:    rawBase,
 		httpClient: &http.Client{Timeout: 3 * time.Minute},
 		cacheLocks: make(map[string]*sync.Mutex),
+		retries:    make(map[string]*otaRetryEntry),
 	}
 	for _, d := range []string{m.githubDir(), m.customDir(), m.serverDir()} {
 		_ = os.MkdirAll(d, 0o700)
@@ -737,6 +770,13 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 	if src != "github" && src != "custom" {
 		src = "hub_proxy"
 	}
+	req.Source = src
+	if req.MaxRetries < 0 {
+		req.MaxRetries = 0
+	}
+	if req.MaxRetries > 5 {
+		req.MaxRetries = 5
+	}
 	taskID, _ := hubproto.RandomHex(8)
 	summary := PushSummary{
 		TaskID:    taskID,
@@ -861,6 +901,7 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 				payload.DownloadPath = fmt.Sprintf("/api/node/release?source=hub_proxy&version=%s&arch=%s", tag, node.Arch)
 			}
 
+			m.registerRetryEntry(node.NodeID, taskID, req, payload, 0)
 			now := time.Now().UTC()
 			_, _ = m.srv.hub.store.updateNode(node.NodeID, func(rec *NodeRecord) {
 				rec.UpdateTaskID = taskID
@@ -868,18 +909,24 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 				rec.UpdateStage = "downloading"
 				rec.UpdateMessage = "已下发更新指令，等待节点下载..."
 				rec.UpdateUpdatedAt = now
+				rec.UpdateRetryAttempt = 0
+				rec.UpdateRetryMax = req.MaxRetries
+				rec.UpdateRetryState = ""
 			})
 			if !m.srv.hub.sendNodeUpdate(node.NodeID, payload) {
-				_, _ = m.srv.hub.store.updateNode(node.NodeID, func(rec *NodeRecord) {
-					rec.UpdateStage = "failed"
-					rec.UpdateMessage = "WebSocket 发送失败（节点可能刚断开）"
-					rec.UpdateUpdatedAt = time.Now().UTC()
+				m.HandleNodeStatus(node.NodeID, hubproto.NodeUpdateStatusPayload{
+					TaskID:        taskID,
+					TargetVersion: payload.Version,
+					Stage:         "failed",
+					Message:       "WebSocket 发送失败（节点可能刚断开）",
+					UpdatedAt:     time.Now().UTC(),
 				})
 				mu.Lock()
 				summary.Failed = append(summary.Failed, node.DeviceName+"(发送失败)")
 				mu.Unlock()
 				return
 			}
+			m.srv.notifyAdminState()
 			mu.Lock()
 			summary.Dispatched++
 			mu.Unlock()
@@ -887,6 +934,303 @@ func (m *otaManager) PushUpdate(ctx context.Context, nodeIDs []string, req PushU
 	}
 	wg.Wait()
 	return summary
+}
+
+func (m *otaManager) registerRetryEntry(nodeID, taskID string, req PushUpdateRequest, payload hubproto.NodeUpdatePayload, attempt int) {
+	m.retryMu.Lock()
+	if old := m.retries[nodeID]; old != nil {
+		if old.Timer != nil {
+			old.Timer.Stop()
+		}
+		if old.RestartTimer != nil {
+			old.RestartTimer.Stop()
+		}
+	}
+	m.retries[nodeID] = &otaRetryEntry{
+		NodeID:     nodeID,
+		TaskID:     taskID,
+		Req:        req,
+		Payload:    payload,
+		Attempt:    attempt,
+		MaxRetries: req.MaxRetries,
+		State:      "running",
+	}
+	m.retryMu.Unlock()
+}
+
+func (m *otaManager) clearRetryLocked(nodeID string) {
+	if old := m.retries[nodeID]; old != nil {
+		if old.Timer != nil {
+			old.Timer.Stop()
+		}
+		if old.RestartTimer != nil {
+			old.RestartTimer.Stop()
+		}
+		delete(m.retries, nodeID)
+	}
+}
+
+func (m *otaManager) CancelRetry(nodeID string) bool {
+	m.retryMu.Lock()
+	_, existed := m.retries[nodeID]
+	m.clearRetryLocked(nodeID)
+	m.retryMu.Unlock()
+	if existed {
+		_, _ = m.srv.hub.store.updateNode(nodeID, func(rec *NodeRecord) {
+			rec.UpdateRetryState = "cancelled"
+			rec.UpdateMessage = "已手动取消自动重试"
+			rec.UpdateUpdatedAt = time.Now().UTC()
+		})
+		m.srv.notifyAdminState()
+	}
+	return existed
+}
+
+func (m *otaManager) stopAllRetries() {
+	m.retryMu.Lock()
+	for id := range m.retries {
+		m.clearRetryLocked(id)
+	}
+	m.retryMu.Unlock()
+}
+
+func (m *otaManager) scheduleRetry(nodeID, taskID, reason string) {
+	m.retryMu.Lock()
+	entry := m.retries[nodeID]
+	if entry == nil || entry.TaskID != taskID {
+		m.retryMu.Unlock()
+		return
+	}
+	if entry.RestartTimer != nil {
+		entry.RestartTimer.Stop()
+		entry.RestartTimer = nil
+	}
+	if entry.MaxRetries <= 0 || entry.Attempt >= entry.MaxRetries {
+		m.clearRetryLocked(nodeID)
+		m.retryMu.Unlock()
+		rec, _ := m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+			n.UpdateRetryState = "exhausted"
+			n.UpdateUpdatedAt = time.Now().UTC()
+		})
+		if rec != nil {
+			m.srv.emitAdminAlert("error", fmt.Sprintf("节点 %s OTA 更新失败（重试已用尽）：%s", rec.DeviceName, reason))
+		}
+		m.srv.notifyAdminState()
+		return
+	}
+	nextAttempt := entry.Attempt + 1
+	entry.Attempt = nextAttempt
+	entry.State = "waiting_retry"
+	idx := nextAttempt - 1
+	if idx >= len(otaRetryBackoffs) {
+		idx = len(otaRetryBackoffs) - 1
+	}
+	delay := otaRetryBackoffs[idx]
+	expectedTask := entry.TaskID
+	if entry.Timer != nil {
+		entry.Timer.Stop()
+	}
+	entry.Timer = time.AfterFunc(delay, func() {
+		m.executeRetry(nodeID, expectedTask)
+	})
+	maxRetries := entry.MaxRetries
+	m.retryMu.Unlock()
+
+	rec, _ := m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+		n.UpdateRetryAttempt = nextAttempt
+		n.UpdateRetryMax = maxRetries
+		n.UpdateRetryState = "waiting_retry"
+		n.UpdateMessage = fmt.Sprintf("%s（%s 后自动进行第 %d/%d 次重试）", reason, delay, nextAttempt, maxRetries)
+		n.UpdateUpdatedAt = time.Now().UTC()
+	})
+	if rec != nil {
+		m.srv.emitAdminAlert("warn", fmt.Sprintf("节点 %s 更新失败，将在 %s 后进行第 %d/%d 次自动重试", rec.DeviceName, delay, nextAttempt, maxRetries))
+	}
+	m.srv.notifyAdminState()
+}
+
+func (m *otaManager) executeRetry(nodeID, expectedTask string) {
+	m.retryMu.Lock()
+	entry := m.retries[nodeID]
+	if entry == nil || entry.TaskID != expectedTask {
+		m.retryMu.Unlock()
+		return
+	}
+	entry.Timer = nil
+	node, ok := m.srv.hub.store.getNode(nodeID)
+	if !ok || !node.Enabled || !node.OTAReady {
+		m.clearRetryLocked(nodeID)
+		m.retryMu.Unlock()
+		return
+	}
+	if !m.srv.hub.isOnline(nodeID) {
+		entry.State = "waiting_online"
+		entry.WaitOnlineUntil = time.Now().Add(otaWaitOnlineWindow)
+		m.retryMu.Unlock()
+		_, _ = m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+			n.UpdateRetryState = "waiting_online"
+			n.UpdateMessage = fmt.Sprintf("节点离线，等待重连后执行第 %d/%d 次重试", entry.Attempt, entry.MaxRetries)
+			n.UpdateUpdatedAt = time.Now().UTC()
+		})
+		m.srv.notifyAdminState()
+		return
+	}
+	newTaskID, _ := hubproto.RandomHex(8)
+	entry.TaskID = newTaskID
+	entry.State = "running"
+	payload := entry.Payload
+	payload.TaskID = newTaskID
+	entry.Payload = payload
+	attempt := entry.Attempt
+	maxRetries := entry.MaxRetries
+	m.retryMu.Unlock()
+
+	_, _ = m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+		n.UpdateTaskID = newTaskID
+		n.UpdateTargetVersion = payload.Version
+		n.UpdateStage = "downloading"
+		n.UpdateRetryAttempt = attempt
+		n.UpdateRetryMax = maxRetries
+		n.UpdateRetryState = "running"
+		n.UpdateMessage = fmt.Sprintf("正在执行第 %d/%d 次自动重试...", attempt, maxRetries)
+		n.UpdateUpdatedAt = time.Now().UTC()
+	})
+	m.srv.notifyAdminState()
+	if !m.srv.hub.sendNodeUpdate(nodeID, payload) {
+		m.scheduleRetry(nodeID, newTaskID, "重试发送失败（连接已断开）")
+	}
+}
+
+// HandleNodeStatus processes live OTA progress updates reported by a node.
+func (m *otaManager) HandleNodeStatus(nodeID string, st hubproto.NodeUpdateStatusPayload) {
+	rec, _ := m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+		if st.TaskID != "" {
+			n.UpdateTaskID = st.TaskID
+		}
+		if st.TargetVersion != "" {
+			n.UpdateTargetVersion = st.TargetVersion
+		}
+		n.UpdateStage = st.Stage
+		n.UpdateMessage = st.Message
+		n.UpdateUpdatedAt = m.srv.hub.store.now()
+	})
+	m.srv.notifyAdminState()
+
+	switch st.Stage {
+	case "success":
+		m.retryMu.Lock()
+		m.clearRetryLocked(nodeID)
+		m.retryMu.Unlock()
+		_, _ = m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+			n.UpdateRetryState = ""
+		})
+		if rec != nil {
+			m.srv.emitAdminAlert("ok", fmt.Sprintf("节点 %s 已成功更新至 %s", rec.DeviceName, orDash(st.TargetVersion)))
+		}
+		m.srv.notifyAdminState()
+
+	case "restarting":
+		m.retryMu.Lock()
+		if entry := m.retries[nodeID]; entry != nil && (st.TaskID == "" || entry.TaskID == st.TaskID) {
+			if entry.RestartTimer != nil {
+				entry.RestartTimer.Stop()
+			}
+			expectedTask := entry.TaskID
+			entry.RestartTimer = time.AfterFunc(otaRestartWatchdog, func() {
+				m.retryMu.Lock()
+				cur := m.retries[nodeID]
+				if cur == nil || cur.TaskID != expectedTask {
+					m.retryMu.Unlock()
+					return
+				}
+				cur.RestartTimer = nil
+				m.retryMu.Unlock()
+				if n, ok := m.srv.hub.store.getNode(nodeID); ok && n.UpdateStage == "restarting" {
+					m.scheduleRetry(nodeID, expectedTask, "重启等待超时")
+				}
+			})
+		}
+		m.retryMu.Unlock()
+
+	case "failed":
+		if isNonRetryableOTAError(st.Message) {
+			m.retryMu.Lock()
+			m.clearRetryLocked(nodeID)
+			m.retryMu.Unlock()
+			state := "stopped"
+			if strings.Contains(strings.ToLower(st.Message), "rollback") || strings.Contains(st.Message, "回滚") {
+				state = "stopped_rollback"
+			}
+			_, _ = m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+				n.UpdateRetryState = state
+				n.UpdateUpdatedAt = m.srv.hub.store.now()
+			})
+			if rec != nil {
+				m.srv.emitAdminAlert("error", fmt.Sprintf("节点 %s 更新中止（不可自动重试）：%s", rec.DeviceName, st.Message))
+			}
+			m.srv.notifyAdminState()
+			return
+		}
+		m.retryMu.Lock()
+		entry := m.retries[nodeID]
+		taskMatch := entry != nil && (st.TaskID == "" || entry.TaskID == st.TaskID)
+		targetTask := ""
+		if entry != nil {
+			targetTask = entry.TaskID
+		}
+		m.retryMu.Unlock()
+		if taskMatch {
+			m.scheduleRetry(nodeID, targetTask, st.Message)
+		} else if rec != nil {
+			m.srv.emitAdminAlert("error", fmt.Sprintf("节点 %s 更新失败：%s", rec.DeviceName, st.Message))
+		}
+	}
+}
+
+// OnNodeConnected reconciles pending OTA retries or restarting tasks when a node reconnects.
+func (m *otaManager) OnNodeConnected(nodeID, currentVersion string) {
+	m.retryMu.Lock()
+	entry := m.retries[nodeID]
+	if entry == nil {
+		m.retryMu.Unlock()
+		return
+	}
+	targetVer := entry.Payload.Version
+	state := entry.State
+	taskID := entry.TaskID
+	waitUntil := entry.WaitOnlineUntil
+	m.retryMu.Unlock()
+
+	if targetVer != "" && normalizeVer(currentVersion) == normalizeVer(targetVer) {
+		m.HandleNodeStatus(nodeID, hubproto.NodeUpdateStatusPayload{
+			TaskID:        taskID,
+			TargetVersion: targetVer,
+			Stage:         "success",
+			Message:       "已成功升级至 " + currentVersion,
+			UpdatedAt:     time.Now().UTC(),
+		})
+		return
+	}
+	if state == "waiting_online" {
+		if waitUntil.IsZero() || time.Now().Before(waitUntil) {
+			go m.executeRetry(nodeID, taskID)
+		} else {
+			m.retryMu.Lock()
+			m.clearRetryLocked(nodeID)
+			m.retryMu.Unlock()
+			_, _ = m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+				n.UpdateRetryState = "exhausted"
+				n.UpdateMessage = "等待节点上线超时，已停止自动重试"
+				n.UpdateUpdatedAt = time.Now().UTC()
+			})
+			m.srv.notifyAdminState()
+		}
+		return
+	}
+	// If node came back after "restarting" with the old version (without explicit rollback report), retry if budget remains.
+	if n, ok := m.srv.hub.store.getNode(nodeID); ok && n.UpdateStage == "restarting" {
+		m.scheduleRetry(nodeID, taskID, "节点重连后仍为旧版本 "+currentVersion)
+	}
 }
 
 // SelfUpdate downloads and verifies the management server binary for runtime.GOARCH, replaces it atomically, and restarts.
@@ -1056,17 +1400,34 @@ func (s *Server) handleHubOTAPush(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	force := r.FormValue("force") == "1"
+	maxRetries := 2
+	if rawR := strings.TrimSpace(r.FormValue("max_retries")); rawR != "" {
+		if n, err := strconv.Atoi(rawR); err == nil {
+			maxRetries = n
+		}
+	}
 	nodeID := strings.TrimSpace(r.FormValue("node_id"))
 	var ids []string
 	if nodeID != "" {
 		ids = []string{nodeID}
 	}
 	summary := s.ota.PushUpdate(r.Context(), ids, PushUpdateRequest{
-		Source:  source,
-		Version: version,
-		Force:   force,
+		Source:     source,
+		Version:    version,
+		Force:      force,
+		MaxRetries: maxRetries,
 	})
-	s.flashRedirect(w, r, "OTA 下发结果："+summary.Message(), "/?tab=nodes")
+	s.flashTabRedirect(w, r, "OTA 下发结果："+summary.Message(), "nodes", "")
+}
+
+func (s *Server) handleHubOTACancelRetry(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	if s.ota.CancelRetry(nodeID) {
+		s.flashTabRedirect(w, r, "已取消该节点的 OTA 自动重试。", "nodes", "")
+		return
+	}
+	s.flashTabRedirect(w, r, "该节点当前没有进行中的重试任务。", "nodes", "")
 }
 
 func (s *Server) handleHubOTAUpload(w http.ResponseWriter, r *http.Request) {

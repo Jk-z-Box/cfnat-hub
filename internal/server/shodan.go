@@ -380,6 +380,7 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		st.RawMatchesFetched = 0
 		st.UniqueIPsWritten = 0
 	})
+	s.notifyAdminState()
 
 	total, rawIPs, uniqueIPs, err := s.shodanSearch(apiKey, query, count)
 	if err != nil {
@@ -387,6 +388,8 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 			st.State = "error"
 			st.LastError = err.Error()
 		})
+		s.emitAdminAlert("error", fmt.Sprintf("配置 %s 获取 Shodan 数据失败：%s", profileName, err.Error()))
+		s.notifyAdminState()
 		return
 	}
 
@@ -475,12 +478,13 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		st.LastFile = outputPath
 		st.DownloadEnabled = downloadEnabled
 	})
-
+	s.notifyAdminState()
 	if verifyEnabled && s.verifier != nil {
 		// Release fetchMu before enqueuing background verification (independent verify queue).
 		s.verifier.Enqueue(profileName, scheduled)
 		return
 	}
+	s.emitAdminAlert("ok", fmt.Sprintf("配置 %s 获取完成：写入 %d 个去重 IP", profileName, writtenCount))
 	if s.hub != nil && shared {
 		s.hub.BroadcastProfilesCatalog()
 		s.hub.PushProfileIPsToSubscribers(profileName)

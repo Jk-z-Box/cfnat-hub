@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -92,13 +94,17 @@ type wsHub struct {
 
 	mu      sync.RWMutex
 	clients map[string]*wsClient
+
+	rpcMu      sync.Mutex
+	rpcPending map[string]chan hubproto.NodeRPCResponsePayload
 }
 
 func newWSHub(srv *Server, dataDir string) *wsHub {
 	return &wsHub{
-		srv:     srv,
-		store:   newHubStore(dataDir),
-		clients: make(map[string]*wsClient),
+		srv:        srv,
+		store:      newHubStore(dataDir),
+		clients:    make(map[string]*wsClient),
+		rpcPending: make(map[string]chan hubproto.NodeRPCResponsePayload),
 	}
 }
 
@@ -175,6 +181,127 @@ func (h *wsHub) sendNodeUpdate(nodeID string, payload hubproto.NodeUpdatePayload
 		return false
 	}
 	return c.sendJSON(hubproto.TypeNodeUpdate, payload)
+}
+
+func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params any) (hubproto.NodeRPCResponsePayload, error) {
+	h.mu.RLock()
+	c := h.clients[nodeID]
+	h.mu.RUnlock()
+	if c == nil {
+		return hubproto.NodeRPCResponsePayload{}, errors.New("节点当前离线")
+	}
+	node, ok := h.store.getNode(nodeID)
+	if !ok || !node.Enabled {
+		return hubproto.NodeRPCResponsePayload{}, errors.New("节点不存在或已禁用")
+	}
+	if !node.HasCapability(hubproto.CapRemoteConfig) {
+		return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本较旧，请先升级节点至 v1.5.0")
+	}
+	reqID, err := hubproto.RandomHex(8)
+	if err != nil {
+		return hubproto.NodeRPCResponsePayload{}, err
+	}
+	var rawParams json.RawMessage
+	if params != nil {
+		rawParams, err = json.Marshal(params)
+		if err != nil {
+			return hubproto.NodeRPCResponsePayload{}, err
+		}
+	}
+	ch := make(chan hubproto.NodeRPCResponsePayload, 1)
+	h.rpcMu.Lock()
+	h.rpcPending[reqID] = ch
+	h.rpcMu.Unlock()
+	defer func() {
+		h.rpcMu.Lock()
+		delete(h.rpcPending, reqID)
+		h.rpcMu.Unlock()
+	}()
+
+	if !c.sendJSON(hubproto.TypeNodeRPCRequest, hubproto.NodeRPCRequestPayload{
+		RequestID: reqID,
+		Method:    method,
+		Params:    rawParams,
+	}) {
+		return hubproto.NodeRPCResponsePayload{}, errors.New("发送远程指令失败（连接繁忙或已断开）")
+	}
+
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+	}
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-waitCtx.Done():
+		return hubproto.NodeRPCResponsePayload{}, errors.New("等待节点响应超时")
+	}
+}
+
+func (h *wsHub) deliverRPCResponse(resp hubproto.NodeRPCResponsePayload) {
+	if resp.RequestID == "" {
+		return
+	}
+	h.rpcMu.Lock()
+	ch := h.rpcPending[resp.RequestID]
+	h.rpcMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
+}
+
+func (h *wsHub) BroadcastRegionConfig(regionKey string) int {
+	cfgPayload := h.store.exportRegionConfig(regionKey)
+	if cfgPayload == nil {
+		return 0
+	}
+	data, err := hubproto.Encode(hubproto.TypeRegionConfigSync, cfgPayload)
+	if err != nil {
+		return 0
+	}
+	h.mu.RLock()
+	clients := make([]*wsClient, 0, len(h.clients))
+	for _, c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+	sent := 0
+	for _, c := range clients {
+		node, ok := h.store.getNode(c.nodeID)
+		if !ok || !node.Enabled || !node.Region.IsSet() || node.Region.Key() != regionKey {
+			continue
+		}
+		if !node.RegionConfigAllowed() || !node.HasCapability(hubproto.CapRegionConfig) {
+			continue
+		}
+		if c.enqueue(data) {
+			sent++
+		}
+	}
+	return sent
+}
+
+func (h *wsHub) pushRegionConfigToNode(nodeID string) bool {
+	node, ok := h.store.getNode(nodeID)
+	if !ok || !node.Enabled || !node.Region.IsSet() || !node.RegionConfigAllowed() || !node.HasCapability(hubproto.CapRegionConfig) {
+		return false
+	}
+	cfgPayload := h.store.exportRegionConfig(node.Region.Key())
+	if cfgPayload == nil || cfgPayload.Policy == nil || !cfgPayload.Policy.Enabled {
+		return false
+	}
+	h.mu.RLock()
+	c := h.clients[nodeID]
+	h.mu.RUnlock()
+	if c == nil {
+		return false
+	}
+	return c.sendJSON(hubproto.TypeRegionConfigSync, cfgPayload)
 }
 
 func (h *wsHub) sharedProfilesCatalog() []hubproto.ProfileSummary {
@@ -428,6 +555,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				n.Arch = authReq.Arch
 				n.InitSystem = authReq.InitSystem
 				n.OTAReady = authReq.OTAReady
+				n.Capabilities = dedupStrings(authReq.Capabilities)
+				if authReq.LastRegionPolicyVersion > 0 {
+					n.RegionPolicyVersion = authReq.LastRegionPolicyVersion
+				}
 			})
 		}
 		if err != nil {
@@ -465,6 +596,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			n.Arch = authReq.Arch
 			n.InitSystem = authReq.InitSystem
 			n.OTAReady = authReq.OTAReady
+			n.Capabilities = dedupStrings(authReq.Capabilities)
+			if authReq.LastRegionPolicyVersion > 0 {
+				n.RegionPolicyVersion = authReq.LastRegionPolicyVersion
+			}
 			if n.UpdateStage == "restarting" && n.UpdateTargetVersion != "" && normalizeVer(authReq.Version) == normalizeVer(n.UpdateTargetVersion) {
 				n.UpdateStage = "success"
 				n.UpdateMessage = "已成功升级至 " + authReq.Version
@@ -495,9 +630,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 		done:   make(chan struct{}),
 	}
 	h.register(client)
+	h.srv.ota.OnNodeConnected(node.NodeID, node.Version)
+	h.srv.notifyAdminState()
 	defer func() {
 		h.unregister(client)
 		client.close()
+		h.srv.notifyAdminState()
 	}()
 
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
@@ -512,13 +650,14 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	okPayload := hubproto.AuthOKPayload{
 		NodeToken: node.Token,
 		NodeInfo: hubproto.NodeInfo{
-			NodeID:         node.NodeID,
-			DeviceName:     node.DeviceName,
-			Region:         node.Region,
-			Enabled:        node.Enabled,
-			AllowUpload:    node.AllowUpload,
-			AllowDownload:  node.AllowDownload,
-			AllowIPSources: node.AllowIPSources,
+			NodeID:            node.NodeID,
+			DeviceName:        node.DeviceName,
+			Region:            node.Region,
+			Enabled:           node.Enabled,
+			AllowUpload:       node.AllowUpload,
+			AllowDownload:     node.AllowDownload,
+			AllowIPSources:    node.AllowIPSources,
+			AllowRegionConfig: node.RegionConfigAllowed(),
 		},
 		ConflictPolicy: h.store.getAuth().ConflictPolicy,
 		ServerTime:     time.Now().UTC(),
@@ -532,6 +671,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	if node.AllowDownload && node.Region.IsSet() {
 		lists := h.store.exportRegionLists(node.Region.Key())
 		okPayload.RegionLists = &lists
+	}
+	// Push region unified node policy on connect if enabled & supported by node.
+	if node.RegionConfigAllowed() && node.Region.IsSet() && node.HasCapability(hubproto.CapRegionConfig) {
+		if rc := h.store.exportRegionConfig(node.Region.Key()); rc != nil && rc.Policy != nil && rc.Policy.Enabled {
+			okPayload.RegionConfig = rc
+		}
 	}
 	client.sendJSON(hubproto.TypeAuthOK, okPayload)
 
@@ -590,11 +735,17 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if updated.AllowDownload && updated.Region.IsSet() && updated.Region.Key() != oldRegionKey {
 				client.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(updated.Region.Key()))
 			}
+			if updated.RegionConfigAllowed() && updated.Region.IsSet() && updated.Region.Key() != oldRegionKey && updated.HasCapability(hubproto.CapRegionConfig) {
+				if rc := h.store.exportRegionConfig(updated.Region.Key()); rc != nil && rc.Policy != nil && rc.Policy.Enabled {
+					client.sendJSON(hubproto.TypeRegionConfigSync, rc)
+				}
+			}
 			if updated.AllowIPSources && len(updated.SubscribedProfiles) > 0 {
 				if items := h.loadProfileIPData(updated.SubscribedProfiles); len(items) > 0 {
 					client.sendJSON(hubproto.TypeIPSourcesData, hubproto.IPSourcesDataPayload{Sources: items})
 				}
 			}
+			h.srv.notifyAdminState()
 
 		case hubproto.TypeListsReport:
 			if !curNode.AllowUpload || !curNode.Region.IsSet() {
@@ -611,6 +762,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				} else if pushBack && curNode.AllowDownload {
 					client.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(regKey))
 				}
+				h.srv.notifyAdminState()
 			}
 
 		case hubproto.TypeIPSourcesRequest:
@@ -633,17 +785,32 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
+			h.srv.ota.HandleNodeStatus(curNode.NodeID, st)
+
+		case hubproto.TypeRegionConfigAck:
+			ack, err := hubproto.DecodePayload[hubproto.RegionConfigAckPayload](in)
+			if err != nil {
+				continue
+			}
 			_, _ = h.store.updateNode(curNode.NodeID, func(n *NodeRecord) {
-				if st.TaskID != "" {
-					n.UpdateTaskID = st.TaskID
+				if ack.Applied {
+					n.RegionPolicyVersion = ack.Version
+					n.RegionPolicyError = ""
+				} else {
+					n.RegionPolicyError = ack.Error
 				}
-				if st.TargetVersion != "" {
-					n.UpdateTargetVersion = st.TargetVersion
-				}
-				n.UpdateStage = st.Stage
-				n.UpdateMessage = st.Message
-				n.UpdateUpdatedAt = h.store.now()
 			})
+			if !ack.Applied {
+				h.srv.emitAdminAlert("warn", "节点 "+curNode.DeviceName+" 应用地区统一配置失败："+ack.Error)
+			}
+			h.srv.notifyAdminState()
+
+		case hubproto.TypeNodeRPCResponse:
+			resp, err := hubproto.DecodePayload[hubproto.NodeRPCResponsePayload](in)
+			if err != nil {
+				continue
+			}
+			h.deliverRPCResponse(resp)
 		}
 	}
 }

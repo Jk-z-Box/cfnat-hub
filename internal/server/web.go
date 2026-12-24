@@ -186,41 +186,76 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
   th{color:var(--muted);font-weight:600;background:#f8fafc;white-space:nowrap;}
   .small{font-size:12px;color:var(--muted);}
   details.group{border:1px solid var(--line);border-radius:10px;background:#fbfcfe;margin:10px 0;padding:12px;}
-  details.group>summary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;}
-  details.group>summary::-webkit-details-marker{display:none;}
-  details.group>summary .group-caret::before{content:"▸ ";color:var(--muted);}
-  details.group[open]>summary .group-caret::before{content:"▾ ";}
+  details.group>summary{cursor:pointer;font-weight:700;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;border-radius:6px;}
+  details.group>summary:focus-visible,details.sub-group>summary:focus-visible{outline:2px solid var(--primary);outline-offset:3px;}
+  details.group>summary::-webkit-details-marker,details.sub-group>summary::-webkit-details-marker{display:none;}
+  details.group>summary .group-caret::before,details.sub-group>summary .group-caret::before{content:"▸ ";color:var(--muted);}
+  details.group[open]>summary .group-caret::before,details.sub-group[open]>summary .group-caret::before{content:"▾ ";}
+  details.sub-group{border:1px solid #e2e8f0;border-radius:10px;background:#fff;padding:10px 12px;}
+  details.sub-group>summary{cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;border-radius:6px;}
+  .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start;}
+  .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start;}
+  .field{display:flex;flex-direction:column;gap:4px;min-width:0;}
+  .field label{margin:0;font-size:13px;font-weight:600;line-height:1.35;}
+  .field-top{display:flex;justify-content:space-between;align-items:center;gap:6px;min-height:18px;}
+  .mini-check{display:inline-flex!important;align-items:center;gap:4px;font-size:12px!important;font-weight:500!important;color:var(--muted);margin:0!important;cursor:pointer;white-space:nowrap;}
+  .field-hint{font-size:12px;color:var(--muted);line-height:1.4;}
+  .switch-card{background:#f8fafc;border:1px solid #e5ebf3;border-radius:9px;padding:10px 12px;display:flex;flex-direction:column;gap:4px;}
+  .form-block{border:1px solid #e5ebf3;border-radius:10px;background:#fff;padding:12px;margin-top:10px;}
+  .form-block-title{font-size:12px;font-weight:700;color:#475569;letter-spacing:.02em;margin:0 0 10px;padding-bottom:6px;border-bottom:1px solid #eef2f6;}
+  .is-disabled{opacity:.5;pointer-events:none;}
+  .readonly,.region-locked{background:#f1f5f9!important;color:#475569!important;cursor:not-allowed;}
+  .sched-inline{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;}
   .two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px;}
   .three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:12px;}
   @media (max-width:1100px){.three-col{grid-template-columns:1fr;}}
+  @media (max-width:760px){.grid-3,.grid-2{grid-template-columns:1fr;}}
   .ip-list{max-height:300px;overflow:auto;border:1px solid #e5ebf3;border-radius:8px;background:#fff;}
   .ip-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px;}
   .ip-item:last-child{border-bottom:0;}
   .qr-box{display:flex;flex-wrap:wrap;gap:16px;align-items:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-top:10px;}
-  .modal{width:min(860px,calc(100vw - 24px));border:0;padding:0;background:transparent;}
-  .modal::backdrop{background:rgba(15,23,42,.45);}
+  .modal{width:min(900px,calc(100vw - 24px));border:0;padding:0;background:transparent;}
+  .modal.modal-sm{width:min(520px,calc(100vw - 24px));}
+  .modal::backdrop{background:rgba(15,23,42,.48);}
+  .modal-shell{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-height:90vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(15,23,42,.18);}
+  .modal-form{display:flex;flex-direction:column;flex:1;min-height:0;}
+  .modal-head{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid #e5ebf3;flex-shrink:0;background:#fff;}
+  .modal-head h2{margin:0;font-size:17px;}
+  .modal-body{padding:14px 18px;overflow:auto;flex:1;min-height:0;background:#f8fafc;}
+  .modal-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid #e5ebf3;flex-shrink:0;background:#fff;}
+  .modal-subtabs{display:flex;gap:6px;padding:8px 18px;border-bottom:1px solid #e5ebf3;background:#fff;flex-shrink:0;}
+  .subtab{background:#eef2f6;color:#334155;padding:6px 12px;border-radius:7px;font-size:13px;font-weight:600;border:0;cursor:pointer;}
+  .subtab.active{background:var(--primary);color:#fff;}
+  .pbar{height:6px;background:#dbeafe;border-radius:99px;overflow:hidden;margin-top:6px;}
+  .pbar-fill{height:100%;background:var(--primary);transition:width .25s ease;}
+  #live-toasts{position:fixed;right:16px;bottom:16px;z-index:9999;display:flex;flex-direction:column;gap:8px;max-width:380px;}
+  .toast{padding:10px 14px;border-radius:10px;font-size:13px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid #e2e8f0;background:#fff;color:var(--text);}
+  .toast.ok{background:var(--ok-bg);border-color:#b9dfbc;color:#14532d;}
+  .toast.warn{background:var(--warn-bg);border-color:#fde68a;color:#92400e;}
+  .toast.error{background:var(--danger-bg);border-color:#fecaca;color:#991b1b;}
   .modal section{margin:0;max-height:88vh;overflow:auto;}
-  .modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;}
   @media (max-width:900px){.profile-row,.two-col{grid-template-columns:1fr;}.row-actions{justify-content:flex-start;}}
 </style>
 </head>
 <body>
+<div id="live-toasts"></div>
 <main>
   <div class="topbar">
-    <h1>cfnat-hub 管理面板 <span class="ver">` + esc(s.version) + `</span>` + condStr(func() bool { h, _ := s.ota.HasServerUpdate(); return h }(), func() string { _, l := s.ota.HasServerUpdate(); return ` <a class="badge warn" href="/?tab=settings" style="text-decoration:none;">发现新版本 ` + esc(l) + `</a>` }(), "") + `</h1>
-    <div style="display:flex;gap:8px;align-items:center;">
+    <h1>cfnat-hub 管理面板 <span class="ver">` + esc(s.version) + `</span>` + condStr(func() bool { h, _ := s.ota.HasServerUpdate(); return h }(), func() string { _, l := s.ota.HasServerUpdate(); return ` <a class="badge warn" href="/switch_tab?tab=settings" style="text-decoration:none;">发现新版本 ` + esc(l) + `</a>` }(), "") + `</h1>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <span id="ws-live-pill" class="badge warn">○ 连接中</span>
       <span class="small">WS 接口：<code>` + esc(hubproto.DefaultWSPath) + `</code></span>
       <a class="btn ghost sm" href="/logout">退出登录</a>
     </div>
   </div>
   <nav class="tabs">
-    <a href="/?tab=overview" class="` + tabClass(activeTab, "overview") + `">总览</a>
-    <a href="/?tab=profiles" class="` + tabClass(activeTab, "profiles") + `">Shodan 配置 (` + esc(len(profileNames)) + `)</a>
-    <a href="/?tab=nodes" class="` + tabClass(activeTab, "nodes") + `">节点管理 (` + esc(onlineCount) + `/` + esc(len(nodes)) + `)</a>
-    <a href="/?tab=lists" class="` + tabClass(activeTab, "lists") + `">三表名单 (` + esc(blTotal+ftTotal+exTotal) + `)</a>
-    <a href="/?tab=auth" class="` + tabClass(activeTab, "auth") + `">对接口令</a>
-    <a href="/?tab=backup" class="` + tabClass(activeTab, "backup") + `">备份恢复</a>
-    <a href="/?tab=settings" class="` + tabClass(activeTab, "settings") + `">面板设置</a>
+    <a href="/switch_tab?tab=overview" class="` + tabClass(activeTab, "overview") + `">总览</a>
+    <a href="/switch_tab?tab=profiles" class="` + tabClass(activeTab, "profiles") + `">Shodan 配置 (<span id="nav-cnt-profiles">` + esc(len(profileNames)) + `</span>)</a>
+    <a href="/switch_tab?tab=nodes" class="` + tabClass(activeTab, "nodes") + `">节点管理 (<span id="nav-cnt-nodes">` + esc(onlineCount) + `/` + esc(len(nodes)) + `</span>)</a>
+    <a href="/switch_tab?tab=lists" class="` + tabClass(activeTab, "lists") + `">三表名单 (<span id="nav-cnt-lists">` + esc(blTotal+ftTotal+exTotal) + `</span>)</a>
+    <a href="/switch_tab?tab=auth" class="` + tabClass(activeTab, "auth") + `">对接口令</a>
+    <a href="/switch_tab?tab=backup" class="` + tabClass(activeTab, "backup") + `">备份恢复</a>
+    <a href="/switch_tab?tab=settings" class="` + tabClass(activeTab, "settings") + `">面板设置</a>
   </nav>`)
 
 	if flash != "" {
@@ -244,23 +279,9 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
 		s.writeOverviewTab(&b, status, len(profileNames), sharedCount, ipSum, onlineCount, len(nodes), regionGroups, blTotal, ftTotal, exTotal, auth)
 	}
 
-	b.WriteString(`</main>
-<script>
-document.querySelectorAll('[data-copy]').forEach(btn => {
-  btn.addEventListener('click', async () => {
-    let val = btn.dataset.copy;
-    if (btn.dataset.abs === '1') val = new URL(val, window.location.origin).href;
-    try {
-      await navigator.clipboard.writeText(val);
-      const old = btn.textContent;
-      btn.textContent = '已复制';
-      setTimeout(() => btn.textContent = old, 1200);
-    } catch {
-      window.prompt('请手动复制', val);
-    }
-  });
-});
-</script>
+	b.WriteString(`</main>`)
+	writeAdminClientJS(&b)
+	b.WriteString(`
 </body>
 </html>`)
 
@@ -279,14 +300,12 @@ func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, shar
 	b.WriteString(`<section>
   <h2>系统运行总览</h2>
   <div class="grid">
-    <div class="card"><div class="k">Shodan 抓取状态</div><div class="v">` + esc(stateLabel(st.State)) + `</div><div class="s">最近成功：` + esc(orDash(st.LastSuccessAt)) + `</div></div>
-    <div class="card"><div class="k">Shodan 配置 / 共享</div><div class="v">` + esc(profCount) + ` / ` + esc(sharedCount) + `</div><div class="s">总 IP 数：` + esc(ipSum) + `</div></div>
-    <div class="card"><div class="k">在线节点 / 已对接</div><div class="v">` + esc(onlineCount) + ` / ` + esc(totalNodes) + `</div><div class="s">WebSocket 实时长连接</div></div>
-    <div class="card"><div class="k">已聚合地区</div><div class="v">` + esc(regionGroups) + `</div><div class="s">黑 ` + esc(blTotal) + ` · 不免测 ` + esc(ftTotal) + ` · 免测 ` + esc(exTotal) + `</div></div>
-  </div>`)
-	if st.LastError != "" {
-		b.WriteString(`<h3>最近 Shodan 错误</h3><pre>` + esc(st.LastError) + `</pre>`)
-	}
+    <div class="card"><div class="k">Shodan 抓取状态</div><div class="v" id="ov-fetch-state">` + esc(stateLabel(st.State)) + `</div><div class="s" id="ov-fetch-last">最近成功：` + esc(orDash(st.LastSuccessAt)) + `</div></div>
+    <div class="card"><div class="k">Shodan 配置 / 共享</div><div class="v" id="ov-prof-cnt">` + esc(profCount) + ` / ` + esc(sharedCount) + `</div><div class="s" id="ov-ip-sum">总 IP 数：` + esc(ipSum) + `</div></div>
+    <div class="card"><div class="k">在线节点 / 已对接</div><div class="v" id="ov-node-cnt">` + esc(onlineCount) + ` / ` + esc(totalNodes) + `</div><div class="s">WebSocket 实时长连接</div></div>
+    <div class="card"><div class="k">已聚合地区</div><div class="v" id="ov-region-cnt">` + esc(regionGroups) + `</div><div class="s" id="ov-lists-sub">黑 ` + esc(blTotal) + ` · 不免测 ` + esc(ftTotal) + ` · 免测 ` + esc(exTotal) + `</div></div>
+  </div>
+  <div id="ov-fetch-err-wrap" style="` + condStr(st.LastError != "", "", "display:none;") + `"><h3>最近 Shodan 错误</h3><pre id="ov-fetch-err">` + esc(st.LastError) + `</pre></div>`)
 	authSummary := []string{}
 	if auth.FixedEnabled && auth.FixedPasscode != "" {
 		authSummary = append(authSummary, "固定口令")
@@ -312,7 +331,7 @@ func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, shar
 <section>
   <h2>节点协同与 CDN 接入提示</h2>
   <p class="small"><strong>当前已启用口令：</strong>` + esc(authText) + `</p>
-  <p class="small"><strong>同地区名单冲突策略：</strong>` + esc(conflictPolicyLabel(auth.ConflictPolicy)) + `（<a href="/?tab=lists">前往切换</a>）</p>
+  <p class="small"><strong>同地区名单冲突策略：</strong>` + esc(conflictPolicyLabel(auth.ConflictPolicy)) + `（<a href="/switch_tab?tab=lists">前往切换</a>）</p>
   <p class="small"><strong>端口直连模式：</strong>节点填写管理端 <code>IP/域名</code> + API 端口（当前 <code>` + esc(s.opts.Port) + `</code>）+ 口令。</p>
   <p class="small"><strong>CDN 回源模式：</strong>节点只需填写管理端域名（不含 https）+ 口令；若使用 Cloudflare CDN，请确保开启 WebSocket 支持，并通过 Origin Rules 或 Nginx 反代将 443 流量回源至本机端口。</p>
   <p class="small"><strong>未设置地区节点策略：</strong>不收集该节点的黑名单/免测名单，也不向其下发地区名单，但仍允许获取已开启共享的 Shodan IP 源。</p>
@@ -321,21 +340,26 @@ func (s *Server) writeOverviewTab(b *strings.Builder, st Status, profCount, shar
 
 func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string) {
 	liveV := s.verifier.LiveStatus()
+	st := s.getStatus()
 	b.WriteString(`<section>
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
     <h2 style="margin:0;">Shodan 配置管理</h2>
     <button type="button" class="sec sm" onclick="document.getElementById('adhoc-verify-modal').showModal()">临时批量检测 CDN 能力</button>
-  </div>`)
+  </div>
+  <div id="live-fetch-banner" style="margin-bottom:10px;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:13px;color:#92400e;` + condStr(st.State == "running" || (st.State == "error" && st.LastError != ""), "", "display:none;") + `">` + condStr(st.State == "running", `<strong>Shodan 获取中：</strong>`+esc(st.ActiveProfile)+` · 正在请求 API...`, condStr(st.LastError != "", `<strong style="color:var(--danger);">Shodan 最近错误：</strong>`+esc(st.LastError), "")) + `</div>
+  <div id="live-verify-banner" style="margin-bottom:12px;padding:10px 12px;background:#eef4ff;border:1px solid #bfdbfe;border-radius:8px;font-size:13px;color:#1e3a8a;` + condStr(liveV.Running, "", "display:none;") + `">`)
 	if liveV.Running {
+		pct := 0
+		if liveV.Total > 0 {
+			pct = liveV.Checked * 100 / liveV.Total
+		}
 		qText := ""
 		if len(liveV.Queued) > 0 {
 			qText = " · 排队：" + strings.Join(liveV.Queued, ", ")
 		}
-		b.WriteString(`<div style="margin-bottom:12px;padding:10px 12px;background:#eef4ff;border:1px solid #bfdbfe;border-radius:8px;font-size:13px;color:#1e3a8a;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-    <span><strong>CDN 预清洗进行中：</strong>` + esc(liveV.Profile) + `（` + esc(liveV.Checked) + `/` + esc(liveV.Total) + `，合格 ` + esc(liveV.Passed) + `）` + esc(qText) + `</span>
-    <a class="btn ghost sm" href="/?tab=profiles">刷新进度</a>
-  </div>`)
+		b.WriteString(`<div><strong>CDN 预清洗进行中：</strong>` + esc(liveV.Profile) + `（` + esc(liveV.Checked) + `/` + esc(liveV.Total) + `，合格 ` + esc(liveV.Passed) + `，` + esc(pct) + `%）` + esc(qText) + `</div><div class="pbar"><div class="pbar-fill" style="width:` + esc(pct) + `%"></div></div>`)
 	}
+	b.WriteString(`</div>`)
 	b.WriteString(`<form method="post" action="/new_profile" style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
     <div style="flex:1;min-width:220px;"><label style="margin-top:0;">新增配置名</label><input name="profile_name" placeholder="例如: sg-aws-cloudflare" required></div>
     <button type="submit">新增配置</button>
@@ -389,7 +413,7 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 		if p.ReportedTotal != nil {
 			reported = *p.ReportedTotal
 		}
-		verifyLine := ""
+		verifyLine := `<div class="small" data-pm="verify" style="margin-top:3px;` + condStr(p.LastVerifyAt != "", "", "display:none;") + `">`
 		if p.LastVerifyAt != "" {
 			pct := 0
 			if p.LastVerifyRaw > 0 {
@@ -399,19 +423,18 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 			if p.LastVerifyTopColos != "" {
 				coloPart = " · " + p.LastVerifyTopColos
 			}
-			verifyLine = `<div class="small" style="margin-top:3px;"><strong>最近验证：</strong>原始 ` + esc(p.LastVerifyRaw) + ` → 合格 ` + esc(p.LastVerifyPassed) + ` (` + esc(pct) + `%) · 反代 ` + esc(p.LastVerifyProxyCount) + ` / 官方 ` + esc(p.LastVerifyOfficialCount) + esc(coloPart) + ` · ` + esc(p.LastVerifyAt) + `</div>`
+			verifyLine += `<strong>最近验证：</strong>原始 ` + esc(p.LastVerifyRaw) + ` → 合格 ` + esc(p.LastVerifyPassed) + ` (` + esc(pct) + `%) · 反代 ` + esc(p.LastVerifyProxyCount) + ` / 官方 ` + esc(p.LastVerifyOfficialCount) + esc(coloPart) + ` · ` + esc(p.LastVerifyAt)
 		}
-		if p.LastVerifyWarning != "" {
-			verifyLine += `<div class="small" style="color:var(--danger);margin-top:2px;">⚠ ` + esc(p.LastVerifyWarning) + `</div>`
-		}
+		verifyLine += `</div><div class="small" data-pm="warn" style="color:var(--danger);margin-top:2px;` + condStr(p.LastVerifyWarning != "", "", "display:none;") + `">` + condStr(p.LastVerifyWarning != "", "⚠ "+esc(p.LastVerifyWarning), "") + `</div>`
 		verifyPortVal := ""
 		if p.VerifyPort > 0 {
 			verifyPortVal = strconv.Itoa(p.VerifyPort)
 		}
-		b.WriteString(`<div class="profile-row">
+		l3Configured := strings.TrimSpace(p.VerifyL3Host) != ""
+		b.WriteString(`<div class="profile-row" data-profile-live="` + esc(name) + `">
   <div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + shareBadge + verifyBadge + `</div>
-    <div class="small" style="margin-top:4px;">最新：` + esc(orDash(p.LastSuccessAt)) + ` · IP：` + esc(p.UniqueIPsWritten) + ` · Shodan：` + esc(reported) + ` · 下载：` + esc(dlState) + `</div>
+    <div class="small" data-pm="meta" data-dl="` + esc(dlState) + `" style="margin-top:4px;">最新：` + esc(orDash(p.LastSuccessAt)) + ` · IP：` + esc(p.UniqueIPsWritten) + ` · Shodan：` + esc(reported) + ` · 下载：` + esc(dlState) + `</div>
     ` + verifyLine + `
     <pre>` + esc(orText(q, "未设置查询语法")) + `</pre>
     <div class="small">定时：` + esc(scheduleSummary(p)) + `</div>
@@ -427,69 +450,101 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
   </div>
 </div>`)
 
-		dialogs.WriteString(`<dialog id="edit-` + esc(slug) + `" class="modal"><section>
+		dialogs.WriteString(`<dialog id="edit-` + esc(slug) + `" class="modal profile-edit-modal"><div class="modal-shell">
   <div class="modal-head"><h2>编辑配置：` + esc(name) + `</h2><button type="button" class="ghost sm" onclick="document.getElementById('edit-` + esc(slug) + `').close()">关闭</button></div>
-  <form method="post" action="/save">
+  <form method="post" action="/save" class="modal-form">
     <input type="hidden" name="profile_name" value="` + esc(name) + `">
-    <label>Shodan API Key</label>
-    <input name="api_key" value="` + esc(p.APIKey) + `" placeholder="例如: gaEIX...">
-    <div class="grid">
-      <div><label>Port（端口）</label><input name="ports" value="` + esc(p.Ports) + `" placeholder="443 或 443,8443"></div>
-      <div><label>Country（国家代码）</label><input name="countries" value="` + esc(p.Countries) + `" placeholder="SG 或 SG,US,JP"></div>
-      <div><label>ASN</label><input name="asns" value="` + esc(p.ASNs) + `" placeholder="AS16509 或 16509,AS13335"></div>
-      <div><label>IP 获取数量</label><input name="fetch_count" type="number" min="1" max="10000" value="` + esc(p.FetchCount) + `"></div>
-    </div>
-    <label>Keyword（关键词，每行一个）</label>
-    <textarea name="keywords">` + esc(p.Keywords) + `</textarea>
-    <label>Extra filters（额外 Shodan 过滤语法）</label>
-    <textarea name="extra_filters">` + esc(p.ExtraFilters) + `</textarea>
-    <label>Raw query（覆盖上方全部字段）</label>
-    <textarea name="raw_query">` + esc(p.RawQuery) + `</textarea>
-    <label class="checkline"><input type="checkbox" name="node_share_enabled" value="1"` + checked(p.NodeShareEnabled) + `> 是否被节点端获取（开启后已对接节点可在 IP 源中多选获取此配置）</label>
-    <label class="checkline"><input type="checkbox" name="download_enabled" value="1"` + checked(p.DownloadEnabled) + `> 开启公开 HTTP 下载链接</label>
-    <label class="checkline"><input type="checkbox" name="schedule_enabled" value="1"` + checked(p.ScheduleEnabled) + `> 开启定时获取</label>
-    <div class="grid">
-      <div><label>频率</label><select name="schedule_frequency">` +
-			opt("daily", "每日", p.ScheduleFrequency) +
-			opt("weekly", "每周", p.ScheduleFrequency) +
-			opt("monthly", "每月", p.ScheduleFrequency) + `</select></div>
-      <div><label>时间</label><input name="schedule_time" type="time" value="` + esc(p.ScheduleTime) + `"></div>
-      <div><label>每周</label><select name="schedule_weekday">` +
-			weekdayOpts(p.ScheduleWeekday) + `</select></div>
-      <div><label>每月日期</label><input name="schedule_monthday" type="number" min="1" max="31" value="` + esc(p.ScheduleMonthday) + `"></div>
-    </div>
-    <details class="group" style="margin-top:14px;">
-      <summary><span><span class="group-caret"></span>CDN 节点能力预清洗（方式 A：按目标端口对齐）</span><span class="badge ` + condStr(p.VerifyEnabled, "on", "") + `">` + condStr(p.VerifyEnabled, "已启用", "未启用") + `</span></summary>
-      <label class="checkline"><input type="checkbox" name="verify_enabled" value="1"` + checked(p.VerifyEnabled) + `> 拉取 Shodan 后自动验证 CDN 能力（仅分发通过验证的 IP）</label>
-      <div class="grid">
-        <div><label>验证端口（留空自动取 Port 首项，当前默认 ` + esc(effPort) + `）</label><input name="verify_port" type="number" min="1" max="65535" value="` + esc(verifyPortVal) + `" placeholder="` + esc(effPort) + `"></div>
-        <div><label>并发数（1-50）</label><input name="verify_concurrency" type="number" min="1" max="50" value="` + esc(p.VerifyConcurrency) + `"></div>
-        <div><label>单 IP 超时（秒，1-15）</label><input name="verify_timeout_sec" type="number" min="1" max="15" value="` + esc(p.VerifyTimeoutSec) + `"></div>
-        <div><label>身份过滤（L4）</label><select name="verify_identity_filter">` +
+    <div class="modal-body">
+      <div class="form-block" style="margin-top:0;">
+        <div class="form-block-title">Shodan 查询条件</div>
+        <div class="field"><label>Shodan API Key</label><input name="api_key" value="` + esc(p.APIKey) + `" placeholder="例如: gaEIX..."></div>
+        <div class="grid-2" style="margin-top:10px;">
+          <div class="field"><label>Port（端口）</label><input name="ports" value="` + esc(p.Ports) + `" placeholder="443 或 443,8443"></div>
+          <div class="field"><label>Country（国家代码）</label><input name="countries" value="` + esc(p.Countries) + `" placeholder="SG 或 SG,US,JP"></div>
+          <div class="field"><label>ASN</label><input name="asns" value="` + esc(p.ASNs) + `" placeholder="AS16509 或 16509,AS13335"></div>
+          <div class="field"><label>IP 获取数量</label><input name="fetch_count" type="number" min="1" max="10000" value="` + esc(p.FetchCount) + `"></div>
+        </div>
+        <div class="grid-2" style="margin-top:10px;">
+          <div class="field"><label>Keyword（关键词，每行一个）</label><textarea name="keywords">` + esc(p.Keywords) + `</textarea></div>
+          <div class="field"><label>Extra filters（额外过滤语法）</label><textarea name="extra_filters">` + esc(p.ExtraFilters) + `</textarea></div>
+        </div>
+        <div class="field" style="margin-top:10px;"><label>Raw query（完整语法）</label><textarea name="raw_query" style="min-height:54px;">` + esc(p.RawQuery) + `</textarea><div class="field-hint">填写后会覆盖上方的端口 / 国家 / ASN / 关键词条件。</div></div>
+      </div>
+
+      <div class="form-block">
+        <div class="form-block-title">分发开关与定时获取</div>
+        <div class="grid-2">
+          <div class="switch-card"><label class="checkline" style="margin:0;"><input type="checkbox" name="node_share_enabled" value="1"` + checked(p.NodeShareEnabled) + `> 是否被节点端获取</label><div class="field-hint">开启后已对接节点可在 IP 源中多选拉取</div></div>
+          <div class="switch-card"><label class="checkline" style="margin:0;"><input type="checkbox" name="download_enabled" value="1"` + checked(p.DownloadEnabled) + `> 开启公开 HTTP 下载链接</label><div class="field-hint">同时控制已清洗链接与原始 _raw 链接</div></div>
+        </div>
+        <div class="switch-card" style="margin-top:10px;">
+          <label class="checkline" style="margin:0;"><input type="checkbox" name="schedule_enabled" value="1"` + checked(p.ScheduleEnabled) + `> 开启定时获取 Shodan 数据</label>
+          <div class="grid-3 sched-body" style="margin-top:8px;">
+            <div class="field"><label>频率</label><select name="schedule_frequency">` + opt("daily", "每日", p.ScheduleFrequency) + opt("weekly", "每周", p.ScheduleFrequency) + opt("monthly", "每月", p.ScheduleFrequency) + `</select></div>
+            <div class="field"><label>时间</label><input name="schedule_time" type="time" value="` + esc(p.ScheduleTime) + `"></div>
+            <div class="field"><label>每周 / 每月日期</label><div style="display:flex;gap:6px;"><select name="schedule_weekday">` + weekdayOpts(p.ScheduleWeekday) + `</select><input name="schedule_monthday" type="number" min="1" max="31" value="` + esc(p.ScheduleMonthday) + `" style="width:76px;" placeholder="日"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <details class="group" style="margin-top:10px;background:#fff;"` + condStr(p.VerifyEnabled, " open", "") + `>
+        <summary><span><span class="group-caret"></span>CDN 节点能力预清洗</span><span class="badge ` + condStr(p.VerifyEnabled, "on", "") + `">` + condStr(p.VerifyEnabled, "已启用", "未启用") + `</span></summary>
+        <div class="switch-card" style="margin-top:10px;">
+          <label class="checkline" style="margin:0;"><input type="checkbox" name="verify_enabled" value="1"` + checked(p.VerifyEnabled) + `> 拉取 Shodan 后自动验证 CDN 能力</label>
+          <div class="field-hint">仅分发通过验证的可用 IP；原始结果始终保留在 _raw 文件中。</div>
+        </div>
+        <div class="verify-body">
+          <div class="form-block">
+            <div class="form-block-title">基础探测参数</div>
+            <div class="grid-3">
+              <div class="field"><label>验证端口</label><input name="verify_port" type="number" min="1" max="65535" value="` + esc(verifyPortVal) + `" placeholder="` + esc(effPort) + `"><div class="field-hint">留空取 Port 首项（当前 ` + esc(effPort) + `）</div></div>
+              <div class="field"><label>并发数</label><input name="verify_concurrency" type="number" min="1" max="50" value="` + esc(p.VerifyConcurrency) + `"><div class="field-hint">范围 1–50</div></div>
+              <div class="field"><label>单 IP 超时（秒）</label><input name="verify_timeout_sec" type="number" min="1" max="15" value="` + esc(p.VerifyTimeoutSec) + `"><div class="field-hint">范围 1–15 秒</div></div>
+            </div>
+          </div>
+
+          <div class="form-block">
+            <div class="form-block-title">校验规则与节点过滤（L2 + L4）</div>
+            <div class="switch-card">
+              <label class="checkline" style="margin:0;"><input type="checkbox" name="verify_l2_sni" value="1"` + checked(p.VerifyL2SNI) + `> 启用 L2 双域名 SNI 透传校验（筛除只能访问单站的假反代）</label>
+              <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input name="verify_l2_host" value="` + esc(p.VerifyL2Host) + `" placeholder="speed.cloudflare.com"></div>
+            </div>
+            <div class="grid-2" style="margin-top:10px;">
+              <div class="field"><label>身份过滤（L4）</label><select name="verify_identity_filter">` +
 			opt("all", "全部保留（官方 + 第三方反代）", p.VerifyIdentityFilter) +
 			opt("proxy_only", "仅保留第三方反代（ProxyIP）", p.VerifyIdentityFilter) +
-			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select></div>
-      </div>
-      <label class="checkline"><input type="checkbox" name="verify_l2_sni" value="1"` + checked(p.VerifyL2SNI) + `> 启用 L2 双域名 SNI 透传校验（筛除单站反代）</label>
-      <div class="grid">
-        <div><label>L2 第二验证域名</label><input name="verify_l2_host" value="` + esc(p.VerifyL2Host) + `" placeholder="speed.cloudflare.com"></div>
-        <div><label>L4 Colo 机房白名单（仅作用于第三方反代，逗号分隔）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="例如: HKG,SIN,NRT"></div>
-      </div>
-      <p class="hint">注：管理端在海外，官方 Anycast IP 的 Colo 无法代表国内节点落地机房，因此 Colo 过滤仅对第三方反代 IP 生效。</p>
-      <div class="grid">
-        <div><label>L3 自定义业务域名（可选，不含 https）</label><input name="verify_l3_host" value="` + esc(p.VerifyL3Host) + `" placeholder="例如: ws.example.com"></div>
-        <div><label>L3 探测路径</label><input name="verify_l3_path" value="` + esc(p.VerifyL3Path) + `" placeholder="/"></div>
-        <div><label>L3 预期状态码（逗号分隔）</label><input name="verify_l3_expect_status" value="` + esc(p.VerifyL3ExpectStatus) + `" placeholder="WS 默认 101，普通 HTTP 默认 200"></div>
-      </div>
-      <label class="checkline"><input type="checkbox" name="verify_l3_websocket" value="1"` + checked(p.VerifyL3WebSocket) + `> L3 发送 WebSocket 握手请求（Upgrade: websocket）</label>
-      <div class="grid">
-        <div><label class="checkline" style="margin-top:26px;"><input type="checkbox" name="verify_schedule_enabled" value="1"` + checked(p.VerifyScheduleEnabled) + `> 开启独立定时复验（不消耗 Shodan 额度）</label></div>
-        <div><label>复验间隔（小时，1-720）</label><input name="verify_schedule_interval_hours" type="number" min="1" max="720" value="` + esc(p.VerifyScheduleIntervalHours) + `"></div>
-      </div>
-    </details>
-    <div class="actions"><button type="submit">保存配置</button></div>
+			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select><div class="field-hint">区分官方段与第三方 ProxyIP</div></div>
+              <div class="field"><label>Colo 机房白名单（L4，可选）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="例如: HKG,SIN,NRT"><div class="field-hint">仅对第三方反代生效，逗号分隔</div></div>
+            </div>
+          </div>
+
+          <div class="form-block">
+            <div class="form-block-title">定时复验（不消耗 Shodan 额度）</div>
+            <div class="sched-inline">
+              <label class="checkline" style="margin:0;"><input type="checkbox" name="verify_schedule_enabled" value="1"` + checked(p.VerifyScheduleEnabled) + `> 开启独立定时复验</label>
+              <div style="display:flex;align-items:center;gap:8px;"><span class="small">复验间隔</span><input name="verify_schedule_interval_hours" type="number" min="1" max="720" value="` + esc(p.VerifyScheduleIntervalHours) + `" style="width:92px;"><span class="small">小时（1–720）</span></div>
+            </div>
+          </div>
+
+          <details class="sub-group" style="margin-top:10px;"` + condStr(l3Configured, " open", "") + `>
+            <summary><span><span class="group-caret"></span>高级选项：L3 自定义业务域名探测（可选 · 慎用）</span><span class="badge ` + condStr(l3Configured, "warn", "") + `">` + condStr(l3Configured, "已配置", "未配置") + `</span></summary>
+            <div class="grid-3" style="margin-top:10px;">
+              <div class="field"><label>业务域名（不含 https）</label><input name="verify_l3_host" value="` + esc(p.VerifyL3Host) + `" placeholder="例如: probe.example.com"></div>
+              <div class="field"><label>探测路径</label><input name="verify_l3_path" value="` + esc(p.VerifyL3Path) + `" placeholder="/"></div>
+              <div class="field"><label>预期状态码</label><input name="verify_l3_expect_status" value="` + esc(p.VerifyL3ExpectStatus) + `" placeholder="WS 默认 101，HTTP 默认 200"></div>
+            </div>
+            <label class="checkline" style="margin-top:8px;"><input type="checkbox" name="verify_l3_websocket" value="1"` + checked(p.VerifyL3WebSocket) + `> 发送 WebSocket 握手请求（Upgrade: websocket）</label>
+            <div class="field-hint" style="color:var(--warn);">⚠ 风险提示：请勿填写日常代理主域名，高频用大量第三方反代 IP 扫描同一域名可能触发 Cloudflare Error 1034（Edge IP Restricted）风控。</div>
+          </details>
+        </div>
+      </details>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="ghost" onclick="document.getElementById('edit-` + esc(slug) + `').close()">取消</button>
+      <button type="submit">保存配置</button>
+    </div>
   </form>
-</section></dialog>`)
+</div></dialog>`)
 	}
 	b.WriteString(`</section>`)
 	b.WriteString(dialogs.String())
@@ -503,28 +558,50 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
   </div>
   <div class="table-wrap" style="max-height:420px;overflow:auto;"><table><thead><tr><th>IP:端口</th><th>结果</th><th>身份</th><th>Colo</th><th>延迟</th><th>L1/L2/L3</th><th>说明</th></tr></thead><tbody id="vd-tbody"></tbody></table></div>
 </section></dialog>
-<dialog id="adhoc-verify-modal" class="modal"><section>
+<dialog id="adhoc-verify-modal" class="modal"><div class="modal-shell">
   <div class="modal-head"><h2>临时批量检测 CDN 能力</h2><button type="button" class="ghost sm" onclick="document.getElementById('adhoc-verify-modal').close()">关闭</button></div>
-  <div class="grid">
-    <div style="grid-column:1/-1;"><label style="margin-top:0;">待检测 IP 列表（每行或逗号分隔，单次最多 200 个）</label><textarea id="ah-ips" style="min-height:90px;" placeholder="1.2.3.4&#10;5.6.7.8"></textarea></div>
-    <div><label>验证端口</label><input id="ah-port" type="number" min="1" max="65535" value="443"></div>
-    <div><label>并发数</label><input id="ah-conc" type="number" min="1" max="50" value="15"></div>
-    <div><label>超时（秒）</label><input id="ah-timeout" type="number" min="1" max="15" value="4"></div>
-    <div><label>身份过滤</label><select id="ah-id-filter"><option value="all">全部</option><option value="proxy_only">仅第三方反代</option><option value="official_only">仅官方 CF</option></select></div>
-    <div><label>L2 第二域名</label><input id="ah-l2-host" value="speed.cloudflare.com"></div>
-    <div><label>L4 Colo 白名单</label><input id="ah-colo" placeholder="HKG,SIN"></div>
-    <div><label>L3 自定义域名（可选）</label><input id="ah-l3-host" placeholder="ws.example.com"></div>
-    <div><label>L3 路径</label><input id="ah-l3-path" placeholder="/"></div>
-    <div><label>L3 预期状态码</label><input id="ah-l3-status" placeholder="WS 默认 101"></div>
+  <div class="modal-body">
+    <div class="form-block" style="margin-top:0;">
+      <div class="form-block-title">待检测 IP 列表</div>
+      <div class="field"><textarea id="ah-ips" style="min-height:90px;" placeholder="每行或逗号分隔，单次最多 200 个&#10;1.2.3.4&#10;5.6.7.8"></textarea></div>
+    </div>
+    <div class="form-block">
+      <div class="form-block-title">基础探测参数</div>
+      <div class="grid-3">
+        <div class="field"><label>验证端口</label><input id="ah-port" type="number" min="1" max="65535" value="443"></div>
+        <div class="field"><label>并发数</label><input id="ah-conc" type="number" min="1" max="50" value="15"><div class="field-hint">范围 1–50</div></div>
+        <div class="field"><label>单 IP 超时（秒）</label><input id="ah-timeout" type="number" min="1" max="15" value="4"><div class="field-hint">范围 1–15 秒</div></div>
+      </div>
+    </div>
+    <div class="form-block">
+      <div class="form-block-title">校验规则与节点过滤（L2 + L4）</div>
+      <div class="switch-card">
+        <label class="checkline" style="margin:0;"><input type="checkbox" id="ah-l2" checked> 启用 L2 双域名 SNI 透传校验</label>
+        <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input id="ah-l2-host" value="speed.cloudflare.com"></div>
+      </div>
+      <div class="grid-2" style="margin-top:10px;">
+        <div class="field"><label>身份过滤（L4）</label><select id="ah-id-filter"><option value="all">全部保留</option><option value="proxy_only">仅第三方反代</option><option value="official_only">仅官方 CF</option></select></div>
+        <div class="field"><label>Colo 机房白名单（L4，可选）</label><input id="ah-colo" placeholder="例如: HKG,SIN"><div class="field-hint">仅对第三方反代生效</div></div>
+      </div>
+    </div>
+    <details class="sub-group" style="margin-top:10px;">
+      <summary><span><span class="group-caret"></span>高级选项：L3 自定义业务域名探测（可选 · 慎用）</span><span class="badge">默认关闭</span></summary>
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="field"><label>业务域名（不含 https）</label><input id="ah-l3-host" placeholder="probe.example.com"></div>
+        <div class="field"><label>探测路径</label><input id="ah-l3-path" placeholder="/"></div>
+        <div class="field"><label>预期状态码</label><input id="ah-l3-status" placeholder="WS 默认 101"></div>
+      </div>
+      <label class="checkline" style="margin-top:8px;"><input type="checkbox" id="ah-ws"> 发送 WebSocket 握手请求（Upgrade: websocket）</label>
+    </details>
+    <div id="ah-summary" class="small" style="margin:10px 0;"></div>
+    <div class="table-wrap" style="max-height:300px;overflow:auto;"><table><thead><tr><th>IP:端口</th><th>结果</th><th>身份</th><th>Colo</th><th>延迟</th><th>L1/L2/L3</th><th>说明</th></tr></thead><tbody id="ah-tbody"></tbody></table></div>
   </div>
-  <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;">
-    <label class="checkline"><input type="checkbox" id="ah-l2" checked> 启用 L2 双域名 SNI</label>
-    <label class="checkline"><input type="checkbox" id="ah-ws"> L3 发送 WebSocket 握手</label>
+  <div class="modal-foot">
+    <button type="button" class="ghost" onclick="document.getElementById('adhoc-verify-modal').close()">关闭</button>
+    <button type="button" class="sec" id="ah-copy-btn" disabled>复制合格 IP</button>
+    <button type="button" id="ah-run-btn" onclick="runAdHocVerify()">开始检测</button>
   </div>
-  <div class="actions"><button type="button" id="ah-run-btn" onclick="runAdHocVerify()">开始检测</button><button type="button" class="sec" id="ah-copy-btn" disabled>复制合格 IP</button></div>
-  <div id="ah-summary" class="small" style="margin:10px 0;"></div>
-  <div class="table-wrap" style="max-height:360px;overflow:auto;"><table><thead><tr><th>IP:端口</th><th>结果</th><th>身份</th><th>Colo</th><th>延迟</th><th>L1/L2/L3</th><th>说明</th></tr></thead><tbody id="ah-tbody"></tbody></table></div>
-</section></dialog>
+</div></dialog>
 <script>
 function _fmtId(id){return id==='official_cf'?'官方 CF':'第三方反代';}
 function _renderVerifyRows(tbody, results){
@@ -685,12 +762,16 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
         <label style="margin-top:0;">选择自定义包标签</label>
         <select name="custom_tag">` + customOpts.String() + `</select>
       </div>
+      <div>
+        <label style="margin-top:0;">失败自动重试次数（0–5）</label>
+        <input name="max_retries" type="number" min="0" max="5" value="2">
+      </div>
     </div>
     <div class="actions" style="justify-content:space-between;">
       <label class="checkline" style="margin:0;"><input type="checkbox" name="force" value="1"> 强制重新下发（即使节点已是同版本）</label>
       <button type="submit" onclick="return confirm('确认向全部符合条件的在线节点批量下发更新？');">批量更新全部落后在线节点</button>
     </div>
-    <p class="hint">默认「经管理端中转缓存分发」会在本管理端拉取并校验一次 GitHub Release 后缓存在本地，再通过本面板端口/CDN 高速分发给内网节点，解决国内直连 GitHub 超时问题。并发限制最多 3 台同时下载。</p>
+    <p class="hint">默认「经管理端中转缓存分发」。偶发下载超时/校验失败/重连仍为旧版本将按 15s→30s→60s 自动重试；若节点已触发自动回滚或未装更新器，将立即停止重试并告警。并发限制最多 3 台同时下载。</p>
   </form>
   <script>
   function toggleOTASource(){
@@ -753,12 +834,6 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
       <th>状态</th><th>设备名称 / 版本 / ID</th><th>地区 / 运营商</th><th>连接方式 / IP</th><th>权限开关</th><th>订阅配置 / 贡献</th><th>最近在线</th><th>操作</th>
     </tr>`)
 	for _, n := range nodes {
-		statusBadge := `<span class="badge">离线</span>`
-		if !n.Enabled {
-			statusBadge = `<span class="badge off">已禁用</span>`
-		} else if online[n.NodeID] {
-			statusBadge = `<span class="badge on">在线</span>`
-		}
 		regLabel := n.Region.DisplayLabel()
 		if !n.Region.IsSet() {
 			regLabel = `<span class="badge warn">未设置地区（不协同名单）</span>`
@@ -799,7 +874,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if !n.OTAReady {
 			verBadges += ` <span class="badge">未装更新器</span>`
 		}
-		otaProgress := ""
+		otaProgress := `<div class="small" data-nm="ota" style="margin-top:4px;` + condStr(n.UpdateStage != "", "", "display:none;") + `">`
 		if n.UpdateStage != "" {
 			cls := "badge warn"
 			switch n.UpdateStage {
@@ -808,31 +883,49 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			case "failed":
 				cls = "badge off"
 			}
-			otaProgress = `<div class="small" style="margin-top:4px;"><span class="` + cls + `">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + `</span> ` + esc(n.UpdateMessage) + `</div>`
+			retryTag := ""
+			if n.UpdateRetryAttempt > 0 && n.UpdateRetryMax > 0 {
+				retryTag = fmt.Sprintf(" · 重试 %d/%d", n.UpdateRetryAttempt, n.UpdateRetryMax)
+			}
+			otaProgress += `<span class="` + cls + `">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + esc(retryTag) + `</span> ` + esc(n.UpdateMessage)
+		}
+		otaProgress += `</div>`
+		rpLine := `<div class="small" data-nm="rp" style="margin-top:2px;` + condStr(n.RegionPolicyError != "" || n.RegionPolicyVersion > 0, "", "display:none;") + condStr(n.RegionPolicyError != "", "color:var(--danger);", "") + `">` + condStr(n.RegionPolicyError != "", "地区策略失败："+esc(n.RegionPolicyError), condStr(n.RegionPolicyVersion > 0, "地区策略 v"+esc(n.RegionPolicyVersion), "")) + `</div>`
+		showCancelRetry := n.UpdateRetryState == "waiting_retry" || n.UpdateRetryState == "waiting_online"
+		cancelRetryBtn := `<form method="post" action="/hub/ota/cancel_retry" data-nm="cancel-retry" class="inline-form" style="` + condStr(showCancelRetry, "", "display:none;") + `"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">取消重试</button></form>`
+		remoteBtn := ""
+		if online[n.NodeID] && n.Enabled {
+			if n.HasCapability(hubproto.CapRemoteConfig) {
+				remoteBtn = `<button type="button" class="sec sm" onclick="openRemoteNodeModal('` + esc(n.NodeID) + `','` + esc(n.DeviceName) + `')">远程配置</button>`
+			} else {
+				remoteBtn = `<button type="button" class="ghost sm" disabled title="请先升级节点至 v1.5.0">远程配置(需v1.5+)</button>`
+			}
 		}
 		updateBtn := ""
 		if online[n.NodeID] && n.Enabled && n.OTAReady {
-			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" onsubmit="return confirm('确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><button class="sm" type="submit">更新</button></form>`
+			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" onsubmit="return confirm('确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><input type="hidden" name="max_retries" value="2"><button class="sm" type="submit">更新</button></form>`
 		}
-		b.WriteString(`<tr>
-      <td>` + statusBadge + `</td>
-      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + esc(speedCfgText) + `</div>` + otaProgress + `</td>
+		b.WriteString(`<tr data-node-live="` + esc(n.NodeID) + `">
+      <td><span data-nm="status" class="` + condStr(!n.Enabled, "badge off", condStr(online[n.NodeID], "badge on", "badge")) + `">` + condStr(!n.Enabled, "已禁用", condStr(online[n.NodeID], "在线", "离线")) + `</span></td>
+      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + esc(speedCfgText) + `</div>` + otaProgress + rpLine + `</td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +
 			toggleBtn(n.NodeID, "enabled", "启用", n.Enabled) +
 			toggleBtn(n.NodeID, "allow_upload", "上报", n.AllowUpload) +
 			toggleBtn(n.NodeID, "allow_download", "下发", n.AllowDownload) +
-			toggleBtn(n.NodeID, "allow_ip_sources", "IP源", n.AllowIPSources) + `</div></td>
+			toggleBtn(n.NodeID, "allow_ip_sources", "IP源", n.AllowIPSources) +
+			toggleBtn(n.NodeID, "allow_region_config", "地区策略", n.RegionConfigAllowed()) + `</div></td>
       <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 观察 ` + esc(n.ContributedForceTest) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
-      <td class="small">` + esc(fmtTime(n.LastSeenAt)) + `</td>
-      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + updateBtn + `
+      <td class="small" data-nm="seen">` + esc(fmtTime(n.LastSeenAt)) + `</td>
+      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + cancelRetryBtn + `
         <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
         <form method="post" action="/hub/node/delete" class="inline-form" onsubmit="return confirm('确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
       </div></td>
     </tr>`)
 	}
 	b.WriteString(`</table></div></section>`)
+	writeRemoteNodeModal(b)
 }
 
 func otaStageLabel(stage string) string {
@@ -887,19 +980,21 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
       </div>
       <button type="submit">保存并广播</button>
     </form>
-    <form method="get" action="/" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+    <form method="post" action="/switch_tab" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
       <input type="hidden" name="tab" value="lists">
       <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:190px;"></div>
       <button class="sec" type="submit">搜索</button>
-      <a class="btn ghost" href="/?tab=lists">重置</a>
+      <a class="btn ghost" href="/switch_tab?tab=lists&q=&open=">重置</a>
       <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=true)">全部展开</button>
       <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=false)">全部折叠</button>
+      <button class="danger" type="button" onclick="openClearListsModal('all','','')">一键清除全部地区三表</button>
     </form>
   </div>
   <p class="hint">完整对齐原版 <code>cfnat-linux</code> 三表状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
 
 	if len(groups) == 0 {
 		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)
+		writeClearAllModal(b)
 		return
 	}
 	searchActive := strings.TrimSpace(search) != ""
@@ -912,10 +1007,10 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		if searchActive || (openRegion != "" && g.Key == openRegion) {
 			openAttr = " open"
 		}
-		b.WriteString(`<details class="group region-group"` + openAttr + `>
+		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `"` + openAttr + `>
   <summary>
-    <span><span class="group-caret"></span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · v` + esc(g.Version) + `)</span></span>
-    <span><span class="badge off">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + `</span>
+    <span><span class="group-caret"></span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
+    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" onclick="event.preventDefault();event.stopPropagation();openClearListsModal('region','` + esc(g.Key) + `','` + esc(g.Region.DisplayLabel()) + `')">一键清除本区三表</button></span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {
 			b.WriteString(`<div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;"><strong>多节点拉黑门槛待确认（未生效、暂不广播）：</strong> `)
@@ -928,9 +1023,12 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		writeListColumn(b, g.Key, listTypeBlacklist, "黑名单", g.Blacklist)
 		writeListColumn(b, g.Key, listTypeForceTest, "不免测（观察）", g.ForceTest)
 		writeListColumn(b, g.Key, listTypeExempt, "免测名单", g.Exempt)
-		b.WriteString(`</div></details>`)
+		b.WriteString(`</div>`)
+		writeRegionPolicyPanel(b, g.Key, g.Policy)
+		b.WriteString(`</details>`)
 	}
 	b.WriteString(`</section>`)
+	writeClearAllModal(b)
 }
 
 func writeListColumn(b *strings.Builder, regionKey, listType, title string, items []*RegionIPEntry) {

@@ -1,0 +1,784 @@
+package server
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+)
+
+func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.RegionNodePolicy) {
+	en := p != nil && p.Enabled
+	ver := int64(0)
+	managedCount := 0
+	if p != nil {
+		ver = p.Version
+		managedCount = len(p.ManagedFieldNames())
+	}
+	badge := `<span class="badge">未启用</span>`
+	if en {
+		badge = `<span class="badge on">已启用 · v` + esc(ver) + ` · 托管 ` + esc(managedCount) + ` 项</span>`
+	}
+
+	intVal := func(ptr *int, def int) string {
+		if ptr != nil {
+			return fmt.Sprintf("%d", *ptr)
+		}
+		return fmt.Sprintf("%d", def)
+	}
+	floatVal := func(ptr *float64, def float64) string {
+		if ptr != nil {
+			return fmt.Sprintf("%g", *ptr)
+		}
+		return fmt.Sprintf("%g", def)
+	}
+	strVal := func(ptr *string, def string) string {
+		if ptr != nil {
+			return *ptr
+		}
+		return def
+	}
+	boolVal := func(ptr *bool, def bool) bool {
+		if ptr != nil {
+			return *ptr
+		}
+		return def
+	}
+	chk := func(on bool) string { return checked(on) }
+
+	mMaxLat := p != nil && p.MaxLatencyMS != nil
+	mCheckURL := p != nil && p.CheckURL != nil
+	mProbe := p != nil && p.ProbeMode != nil
+	mSpEn := p != nil && p.SpeedTestEnabled != nil
+	mSpMode := p != nil && p.SpeedMode != nil
+	mSpURL := p != nil && p.SpeedURL != nil
+	mSpTok := p != nil && (p.SpeedToken != nil || p.SpeedTokenSet)
+	mSpStr := p != nil && p.SpeedStreams != nil
+	mSpWarm := p != nil && p.SpeedWarmupMS != nil
+	mSpEarly := p != nil && p.SpeedEarlyStop != nil
+	mSpMin := p != nil && p.SpeedMinMBps != nil
+	mPPEn := p != nil && p.PostPoolEnabled != nil
+	mPPMin := p != nil && p.PostPoolMinMBps != nil
+	mAutoBL := p != nil && p.AutoBlacklist != nil
+	mFailThr := p != nil && p.BlacklistFailThreshold != nil
+	mFailWin := p != nil && p.BlacklistFailWindowHours != nil
+	mExEn := p != nil && p.ExemptEnabled != nil
+	mExLat := p != nil && p.ExemptMaxLatencyMS != nil
+	mBLRetEn := p != nil && p.BlacklistRetestEnabled != nil
+	mBLRetH := p != nil && p.BlacklistRetestIntervalHours != nil
+
+	var tokPh string
+	if p != nil && p.SpeedTokenSet {
+		tokPh = "已设置（留空保留原值）"
+	} else {
+		tokPh = "可选，匹配 Worker Secret"
+	}
+
+	b.WriteString(`<details class="sub-group" style="margin-top:12px;">
+  <summary><span><span class="group-caret"></span>统一节点配置（按项勾选托管 · 防止同地区多节点打乒乓）</span>` + badge + `</summary>
+  <form method="post" action="/hub/lists/region_config" class="rp-form" style="margin-top:10px;">
+    <input type="hidden" name="region_key" value="` + esc(regionKey) + `">
+    <div class="switch-card">
+      <label class="checkline" style="margin:0;"><input type="checkbox" name="policy_enabled" value="1"` + chk(en) + `> 启用本地区统一节点配置（仅对勾选「托管」的字段下发覆盖；未托管字段保留节点本地值）</label>
+      <div class="field-hint">不托管端口、Cloudflare DNS、总并发数和 IP 源，避免每台设备个性化配置冲突。节点可在「节点管理」中单独切换是否接受地区策略。</div>
+    </div>
+
+    <div class="form-block">
+      <div class="form-block-title">延迟与可用性探测</div>
+      <div class="grid-3">
+        <div class="field">
+          <div class="field-top"><label>最大延迟 (ms)</label><label class="mini-check"><input type="checkbox" name="m_max_latency_ms" value="1"` + chk(mMaxLat) + `>托管</label></div>
+          <input name="max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxLatencyMS }), 300)) + `">
+          <div class="field-hint">范围 20–10000 ms</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>探测模式</label><label class="mini-check"><input type="checkbox" name="m_probe_mode" value="1"` + chk(mProbe) + `>托管</label></div>
+          <select name="probe_mode">` + opt("http", "HTTP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")) + opt("tcp", "TCP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")) + `</select>
+          <div class="field-hint">影响扫描/健康/恢复探测</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>可用性检测 URL</label><label class="mini-check"><input type="checkbox" name="m_check_url" value="1"` + chk(mCheckURL) + `>托管</label></div>
+          <input name="check_url" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.CheckURL }), "https://cloudflare.com/cdn-cgi/trace")) + `" placeholder="https://cloudflare.com/cdn-cgi/trace">
+          <div class="field-hint">建议用官方公共地址</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-block">
+      <div class="form-block-title">下载测速引擎</div>
+      <div class="grid-3">
+        <div class="field">
+          <div class="field-top"><label>启用初筛下载测速</label><label class="mini-check"><input type="checkbox" name="m_speed_test_enabled" value="1"` + chk(mSpEn) + `>托管</label></div>
+          <select name="speed_test_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedTestEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedTestEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>测速模式</label><label class="mini-check"><input type="checkbox" name="m_speed_mode" value="1"` + chk(mSpMode) + `>托管</label></div>
+          <select name="speed_mode">` + opt("http", "HTTP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.SpeedMode }), "http")) + opt("ws", "WebSocket", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.SpeedMode }), "http")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>初筛最低速度 (MB/s)</label><label class="mini-check"><input type="checkbox" name="m_speed_min_mbps" value="1"` + chk(mSpMin) + `>托管</label></div>
+          <input name="speed_min_mbps" type="number" step="0.1" min="0" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.SpeedMinMBps }), 0.1)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>并发流数 (1–4)</label><label class="mini-check"><input type="checkbox" name="m_speed_streams" value="1"` + chk(mSpStr) + `>托管</label></div>
+          <input name="speed_streams" type="number" min="1" max="4" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SpeedStreams }), 1)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>跳过预热 (ms)</label><label class="mini-check"><input type="checkbox" name="m_speed_warmup_ms" value="1"` + chk(mSpWarm) + `>托管</label></div>
+          <input name="speed_warmup_ms" type="number" min="0" max="10000" step="100" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SpeedWarmupMS }), 1500)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>双向早停省流</label><label class="mini-check"><input type="checkbox" name="m_speed_early_stop" value="1"` + chk(mSpEarly) + `>托管</label></div>
+          <select name="speed_early_stop">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedEarlyStop }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedEarlyStop }), true), "1", "0")) + `</select>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:10px;">
+        <div class="field">
+          <div class="field-top"><label>测速地址 URL</label><label class="mini-check"><input type="checkbox" name="m_speed_url" value="1"` + chk(mSpURL) + `>托管</label></div>
+          <input name="speed_url" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.SpeedURL }), "https://speed.cloudflare.com/__down?bytes=50000000")) + `">
+          <div class="field-hint">切勿使用主代理域名做批量测速</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>SPEED_TOKEN（可选）</label><label class="mini-check"><input type="checkbox" name="m_speed_token" value="1"` + chk(mSpTok) + `>托管</label></div>
+          <input name="speed_token" type="password" value="" placeholder="` + esc(tokPh) + `">
+          <label class="mini-check" style="margin-top:4px;"><input type="checkbox" name="clear_speed_token" value="1"> 清空节点端 TOKEN</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-block">
+      <div class="form-block-title">入池后测速、防误杀与免测策略</div>
+      <div class="grid-3">
+        <div class="field">
+          <div class="field-top"><label>入池后测速开关</label><label class="mini-check"><input type="checkbox" name="m_post_pool_enabled" value="1"` + chk(mPPEn) + `>托管</label></div>
+          <select name="post_pool_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.PostPoolEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.PostPoolEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>入池最低速度 (MB/s)</label><label class="mini-check"><input type="checkbox" name="m_post_pool_min_mbps" value="1"` + chk(mPPMin) + `>托管</label></div>
+          <input name="post_pool_min_mbps" type="number" step="0.1" min="0" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.PostPoolMinMBps }), 5)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>低速自动拉黑</label><label class="mini-check"><input type="checkbox" name="m_auto_blacklist" value="1"` + chk(mAutoBL) + `>托管</label></div>
+          <select name="auto_blacklist">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.AutoBlacklist }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.AutoBlacklist }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>拉黑连续次数</label><label class="mini-check"><input type="checkbox" name="m_blacklist_fail_threshold" value="1"` + chk(mFailThr) + `>托管</label></div>
+          <input name="blacklist_fail_threshold" type="number" min="1" max="20" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistFailThreshold }), 2)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>防误杀窗口 (小时)</label><label class="mini-check"><input type="checkbox" name="m_blacklist_fail_window_hours" value="1"` + chk(mFailWin) + `>托管</label></div>
+          <input name="blacklist_fail_window_hours" type="number" min="1" max="720" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistFailWindowHours }), 24)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>免测机制开关</label><label class="mini-check"><input type="checkbox" name="m_exempt_enabled" value="1"` + chk(mExEn) + `>托管</label></div>
+          <select name="exempt_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>免测延迟门槛 (ms)</label><label class="mini-check"><input type="checkbox" name="m_exempt_max_latency_ms" value="1"` + chk(mExLat) + `>托管</label></div>
+          <input name="exempt_max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptMaxLatencyMS }), 200)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>黑名单定时重测</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_enabled" value="1"` + chk(mBLRetEn) + `>托管</label></div>
+          <select name="blacklist_retest_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.BlacklistRetestEnabled }), false), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.BlacklistRetestEnabled }), false), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>重测间隔 (小时)</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_interval_hours" value="1"` + chk(mBLRetH) + `>托管</label></div>
+          <input name="blacklist_retest_interval_hours" type="number" min="1" max="720" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistRetestIntervalHours }), 6)) + `">
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button type="submit">保存并下发本区在线节点</button>
+    </div>
+  </form>
+</details>`)
+}
+
+func optIntPtr(p *hubproto.RegionNodePolicy, fn func(*hubproto.RegionNodePolicy) *int) *int {
+	if p == nil {
+		return nil
+	}
+	return fn(p)
+}
+func optFloatPtr(p *hubproto.RegionNodePolicy, fn func(*hubproto.RegionNodePolicy) *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	return fn(p)
+}
+func optStrPtr(p *hubproto.RegionNodePolicy, fn func(*hubproto.RegionNodePolicy) *string) *string {
+	if p == nil {
+		return nil
+	}
+	return fn(p)
+}
+func optBoolPtr(p *hubproto.RegionNodePolicy, fn func(*hubproto.RegionNodePolicy) *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	return fn(p)
+}
+
+func writeClearAllModal(b *strings.Builder) {
+	b.WriteString(`<dialog id="clear-lists-modal" class="modal modal-sm"><div class="modal-shell">
+  <div class="modal-head"><h2 id="clm-title">一键清除三表名单</h2><button type="button" class="ghost sm" onclick="document.getElementById('clear-lists-modal').close()">关闭</button></div>
+  <form method="post" action="/hub/lists/clear_all" class="modal-form">
+    <div class="modal-body">
+      <input type="hidden" name="scope" id="clm-scope" value="region">
+      <input type="hidden" name="region_key" id="clm-region" value="">
+      <p id="clm-desc" style="margin:0 0 12px;font-size:14px;line-height:1.6;"></p>
+      <div class="switch-card">
+        <label class="checkline" style="margin:0;"><input type="checkbox" name="include_locked" value="1"> 同时清除已锁定条目</label>
+        <div class="field-hint">默认保留手动「锁定」的条目；勾选后将一并清空。所有清空操作均会刷新重置水位线，防止离线节点重连回灌旧名单。</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="ghost" onclick="document.getElementById('clear-lists-modal').close()">取消</button>
+      <button type="submit" class="danger">确认一键清除</button>
+    </div>
+  </form>
+</div></dialog>`)
+}
+
+func writeRemoteNodeModal(b *strings.Builder) {
+	b.WriteString(`<dialog id="remote-node-modal" class="modal"><div class="modal-shell">
+  <div class="modal-head">
+    <div><h2 id="rn-title" style="margin:0;">远程管理节点</h2><div id="rn-sub" class="small" style="margin-top:2px;"></div></div>
+    <button type="button" class="ghost sm" onclick="document.getElementById('remote-node-modal').close()">关闭</button>
+  </div>
+  <div class="modal-subtabs">
+    <button type="button" class="subtab active" data-rn-tab="cfg" onclick="switchRNTab('cfg')">节点配置</button>
+    <button type="button" class="subtab" data-rn-tab="rt" onclick="switchRNTab('rt')">转发池与运维</button>
+    <button type="button" class="subtab" data-rn-tab="logs" onclick="switchRNTab('logs')">最近日志</button>
+  </div>
+  <div class="modal-body">
+    <div id="rn-banner" class="small" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:8px;"></div>
+
+    <div id="rn-pane-cfg">
+      <div id="rn-cfg-loading" class="small" style="padding:18px 0;">正在通过 WebSocket 读取节点配置...</div>
+      <div id="rn-cfg-form" style="display:none;">
+        <div class="form-block">
+          <div class="form-block-title">基础与 IP 源（只读信息：监听 / DNS）</div>
+          <div class="grid-3">
+            <div class="field"><label>本地监听</label><input id="rn-listen" readonly class="readonly"></div>
+            <div class="field"><label>目标端口</label><input id="rn-target-port" readonly class="readonly"></div>
+            <div class="field"><label>DNS 同步（设备私有）</label><input id="rn-dns" readonly class="readonly"></div>
+          </div>
+          <div class="field" style="margin-top:10px;"><label>IP 源（每行一个，留空仅用管理端共享源）</label><textarea id="rn-ip-sources" style="min-height:66px;"></textarea></div>
+          <div class="grid-3" style="margin-top:10px;">
+            <div class="field"><label>最大延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
+            <div class="field"><label>探测模式</label><select id="rn-probe-mode" data-rf="probe_mode"><option value="http">HTTP</option><option value="tcp">TCP</option></select></div>
+            <div class="field"><label>总并发数</label><input id="rn-concurrency" type="number" min="1"></div>
+            <div class="field"><label>可用性检测 URL</label><input id="rn-check-url" data-rf="check_url"></div>
+            <div class="field"><label>池目标数量 (pool_size)</label><input id="rn-pool-size" type="number" min="1"></div>
+            <div class="field"><label>最小健康数</label><input id="rn-min-healthy" type="number" min="1"></div>
+            <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
+            <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
+          </div>
+        </div>
+
+        <div class="form-block">
+          <div class="form-block-title">下载测速引擎</div>
+          <div class="grid-3">
+            <div class="field"><label>启用测速</label><select id="rn-sp-en" data-rf="speed_test_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>测速模式</label><select id="rn-sp-mode" data-rf="speed_mode"><option value="http">HTTP</option><option value="ws">WebSocket</option></select></div>
+            <div class="field"><label>初筛最低速度 (MB/s)</label><input id="rn-sp-min" data-rf="speed_min_mbps" type="number" step="0.1" min="0"></div>
+            <div class="field"><label>并发流数 (1–4)</label><input id="rn-sp-streams" data-rf="speed_streams" type="number" min="1" max="4"></div>
+            <div class="field"><label>跳过预热 (ms)</label><input id="rn-sp-warmup" data-rf="speed_warmup_ms" type="number" min="0" max="10000"></div>
+            <div class="field"><label>双向早停省流</label><select id="rn-sp-early" data-rf="speed_early_stop"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" type="number" min="1"></div>
+            <div class="field"><label>初筛最大值</label><input id="rn-sp-maxcand" type="number" min="1"></div>
+            <div class="field"><label>测速超时 (ms)</label><input id="rn-sp-timeout" type="number" min="500"></div>
+          </div>
+          <div class="grid-2" style="margin-top:10px;">
+            <div class="field"><label>测速地址 URL</label><input id="rn-sp-url" data-rf="speed_url"></div>
+            <div class="field"><label>SPEED_TOKEN</label><input id="rn-sp-token" data-rf="speed_token" type="password" placeholder="留空不修改"></div>
+          </div>
+        </div>
+
+        <div class="form-block">
+          <div class="form-block-title">入池后测速、防误杀与免测策略</div>
+          <div class="grid-3">
+            <div class="field"><label>入池后测速</label><select id="rn-pp-en" data-rf="post_pool_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>入池最低速度 (MB/s)</label><input id="rn-pp-min" data-rf="post_pool_min_mbps" type="number" step="0.1" min="0"></div>
+            <div class="field"><label>低速自动拉黑</label><select id="rn-auto-bl" data-rf="auto_blacklist"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>拉黑连续次数</label><input id="rn-fail-thr" data-rf="blacklist_fail_threshold" type="number" min="1" max="20"></div>
+            <div class="field"><label>防误杀窗口 (小时)</label><input id="rn-fail-win" data-rf="blacklist_fail_window_hours" type="number" min="1" max="720"></div>
+            <div class="field"><label>免测开关</label><select id="rn-ex-en" data-rf="exempt_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>免测延迟门槛 (ms)</label><input id="rn-ex-lat" data-rf="exempt_max_latency_ms" type="number" min="20"></div>
+            <div class="field"><label>黑名单定时重测</label><select id="rn-blr-en" data-rf="blacklist_retest_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+            <div class="field"><label>重测间隔 (小时)</label><input id="rn-blr-h" data-rf="blacklist_retest_interval_hours" type="number" min="1" max="720"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="rn-pane-rt" style="display:none;">
+      <div class="actions" style="margin:0 0 12px;">
+        <button type="button" class="sm" onclick="rnAction('scan')">立即扫描</button>
+        <button type="button" class="sec sm" onclick="rnAction('toggle_pause')">暂停/恢复扫描</button>
+        <button type="button" class="sec sm" onclick="rnAction('toggle_proxy')">暂停/恢复转发</button>
+        <button type="button" class="danger sm" onclick="if(confirm('确认远程重启该节点进程？')) rnAction('restart')">重启节点进程</button>
+        <button type="button" class="ghost sm" onclick="loadRNRuntime()">刷新状态</button>
+      </div>
+      <div id="rn-rt-summary" class="grid" style="margin-bottom:10px;"></div>
+      <div class="table-wrap" style="max-height:360px;overflow:auto;">
+        <table><thead><tr><th>IP</th><th>状态</th><th>延迟</th><th>测速</th><th>Colo</th></tr></thead><tbody id="rn-rt-tbody"></tbody></table>
+      </div>
+    </div>
+
+    <div id="rn-pane-logs" style="display:none;">
+      <div class="actions" style="margin:0 0 8px;"><button type="button" class="ghost sm" onclick="loadRNRuntime()">刷新日志</button></div>
+      <pre id="rn-logs-pre" style="max-height:420px;margin:0;font-size:12px;">加载中...</pre>
+    </div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="ghost" onclick="document.getElementById('remote-node-modal').close()">关闭</button>
+    <button type="button" id="rn-save-btn" onclick="saveRNConfig()">保存并下发到节点</button>
+  </div>
+</div></dialog>`)
+}
+
+func writeAdminClientJS(b *strings.Builder) {
+	b.WriteString(`<script>
+// Keep browser address bar clean without ?tab= or ?open= suffixes.
+if (window.location.search || window.location.pathname !== '/') {
+  history.replaceState({}, '', '/');
+}
+
+// Copy buttons.
+document.querySelectorAll('[data-copy]').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    let val = btn.dataset.copy;
+    if (btn.dataset.abs === '1') val = new URL(val, window.location.origin).href;
+    try {
+      await navigator.clipboard.writeText(val);
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => btn.textContent = old, 1200);
+    } catch {
+      window.prompt('请手动复制', val);
+    }
+  });
+});
+
+// Option A: live disable linkage inside edit-profile dialogs.
+function syncProfileModalLinkage(dlg) {
+  if (!dlg) return;
+  const ve = dlg.querySelector('input[name="verify_enabled"]');
+  const body = dlg.querySelector('.verify-body');
+  if (ve && body) body.classList.toggle('is-disabled', !ve.checked);
+
+  const l2 = dlg.querySelector('input[name="verify_l2_sni"]');
+  const l2h = dlg.querySelector('input[name="verify_l2_host"]');
+  if (l2 && l2h) l2h.disabled = !l2.checked;
+
+  const idf = dlg.querySelector('select[name="verify_identity_filter"]');
+  const colo = dlg.querySelector('input[name="verify_colo_filter"]');
+  if (idf && colo) colo.disabled = idf.value === 'official_only';
+
+  const vs = dlg.querySelector('input[name="verify_schedule_enabled"]');
+  const vi = dlg.querySelector('input[name="verify_schedule_interval_hours"]');
+  if (vs && vi) vi.disabled = !vs.checked;
+
+  const sch = dlg.querySelector('input[name="schedule_enabled"]');
+  const sb = dlg.querySelector('.sched-body');
+  if (sch && sb) sb.classList.toggle('is-disabled', !sch.checked);
+}
+document.querySelectorAll('dialog.profile-edit-modal').forEach(dlg => {
+  syncProfileModalLinkage(dlg);
+  dlg.querySelectorAll('input,select').forEach(el => {
+    el.addEventListener('change', () => syncProfileModalLinkage(dlg));
+  });
+});
+
+// One-click clear 3-list confirmation modal.
+function openClearListsModal(scope, regionKey, displayLabel) {
+  const dlg = document.getElementById('clear-lists-modal');
+  if (!dlg) return;
+  document.getElementById('clm-scope').value = scope;
+  document.getElementById('clm-region').value = regionKey || '';
+  const title = document.getElementById('clm-title');
+  const desc = document.getElementById('clm-desc');
+  if (scope === 'all') {
+    title.textContent = '一键清除全部地区三表名单';
+    desc.textContent = '将清空所有地区分组下的黑名单、不免测（观察）和免测名单，并向所有在线节点广播最新水位线。确认继续？';
+  } else {
+    title.textContent = '一键清除本区三表名单';
+    desc.textContent = '将清空「' + (displayLabel || regionKey) + '」的黑名单、不免测（观察）和免测名单，并通知同地区在线节点。确认继续？';
+  }
+  const cb = dlg.querySelector('input[name="include_locked"]');
+  if (cb) cb.checked = false;
+  dlg.showModal();
+}
+
+// Remote node config & ops modal (Option 2A).
+let _rnNodeID = '';
+let _rnManaged = new Set();
+function openRemoteNodeModal(nodeID, deviceName) {
+  _rnNodeID = nodeID;
+  _rnManaged = new Set();
+  const dlg = document.getElementById('remote-node-modal');
+  document.getElementById('rn-title').textContent = '远程管理节点：' + deviceName;
+  document.getElementById('rn-sub').textContent = '节点 ID：' + nodeID;
+  showRNBanner('', '');
+  switchRNTab('cfg');
+  dlg.showModal();
+  loadRNConfig();
+}
+function showRNBanner(kind, text) {
+  const el = document.getElementById('rn-banner');
+  if (!el) return;
+  if (!text) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.textContent = text;
+  if (kind === 'err') { el.style.background = '#fef2f2'; el.style.color = '#991b1b'; el.style.border = '1px solid #fecaca'; }
+  else if (kind === 'warn') { el.style.background = '#fffbeb'; el.style.color = '#92400e'; el.style.border = '1px solid #fde68a'; }
+  else { el.style.background = '#edf7ed'; el.style.color = '#14532d'; el.style.border = '1px solid #b9dfbc'; }
+}
+function switchRNTab(tab) {
+  document.querySelectorAll('[data-rn-tab]').forEach(b => b.classList.toggle('active', b.dataset.rnTab === tab));
+  document.getElementById('rn-pane-cfg').style.display = tab === 'cfg' ? '' : 'none';
+  document.getElementById('rn-pane-rt').style.display = tab === 'rt' ? '' : 'none';
+  document.getElementById('rn-pane-logs').style.display = tab === 'logs' ? '' : 'none';
+  document.getElementById('rn-save-btn').style.display = tab === 'cfg' ? '' : 'none';
+  if (tab === 'rt' || tab === 'logs') loadRNRuntime();
+}
+async function loadRNConfig() {
+  document.getElementById('rn-cfg-loading').style.display = '';
+  document.getElementById('rn-cfg-form').style.display = 'none';
+  document.getElementById('rn-save-btn').disabled = true;
+  try {
+    const resp = await fetch('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
+    const d = await resp.json();
+    if (!d.ok) { showRNBanner('err', '读取节点配置失败：' + (d.error || '未知错误')); document.getElementById('rn-cfg-loading').textContent = '无法加载配置。'; return; }
+    const c = d.config || {};
+    _rnManaged = new Set(d.managed_fields || []);
+    document.getElementById('rn-sub').textContent = '地区：' + (d.region_label || '未设置') + ' · ID：' + d.node_id + (_rnManaged.size ? ' · ' + _rnManaged.size + ' 项字段已由地区统一托管' : '');
+    if (_rnManaged.size) showRNBanner('warn', '带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
+    document.getElementById('rn-listen').value = c.listen || '';
+    document.getElementById('rn-target-port').value = c.target_port || 443;
+    document.getElementById('rn-dns').value = c.dns_enabled ? (c.dns_record_name || '已启用') : '未启用';
+    document.getElementById('rn-ip-sources').value = (c.ip_sources || []).join('\n');
+    document.getElementById('rn-max-latency').value = c.max_latency_ms ?? '';
+    document.getElementById('rn-probe-mode').value = c.probe_mode || 'http';
+    document.getElementById('rn-concurrency').value = c.concurrency ?? '';
+    document.getElementById('rn-check-url').value = c.check_url || '';
+    document.getElementById('rn-pool-size').value = c.pool_size ?? '';
+    document.getElementById('rn-min-healthy').value = c.min_healthy_count ?? '';
+    document.getElementById('rn-scan-interval').value = c.scan_interval || '';
+    document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
+    document.getElementById('rn-dial-timeout').value = c.dial_timeout_ms ?? '';
+
+    document.getElementById('rn-sp-en').value = c.speed_test_enabled ? '1' : '0';
+    document.getElementById('rn-sp-mode').value = c.speed_mode || 'http';
+    document.getElementById('rn-sp-min').value = c.speed_min_mbps ?? 0;
+    document.getElementById('rn-sp-streams').value = c.speed_streams || 1;
+    document.getElementById('rn-sp-warmup').value = c.speed_warmup_ms ?? 0;
+    document.getElementById('rn-sp-early').value = c.speed_early_stop ? '1' : '0';
+    document.getElementById('rn-sp-conc').value = c.speed_concurrency ?? '';
+    document.getElementById('rn-sp-maxcand').value = c.speed_max_candidates ?? '';
+    document.getElementById('rn-sp-timeout').value = c.speed_timeout_ms ?? '';
+    document.getElementById('rn-sp-url').value = c.speed_url || '';
+    document.getElementById('rn-sp-token').value = '';
+    document.getElementById('rn-sp-token').placeholder = c.speed_token_set ? '已设置（留空保留）' : '未设置';
+
+    document.getElementById('rn-pp-en').value = c.post_pool_enabled ? '1' : '0';
+    document.getElementById('rn-pp-min').value = c.post_pool_min_mbps ?? 0;
+    document.getElementById('rn-auto-bl').value = c.auto_blacklist ? '1' : '0';
+    document.getElementById('rn-fail-thr').value = c.blacklist_fail_threshold ?? 2;
+    document.getElementById('rn-fail-win').value = c.blacklist_fail_window_hours ?? 24;
+    document.getElementById('rn-ex-en').value = c.exempt_enabled ? '1' : '0';
+    document.getElementById('rn-ex-lat').value = c.exempt_max_latency_ms ?? 200;
+    document.getElementById('rn-blr-en').value = c.blacklist_retest_enabled ? '1' : '0';
+    document.getElementById('rn-blr-h').value = c.blacklist_retest_interval_hours ?? 6;
+
+    document.querySelectorAll('#rn-cfg-form [data-rf]').forEach(el => {
+      const locked = _rnManaged.has(el.dataset.rf);
+      el.disabled = locked;
+      el.classList.toggle('region-locked', locked);
+      const field = el.closest('.field');
+      if (field) {
+        let tag = field.querySelector('.lock-tag');
+        if (locked && !tag) {
+          tag = document.createElement('span');
+          tag.className = 'badge blue lock-tag';
+          tag.style.marginLeft = '4px';
+          tag.textContent = '地区托管';
+          const lbl = field.querySelector('label');
+          if (lbl) lbl.appendChild(tag);
+        } else if (!locked && tag) {
+          tag.remove();
+        }
+      }
+    });
+
+    document.getElementById('rn-cfg-loading').style.display = 'none';
+    document.getElementById('rn-cfg-form').style.display = '';
+    document.getElementById('rn-save-btn').disabled = false;
+  } catch (e) {
+    showRNBanner('err', '请求失败：' + e);
+  }
+}
+async function saveRNConfig() {
+  const patch = {
+    ip_sources: document.getElementById('rn-ip-sources').value.split('\n').map(s => s.trim()).filter(Boolean),
+    concurrency: Number(document.getElementById('rn-concurrency').value),
+    pool_size: Number(document.getElementById('rn-pool-size').value),
+    min_healthy_count: Number(document.getElementById('rn-min-healthy').value),
+    scan_interval_enabled: document.getElementById('rn-scan-en').value === '1',
+    scan_interval: document.getElementById('rn-scan-interval').value.trim(),
+    dial_timeout_ms: Number(document.getElementById('rn-dial-timeout').value),
+    speed_concurrency: Number(document.getElementById('rn-sp-conc').value),
+    speed_max_candidates: Number(document.getElementById('rn-sp-maxcand').value),
+    speed_timeout_ms: Number(document.getElementById('rn-sp-timeout').value),
+  };
+  const setIfUnlocked = (key, val) => { if (!_rnManaged.has(key)) patch[key] = val; };
+  setIfUnlocked('max_latency_ms', Number(document.getElementById('rn-max-latency').value));
+  setIfUnlocked('probe_mode', document.getElementById('rn-probe-mode').value);
+  setIfUnlocked('check_url', document.getElementById('rn-check-url').value.trim());
+  setIfUnlocked('speed_test_enabled', document.getElementById('rn-sp-en').value === '1');
+  setIfUnlocked('speed_mode', document.getElementById('rn-sp-mode').value);
+  setIfUnlocked('speed_min_mbps', Number(document.getElementById('rn-sp-min').value));
+  setIfUnlocked('speed_streams', Number(document.getElementById('rn-sp-streams').value));
+  setIfUnlocked('speed_warmup_ms', Number(document.getElementById('rn-sp-warmup').value));
+  setIfUnlocked('speed_early_stop', document.getElementById('rn-sp-early').value === '1');
+  setIfUnlocked('speed_url', document.getElementById('rn-sp-url').value.trim());
+  const tok = document.getElementById('rn-sp-token').value.trim();
+  if (tok && !_rnManaged.has('speed_token')) patch.speed_token = tok;
+  setIfUnlocked('post_pool_enabled', document.getElementById('rn-pp-en').value === '1');
+  setIfUnlocked('post_pool_min_mbps', Number(document.getElementById('rn-pp-min').value));
+  setIfUnlocked('auto_blacklist', document.getElementById('rn-auto-bl').value === '1');
+  setIfUnlocked('blacklist_fail_threshold', Number(document.getElementById('rn-fail-thr').value));
+  setIfUnlocked('blacklist_fail_window_hours', Number(document.getElementById('rn-fail-win').value));
+  setIfUnlocked('exempt_enabled', document.getElementById('rn-ex-en').value === '1');
+  setIfUnlocked('exempt_max_latency_ms', Number(document.getElementById('rn-ex-lat').value));
+  setIfUnlocked('blacklist_retest_enabled', document.getElementById('rn-blr-en').value === '1');
+  setIfUnlocked('blacklist_retest_interval_hours', Number(document.getElementById('rn-blr-h').value));
+
+  const btn = document.getElementById('rn-save-btn');
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/hub/node/remote_config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node_id: _rnNodeID, patch })
+    });
+    const d = await resp.json();
+    if (!d.ok) showRNBanner('err', '保存失败：' + (d.error || '未知错误'));
+    else showRNBanner('ok', (d.data && d.data.message) || '配置已保存并生效');
+  } catch (e) {
+    showRNBanner('err', '保存请求失败：' + e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+async function loadRNRuntime() {
+  try {
+    const resp = await fetch('/hub/node/remote_runtime?node_id=' + encodeURIComponent(_rnNodeID));
+    const d = await resp.json();
+    if (!d.ok) { showRNBanner('err', '读取运行状态失败：' + (d.error || '未知错误')); return; }
+    const rt = d.data || {};
+    document.getElementById('rn-rt-summary').innerHTML =
+      '<div class="card"><div class="k">节点状态</div><div class="v">' + escHTML(rt.status || '-') + '</div><div class="s">' + (rt.proxy_enabled ? '转发中' : '转发暂停') + ' · ' + (rt.scan_paused ? '扫描暂停' : '扫描正常') + '</div></div>' +
+      '<div class="card"><div class="k">主用 IP</div><div class="v" style="font-size:17px;">' + escHTML(rt.primary_ip || '-') + '</div><div class="s">监听：' + escHTML(rt.listen || '-') + '</div></div>' +
+      '<div class="card"><div class="k">健康目标 / 冷却</div><div class="v">' + escHTML(rt.targets_total || 0) + ' / ' + escHTML(rt.recovery_count || 0) + '</div><div class="s">最大延迟：' + escHTML(rt.max_latency || '-') + '</div></div>';
+    const tb = document.getElementById('rn-rt-tbody');
+    tb.innerHTML = '';
+    (rt.targets || []).forEach(t => {
+      const tr = document.createElement('tr');
+      const sp = t.speed_mbps ? Number(t.speed_mbps).toFixed(2) + ' MB/s' : '-';
+      tr.innerHTML = '<td><code>' + escHTML(t.ip) + '</code></td><td>' + escHTML(t.status || '-') + '</td><td>' + escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-') + '</td><td>' + escHTML(sp) + '</td><td>' + escHTML(t.colo || '-') + '</td>';
+      tb.appendChild(tr);
+    });
+    document.getElementById('rn-logs-pre').textContent = (rt.logs || []).join('\n') || '暂无日志';
+  } catch (e) {
+    showRNBanner('err', '加载运行状态失败：' + e);
+  }
+}
+async function rnAction(action) {
+  try {
+    const resp = await fetch('/hub/node/remote_action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ node_id: _rnNodeID, action })
+    });
+    const d = await resp.json();
+    if (!d.ok) showRNBanner('err', '操作失败：' + (d.error || '未知错误'));
+    else {
+      showRNBanner('ok', (d.data && d.data.message) || '指令已下发');
+      setTimeout(loadRNRuntime, 800);
+    }
+  } catch (e) {
+    showRNBanner('err', '操作请求失败：' + e);
+  }
+}
+function escHTML(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// Real-time Admin WebSocket (/ws/admin) with auto-reconnect and surgical DOM updates.
+function showToast(level, msg, ts) {
+  const wrap = document.getElementById('live-toasts');
+  if (!wrap) return;
+  const div = document.createElement('div');
+  div.className = 'toast ' + (level || 'info');
+  div.textContent = (ts ? '[' + ts + '] ' : '') + msg;
+  wrap.appendChild(div);
+  setTimeout(() => div.remove(), 6500);
+}
+function setText(id, val) {
+  const el = document.getElementById(id);
+  if (el && el.textContent !== String(val)) el.textContent = val;
+}
+function applyAdminSnapshot(s) {
+  if (!s) return;
+  const c = s.counts || {};
+  setText('nav-cnt-profiles', c.profiles_count ?? 0);
+  setText('nav-cnt-nodes', (c.online_nodes ?? 0) + '/' + (c.total_nodes ?? 0));
+  setText('nav-cnt-lists', c.lists_total ?? 0);
+
+  // Overview cards
+  setText('ov-fetch-state', s.fetch_label || '-');
+  setText('ov-fetch-last', '最近成功：' + ((s.fetch && s.fetch.last_success_at) || '-'));
+  setText('ov-prof-cnt', (c.profiles_count ?? 0) + ' / ' + (c.shared_profiles ?? 0));
+  setText('ov-ip-sum', '总 IP 数：' + (c.ip_sum ?? 0));
+  setText('ov-node-cnt', (c.online_nodes ?? 0) + ' / ' + (c.total_nodes ?? 0));
+  setText('ov-region-cnt', c.region_groups ?? 0);
+  setText('ov-lists-sub', '黑 ' + (c.bl_total ?? 0) + ' · 不免测 ' + (c.ft_total ?? 0) + ' · 免测 ' + (c.ex_total ?? 0));
+  const errBox = document.getElementById('ov-fetch-err-wrap');
+  const errPre = document.getElementById('ov-fetch-err');
+  if (errBox && errPre) {
+    const errText = (s.fetch && s.fetch.last_error) || '';
+    errBox.style.display = errText ? '' : 'none';
+    if (errText) errPre.textContent = errText;
+  }
+
+  // Profiles live banners & rows (never touch open dialogs!)
+  const fb = document.getElementById('live-fetch-banner');
+  if (fb) {
+    if (s.fetch && s.fetch.state === 'running') {
+      fb.style.display = '';
+      fb.innerHTML = '<strong>Shodan 获取中：</strong>' + escHTML(s.fetch.active_profile || '-') + ' · 正在请求 API...';
+    } else if (s.fetch && s.fetch.state === 'error' && s.fetch.last_error) {
+      fb.style.display = '';
+      fb.innerHTML = '<strong style="color:var(--danger);">Shodan 最近错误：</strong>' + escHTML(s.fetch.last_error);
+    } else {
+      fb.style.display = 'none';
+    }
+  }
+  const vb = document.getElementById('live-verify-banner');
+  if (vb) {
+    const v = s.verify || {};
+    if (v.running) {
+      const pct = v.total ? Math.round(v.checked * 100 / v.total) : 0;
+      const q = (v.queued && v.queued.length) ? ' · 排队：' + v.queued.join(', ') : '';
+      vb.style.display = '';
+      vb.innerHTML = '<div><strong>CDN 预清洗进行中：</strong>' + escHTML(v.profile) + '（' + v.checked + '/' + v.total + '，合格 ' + v.passed + '，' + pct + '%）' + escHTML(q) + '</div><div class="pbar"><div class="pbar-fill" style="width:' + pct + '%"></div></div>';
+    } else {
+      vb.style.display = 'none';
+    }
+  }
+  if (s.profiles) {
+    Object.values(s.profiles).forEach(p => {
+      const row = document.querySelector('[data-profile-live="' + CSS.escape(p.name) + '"]');
+      if (!row) return;
+      const meta = row.querySelector('[data-pm="meta"]');
+      if (meta) meta.textContent = '最新：' + (p.last_success_at || '-') + ' · IP：' + p.unique_ips_written + ' · Shodan：' + p.reported_total + ' · 下载：' + (meta.dataset.dl || '-');
+      const vl = row.querySelector('[data-pm="verify"]');
+      if (vl && p.last_verify_at) {
+        const pct = p.last_verify_raw > 0 ? Math.floor(p.last_verify_passed * 100 / p.last_verify_raw) : 0;
+        const colo = p.last_verify_top_colos ? ' · ' + p.last_verify_top_colos : '';
+        vl.style.display = '';
+        vl.innerHTML = '<strong>最近验证：</strong>原始 ' + p.last_verify_raw + ' → 合格 ' + p.last_verify_passed + ' (' + pct + '%) · 反代 ' + p.last_verify_proxy_count + ' / 官方 ' + p.last_verify_official_count + escHTML(colo) + ' · ' + escHTML(p.last_verify_at);
+      }
+      const vw = row.querySelector('[data-pm="warn"]');
+      if (vw) {
+        vw.style.display = p.last_verify_warning ? '' : 'none';
+        vw.textContent = p.last_verify_warning ? '⚠ ' + p.last_verify_warning : '';
+      }
+    });
+  }
+
+  // Nodes live rows
+  (s.nodes || []).forEach(n => {
+    const row = document.querySelector('[data-node-live="' + CSS.escape(n.node_id) + '"]');
+    if (!row) return;
+    const sb = row.querySelector('[data-nm="status"]');
+    if (sb) {
+      if (!n.enabled) { sb.className = 'badge off'; sb.textContent = '已禁用'; }
+      else if (n.online) { sb.className = 'badge on'; sb.textContent = '在线'; }
+      else { sb.className = 'badge'; sb.textContent = '离线'; }
+    }
+    const ls = row.querySelector('[data-nm="seen"]');
+    if (ls) ls.textContent = n.last_seen_at || '-';
+    const ota = row.querySelector('[data-nm="ota"]');
+    if (ota) {
+      if (n.update_stage) {
+        let cls = 'badge warn';
+        if (n.update_stage === 'success') cls = 'badge on';
+        else if (n.update_stage === 'failed') cls = 'badge off';
+        const retryTag = (n.update_retry_attempt > 0 && n.update_retry_max > 0) ? ' · 重试 ' + n.update_retry_attempt + '/' + n.update_retry_max : '';
+        ota.style.display = '';
+        ota.innerHTML = '<span class="' + cls + '">OTA:' + escHTML(n.update_stage_label || n.update_stage) + (n.update_target_version ? ' ' + escHTML(n.update_target_version) : '') + escHTML(retryTag) + '</span> ' + escHTML(n.update_message || '');
+      } else {
+        ota.style.display = 'none';
+      }
+    }
+    const cancelBtn = row.querySelector('[data-nm="cancel-retry"]');
+    if (cancelBtn) {
+      cancelBtn.style.display = (n.update_retry_state === 'waiting_retry' || n.update_retry_state === 'waiting_online') ? 'inline-block' : 'none';
+    }
+    const rpv = row.querySelector('[data-nm="rp"]');
+    if (rpv) {
+      if (n.region_policy_error) { rpv.style.display = ''; rpv.className = 'small'; rpv.style.color = 'var(--danger)'; rpv.textContent = '地区策略失败：' + n.region_policy_error; }
+      else if (n.region_policy_version > 0) { rpv.style.display = ''; rpv.className = 'small'; rpv.style.color = 'var(--muted)'; rpv.textContent = '地区策略 v' + n.region_policy_version; }
+      else { rpv.style.display = 'none'; }
+    }
+  });
+
+  // Regions live summary badges
+  (s.regions || []).forEach(r => {
+    const det = document.querySelector('[data-region-live="' + CSS.escape(r.key) + '"]');
+    if (!det) return;
+    const bl = det.querySelector('[data-rm="bl"]'); if (bl) bl.textContent = '黑名单 ' + r.bl;
+    const ft = det.querySelector('[data-rm="ft"]'); if (ft) ft.textContent = '不免测 ' + r.ft;
+    const ex = det.querySelector('[data-rm="ex"]'); if (ex) ex.textContent = '免测 ' + r.ex;
+    const ver = det.querySelector('[data-rm="ver"]'); if (ver) ver.textContent = 'v' + r.version;
+  });
+}
+
+(function initAdminWS() {
+  const pill = document.getElementById('ws-live-pill');
+  let retryDelay = 1000;
+  function connect() {
+    const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    let ws;
+    try { ws = new WebSocket(proto + window.location.host + '/ws/admin'); } catch { schedule(); return; }
+    ws.onopen = () => {
+      retryDelay = 1000;
+      if (pill) { pill.className = 'badge on'; pill.textContent = '● 实时已连接'; }
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'snapshot') applyAdminSnapshot(msg.data);
+        else if (msg.type === 'alert' && msg.data) showToast(msg.data.level, msg.data.message, msg.data.time);
+      } catch {}
+    };
+    ws.onclose = () => {
+      if (pill) { pill.className = 'badge warn'; pill.textContent = '○ 重连中'; }
+      schedule();
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  }
+  function schedule() {
+    setTimeout(connect, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 15000);
+  }
+  connect();
+})();
+</script>`)
+}

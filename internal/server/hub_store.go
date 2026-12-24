@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -75,6 +76,13 @@ type NodeRecord struct {
 	UpdateStage          string        `json:"update_stage,omitempty"`
 	UpdateMessage        string        `json:"update_message,omitempty"`
 	UpdateUpdatedAt      time.Time     `json:"update_updated_at,omitempty"`
+	UpdateRetryAttempt   int           `json:"update_retry_attempt,omitempty"`
+	UpdateRetryMax       int           `json:"update_retry_max,omitempty"`
+	UpdateRetryState     string        `json:"update_retry_state,omitempty"`
+	Capabilities         []string      `json:"capabilities,omitempty"`
+	AllowRegionConfig    *bool         `json:"allow_region_config,omitempty"`
+	RegionPolicyVersion  int64         `json:"region_policy_version,omitempty"`
+	RegionPolicyError    string        `json:"region_policy_error,omitempty"`
 	Enabled              bool          `json:"enabled"`
 	AllowUpload          bool          `json:"allow_upload"`
 	AllowDownload        bool          `json:"allow_download"`
@@ -86,6 +94,20 @@ type NodeRecord struct {
 	ContributedBlacklist int           `json:"contributed_blacklist"`
 	ContributedForceTest int           `json:"contributed_force_test"`
 	ContributedExempt    int           `json:"contributed_exempt"`
+}
+
+func (n *NodeRecord) RegionConfigAllowed() bool {
+	if n == nil || n.AllowRegionConfig == nil {
+		return true
+	}
+	return *n.AllowRegionConfig
+}
+
+func (n *NodeRecord) HasCapability(cap string) bool {
+	if n == nil {
+		return false
+	}
+	return slices.Contains(n.Capabilities, cap)
 }
 
 type RegionIPEntry struct {
@@ -110,6 +132,7 @@ type RegionGroup struct {
 	BlacklistResetAt time.Time                 `json:"blacklist_reset_at,omitempty"`
 	ForceTestResetAt time.Time                 `json:"force_test_reset_at,omitempty"`
 	ExemptResetAt    time.Time                 `json:"exempt_reset_at,omitempty"`
+	Policy           *hubproto.RegionNodePolicy `json:"policy,omitempty"`
 }
 
 type rateLimitEntry struct {
@@ -1226,44 +1249,83 @@ func (h *hubStore) manualDeleteIP(regionKey, rawIP string) error {
 	return h.saveRegionsLocked()
 }
 
-// manualClearGroup clears unlocked entries of listType (or all lists if "") and bumps reset_at watermark.
+// manualClearGroup clears entries of listType (or all lists if "") and bumps reset_at watermark.
+// When includeLocked is false, manually locked entries are preserved.
 // Does NOT write permanent tombstones so nodes can immediately collect fresh data again.
-func (h *hubStore) manualClearGroup(regionKey, listType string) error {
+func (h *hubStore) manualClearGroup(regionKey, listType string, includeLocked bool) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	g := h.regions[regionKey]
 	if g == nil {
-		return nil
+		return 0, nil
 	}
-	ensureGroupMaps(g)
+	cleared := h.clearGroupLocked(g, listType, includeLocked, h.now())
+	if err := h.saveRegionsLocked(); err != nil {
+		return cleared, err
+	}
+	return cleared, nil
+}
+
+// manualClearAllRegions clears entries across every existing region group while keeping
+// each RegionGroup skeleton, bumping Version, and updating all 3 ResetAt watermarks so
+// offline nodes do not resurrect cleared entries when they reconnect.
+func (h *hubStore) manualClearAllRegions(includeLocked bool) ([]string, int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	now := h.now()
+	keys := sortedKeys(h.regions)
+	totalCleared := 0
+	clearedRegions := make([]string, 0, len(keys))
+	for _, k := range keys {
+		g := h.regions[k]
+		if g == nil {
+			continue
+		}
+		totalCleared += h.clearGroupLocked(g, "", includeLocked, now)
+		clearedRegions = append(clearedRegions, k)
+	}
+	if len(clearedRegions) > 0 {
+		if err := h.saveRegionsLocked(); err != nil {
+			return clearedRegions, totalCleared, err
+		}
+	}
+	return clearedRegions, totalCleared, nil
+}
+
+func (h *hubStore) clearGroupLocked(g *RegionGroup, listType string, includeLocked bool, now time.Time) int {
+	ensureGroupMaps(g)
+	cleared := 0
 	switch listType {
 	case listTypeBlacklist:
 		for ip, e := range g.Entries {
-			if e.ListType == listTypeBlacklist && !e.Locked {
+			if e.ListType == listTypeBlacklist && (includeLocked || !e.Locked) {
 				delete(g.Entries, ip)
+				cleared++
 			}
 		}
 		g.BlacklistVotes = make(map[string][]string)
 		g.BlacklistResetAt = now
 	case listTypeForceTest:
 		for ip, e := range g.Entries {
-			if e.ListType == listTypeForceTest && !e.Locked {
+			if e.ListType == listTypeForceTest && (includeLocked || !e.Locked) {
 				delete(g.Entries, ip)
+				cleared++
 			}
 		}
 		g.ForceTestResetAt = now
 	case listTypeExempt:
 		for ip, e := range g.Entries {
-			if e.ListType == listTypeExempt && !e.Locked {
+			if e.ListType == listTypeExempt && (includeLocked || !e.Locked) {
 				delete(g.Entries, ip)
+				cleared++
 			}
 		}
 		g.ExemptResetAt = now
 	default:
 		for ip, e := range g.Entries {
-			if !e.Locked {
+			if includeLocked || !e.Locked {
 				delete(g.Entries, ip)
+				cleared++
 			}
 		}
 		g.BlacklistVotes = make(map[string][]string)
@@ -1274,7 +1336,143 @@ func (h *hubStore) manualClearGroup(regionKey, listType string) error {
 	}
 	g.Version++
 	g.UpdatedAt = now
-	return h.saveRegionsLocked()
+	return cleared
+}
+
+func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
+	if p.MaxLatencyMS != nil && (*p.MaxLatencyMS < 20 || *p.MaxLatencyMS > 10000) {
+		return errors.New("最大延迟必须在 20–10000 ms 之间。")
+	}
+	if p.CheckURL != nil && strings.TrimSpace(*p.CheckURL) != "" {
+		u, err := url.Parse(strings.TrimSpace(*p.CheckURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("可用性检测 URL 必须是有效的 http/https 地址。")
+		}
+		v := strings.TrimSpace(*p.CheckURL)
+		p.CheckURL = &v
+	}
+	if p.ProbeMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*p.ProbeMode))
+		if m != "tcp" && m != "http" {
+			return errors.New("探测模式仅支持 tcp 或 http。")
+		}
+		p.ProbeMode = &m
+	}
+	if p.SpeedMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*p.SpeedMode))
+		if m != "http" && m != "ws" {
+			return errors.New("测速模式仅支持 http 或 ws。")
+		}
+		p.SpeedMode = &m
+	}
+	if p.SpeedURL != nil && strings.TrimSpace(*p.SpeedURL) != "" {
+		u, err := url.Parse(strings.TrimSpace(*p.SpeedURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
+			return errors.New("测速地址 URL 必须是有效的 http/https/ws/wss 地址。")
+		}
+		v := strings.TrimSpace(*p.SpeedURL)
+		p.SpeedURL = &v
+	}
+	if p.SpeedStreams != nil && (*p.SpeedStreams < 1 || *p.SpeedStreams > 4) {
+		return errors.New("并发流数必须在 1–4 之间。")
+	}
+	if p.SpeedWarmupMS != nil && (*p.SpeedWarmupMS < 0 || *p.SpeedWarmupMS > 10000) {
+		return errors.New("跳过慢启动预热必须在 0–10000 ms 之间。")
+	}
+	if p.SpeedMinMBps != nil && (*p.SpeedMinMBps < 0 || *p.SpeedMinMBps > 10000) {
+		return errors.New("初筛测速门槛必须在 0–10000 MB/s 之间。")
+	}
+	if p.PostPoolMinMBps != nil && (*p.PostPoolMinMBps < 0 || *p.PostPoolMinMBps > 10000) {
+		return errors.New("入池后测速门槛必须在 0–10000 MB/s 之间。")
+	}
+	if p.BlacklistFailThreshold != nil && (*p.BlacklistFailThreshold < 1 || *p.BlacklistFailThreshold > 20) {
+		return errors.New("防误杀连续次数必须在 1–20 之间。")
+	}
+	if p.BlacklistFailWindowHours != nil && (*p.BlacklistFailWindowHours < 1 || *p.BlacklistFailWindowHours > 720) {
+		return errors.New("防误杀统计窗口必须在 1–720 小时之间。")
+	}
+	if p.ExemptMaxLatencyMS != nil && (*p.ExemptMaxLatencyMS < 20 || *p.ExemptMaxLatencyMS > 10000) {
+		return errors.New("免测延迟门槛必须在 20–10000 ms 之间。")
+	}
+	if p.BlacklistRetestIntervalHours != nil && (*p.BlacklistRetestIntervalHours < 1 || *p.BlacklistRetestIntervalHours > 720) {
+		return errors.New("黑名单重测间隔必须在 1–720 小时之间。")
+	}
+	return nil
+}
+
+func (h *hubStore) setRegionPolicy(regionKey string, incoming hubproto.RegionNodePolicy, clearSpeedToken bool) (hubproto.RegionConfigSyncPayload, error) {
+	reg := region.ParseKey(regionKey)
+	if !reg.IsSet() {
+		return hubproto.RegionConfigSyncPayload{}, errors.New("无效的地区分组。")
+	}
+	if err := validateRegionNodePolicy(&incoming); err != nil {
+		return hubproto.RegionConfigSyncPayload{}, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := reg.Key()
+	g := h.regions[key]
+	if g == nil {
+		g = &RegionGroup{Region: reg}
+		h.regions[key] = g
+	}
+	ensureGroupMaps(g)
+	var prevVer int64
+	var prevToken *string
+	if g.Policy != nil {
+		prevVer = g.Policy.Version
+		prevToken = g.Policy.SpeedToken
+	}
+	if clearSpeedToken {
+		empty := ""
+		incoming.SpeedToken = &empty
+	} else if incoming.SpeedToken != nil && strings.TrimSpace(*incoming.SpeedToken) == "" {
+		// Preserve previous token when admin leaves the password field blank while keeping token managed.
+		if prevToken != nil {
+			v := *prevToken
+			incoming.SpeedToken = &v
+		} else {
+			incoming.SpeedToken = nil
+		}
+	}
+	incoming.SpeedTokenSet = incoming.SpeedToken != nil && *incoming.SpeedToken != ""
+	incoming.Version = prevVer + 1
+	incoming.UpdatedAt = h.now().UTC()
+	cp := incoming
+	g.Policy = &cp
+	if err := h.saveRegionsLocked(); err != nil {
+		return hubproto.RegionConfigSyncPayload{}, err
+	}
+	out := cp
+	return hubproto.RegionConfigSyncPayload{
+		RegionKey: key,
+		Policy:    &out,
+	}, nil
+}
+
+func (h *hubStore) exportRegionConfig(regionKey string) *hubproto.RegionConfigSyncPayload {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	g := h.regions[regionKey]
+	if g == nil || g.Policy == nil {
+		return nil
+	}
+	cp := *g.Policy
+	cp.SpeedTokenSet = cp.SpeedToken != nil && *cp.SpeedToken != ""
+	return &hubproto.RegionConfigSyncPayload{
+		RegionKey: regionKey,
+		Policy:    &cp,
+	}
+}
+
+func (h *hubStore) regionManagedFields(regionKey string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	g := h.regions[regionKey]
+	if g == nil || g.Policy == nil {
+		return nil
+	}
+	return g.Policy.ManagedFieldNames()
 }
 
 func (h *hubStore) exportRegionLists(regionKey string) hubproto.RegionListsSyncPayload {
@@ -1340,6 +1538,7 @@ type RegionViewGroup struct {
 	ForceTest    []*RegionIPEntry
 	Exempt       []*RegionIPEntry
 	PendingVotes []PendingVoteView
+	Policy       *hubproto.RegionNodePolicy
 }
 
 func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
@@ -1359,6 +1558,7 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 			Region:    g.Region,
 			Version:   g.Version,
 			UpdatedAt: g.UpdatedAt,
+			Policy:    g.Policy.SanitizedCopy(),
 		}
 		regionMatch := q != "" && strings.Contains(strings.ToLower(g.Region.DisplayLabel()+" "+k), q)
 		for _, e := range g.Entries {

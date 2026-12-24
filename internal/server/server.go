@@ -43,6 +43,7 @@ type Server struct {
 	cfgStore *configStore
 	sessions *sessionStore
 	hub      *wsHub
+	adminWS  *adminWSHub
 	ota      *otaManager
 	verifier *verifyManager
 
@@ -91,6 +92,7 @@ func New(opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.hub = newWSHub(s, s.dataDir)
+	s.adminWS = newAdminWSHub(s)
 	s.ota = newOTAManager(s)
 	s.verifier = newVerifyManager(s)
 	s.mux = http.NewServeMux()
@@ -128,10 +130,16 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
-// Close stops background goroutines (scheduler).
+// Close stops background goroutines (scheduler, admin WS, OTA retries).
 func (s *Server) Close() {
 	s.stopOne.Do(func() {
 		close(s.stopCh)
+		if s.ota != nil {
+			s.ota.stopAllRetries()
+		}
+		if s.adminWS != nil {
+			s.adminWS.closeAll()
+		}
 	})
 }
 
@@ -153,8 +161,9 @@ func (s *Server) ListenAndServe() error {
 
 func (s *Server) registerRoutes() {
 	m := s.mux
-	// WebSocket endpoint for nodes (same port as Web UI).
+	// WebSocket endpoints (same port as Web UI).
 	m.HandleFunc(hubproto.DefaultWSPath, s.hub.handleWS)
+	m.HandleFunc("/ws/admin", s.handleAdminWS)
 	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -163,6 +172,7 @@ func (s *Server) registerRoutes() {
 	// Public auth & Shodan download routes.
 	m.HandleFunc("/login", s.handleLogin)
 	m.HandleFunc("/logout", s.handleLogout)
+	m.HandleFunc("/switch_tab", s.handleSwitchTab)
 	m.HandleFunc("/download/", s.handleDownload)
 	m.HandleFunc("/download_raw/", s.handleDownloadRawPublic)
 
@@ -194,6 +204,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/node/kick", s.requireAuth(s.handleHubNodeKick))
 	m.HandleFunc("/hub/node/delete", s.requireAuth(s.handleHubNodeDelete))
 	m.HandleFunc("/hub/node/note", s.requireAuth(s.handleHubNodeNote))
+	m.HandleFunc("/hub/node/remote_config", s.requireAuth(s.handleHubNodeRemoteConfig))
+	m.HandleFunc("/hub/node/remote_runtime", s.requireAuth(s.handleHubNodeRemoteRuntime))
+	m.HandleFunc("/hub/node/remote_action", s.requireAuth(s.handleHubNodeRemoteAction))
 
 	// Hub management: pairing passcodes (fixed / TOTP / one-time).
 	m.HandleFunc("/hub/auth/fixed", s.requireAuth(s.handleHubAuthFixed))
@@ -212,12 +225,15 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/lists/move", s.requireAuth(s.handleHubListsMove))
 	m.HandleFunc("/hub/lists/lock", s.requireAuth(s.handleHubListsLock))
 	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.handleHubListsClear))
+	m.HandleFunc("/hub/lists/clear_all", s.requireAuth(s.handleHubListsClearAll))
+	m.HandleFunc("/hub/lists/region_config", s.requireAuth(s.handleHubRegionConfigSave))
 	m.HandleFunc("/hub/lists/export", s.requireAuth(s.handleHubListsExport))
 
 	// OTA release relay & server self-update.
 	m.HandleFunc("/api/node/release", s.handleNodeReleaseDownload)
 	m.HandleFunc("/hub/ota/check", s.requireAuth(s.handleHubOTACheck))
 	m.HandleFunc("/hub/ota/push", s.requireAuth(s.handleHubOTAPush))
+	m.HandleFunc("/hub/ota/cancel_retry", s.requireAuth(s.handleHubOTACancelRetry))
 	m.HandleFunc("/hub/ota/upload", s.requireAuth(s.handleHubOTAUpload))
 	m.HandleFunc("/hub/ota/custom/delete", s.requireAuth(s.handleHubOTACustomDelete))
 	m.HandleFunc("/panel/check_update", s.requireAuth(s.handlePanelCheckUpdate))
@@ -244,6 +260,22 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) flashRedirect(w http.ResponseWriter, r *http.Request, msg, target string) {
 	if target == "" {
+		target = "/"
+	}
+	if u, err := url.Parse(target); err == nil && (u.Path == "" || u.Path == "/") && u.RawQuery != "" {
+		q := u.Query()
+		tab := q.Get("tab")
+		openReg := q.Get("open")
+		if tab != "" {
+			setCookieSimple(w, tabCookieName, normalizeTab(tab), 86400*7)
+		}
+		if q.Has("open") {
+			if openReg == "" {
+				setCookieSimple(w, openRegionCookieName, "", -1)
+			} else {
+				setCookieSimple(w, openRegionCookieName, openReg, 86400)
+			}
+		}
 		target = "/"
 	}
 	setFlash(w, msg)
@@ -289,9 +321,34 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		s.renderLogin(w, "", http.StatusOK)
 		return
 	}
-	tab := r.URL.Query().Get("tab")
-	search := r.URL.Query().Get("q")
-	openRegion := r.URL.Query().Get("open")
+	q := r.URL.Query()
+	tab := q.Get("tab")
+	if tab != "" {
+		tab = normalizeTab(tab)
+		setCookieSimple(w, tabCookieName, tab, 86400*7)
+	} else {
+		tab = normalizeTab(getCookieValue(r, tabCookieName))
+	}
+	search := q.Get("q")
+	if q.Has("q") {
+		if strings.TrimSpace(search) == "" {
+			setCookieSimple(w, listsSearchCookie, "", -1)
+		} else {
+			setCookieSimple(w, listsSearchCookie, strings.TrimSpace(search), 3600)
+		}
+	} else if tab == "lists" {
+		search = getCookieValue(r, listsSearchCookie)
+	}
+	openRegion := q.Get("open")
+	if q.Has("open") {
+		if strings.TrimSpace(openRegion) == "" {
+			setCookieSimple(w, openRegionCookieName, "", -1)
+		} else {
+			setCookieSimple(w, openRegionCookieName, strings.TrimSpace(openRegion), 86400)
+		}
+	} else if tab == "lists" {
+		openRegion = getCookieValue(r, openRegionCookieName)
+	}
 	s.renderDashboard(w, popFlash(w, r), tab, search, openRegion)
 }
 
@@ -766,6 +823,9 @@ func (s *Server) handleHubNodeToggle(w http.ResponseWriter, r *http.Request) {
 			n.AllowDownload = !n.AllowDownload
 		case "allow_ip_sources":
 			n.AllowIPSources = !n.AllowIPSources
+		case "allow_region_config":
+			next := !n.RegionConfigAllowed()
+			n.AllowRegionConfig = &next
 		}
 	})
 	if err != nil {
@@ -783,7 +843,12 @@ func (s *Server) handleHubNodeToggle(w http.ResponseWriter, r *http.Request) {
 		}
 	case "allow_ip_sources":
 		s.hub.pushCatalogToNode(nodeID)
+	case "allow_region_config":
+		if updated.RegionConfigAllowed() {
+			s.hub.pushRegionConfigToNode(nodeID)
+		}
 	}
+	s.notifyAdminState()
 	s.flashRedirect(w, r, fmt.Sprintf("已更新节点 %s 的权限设置。", updated.DeviceName), "/?tab=nodes")
 }
 
@@ -978,11 +1043,13 @@ func (s *Server) handleHubListsClear(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	regionKey := strings.TrimSpace(r.FormValue("region_key"))
 	listType := strings.TrimSpace(r.FormValue("list_type"))
-	if err := s.hub.store.manualClearGroup(regionKey, listType); err != nil {
+	includeLocked := r.FormValue("include_locked") == "1"
+	if _, err := s.hub.store.manualClearGroup(regionKey, listType, includeLocked); err != nil {
 		s.flashRedirect(w, r, "清空失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
+	s.notifyAdminState()
 	s.flashRedirect(w, r, "已清空该地区对应名单并通知在线节点。", listsRedirect(regionKey))
 }
 

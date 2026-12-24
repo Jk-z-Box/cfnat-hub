@@ -43,15 +43,16 @@ func profileSlug(name string) string {
 
 // SyncState tracks the last 3-list state pushed by the server so local vs remote entries stay loop-free.
 type SyncState struct {
-	LastRegionKey    string   `json:"last_region_key"`
-	Version          int64    `json:"version"`
-	RemoteBlacklist  []string `json:"remote_blacklist"`
-	RemoteForceTest  []string `json:"remote_force_test"`
-	RemoteExempt     []string `json:"remote_exempt"`
-	BlacklistResetAt int64    `json:"blacklist_reset_at,omitempty"`
-	ForceTestResetAt int64    `json:"force_test_reset_at,omitempty"`
-	ExemptResetAt    int64    `json:"exempt_reset_at,omitempty"`
-	LastSyncAt       string   `json:"last_sync_at,omitempty"`
+	LastRegionKey           string   `json:"last_region_key"`
+	Version                 int64    `json:"version"`
+	LastRegionPolicyVersion int64    `json:"last_region_policy_version,omitempty"`
+	RemoteBlacklist         []string `json:"remote_blacklist"`
+	RemoteForceTest         []string `json:"remote_force_test"`
+	RemoteExempt            []string `json:"remote_exempt"`
+	BlacklistResetAt        int64    `json:"blacklist_reset_at,omitempty"`
+	ForceTestResetAt        int64    `json:"force_test_reset_at,omitempty"`
+	ExemptResetAt           int64    `json:"exempt_reset_at,omitempty"`
+	LastSyncAt              string   `json:"last_sync_at,omitempty"`
 }
 
 // Status captures the live node hub connection status for the Web UI and SSE stream.
@@ -92,13 +93,15 @@ type Status struct {
 
 // Callbacks connects hubclient to the node App.
 type Callbacks struct {
-	GetConfig      func() config.Config
-	SaveToken      func(token string) error
-	GetLocalLists  func() (blacklist, forceTest, exempt []string)
-	ApplySyncLists func(syncPayload hubproto.RegionListsSyncPayload) error
-	OnIPSources    func(updatedProfiles []string)
-	OnNodeUpdate   func(ctx context.Context, req hubproto.NodeUpdatePayload)
-	GetRuntimeInfo func() nodeota.RuntimeInfo
+	GetConfig         func() config.Config
+	SaveToken         func(token string) error
+	GetLocalLists     func() (blacklist, forceTest, exempt []string)
+	ApplySyncLists    func(syncPayload hubproto.RegionListsSyncPayload) error
+	ApplyRegionConfig func(syncPayload hubproto.RegionConfigSyncPayload) error
+	HandleNodeRPC     func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload
+	OnIPSources       func(updatedProfiles []string)
+	OnNodeUpdate      func(ctx context.Context, req hubproto.NodeUpdatePayload)
+	GetRuntimeInfo    func() nodeota.RuntimeInfo
 }
 
 // Client manages the persistent WebSocket connection from a node to the management server.
@@ -859,12 +862,14 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		MinMBps:              c.cb.GetConfig().PostPoolSpeedTest.MinMBps,
 		SpeedMode:            c.cb.GetConfig().SpeedTest.Mode,
 		SpeedStreams:         c.cb.GetConfig().SpeedTest.Streams,
-		AuthHMAC:             hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
-		SubscribedProfiles:   cfg.SelectedProfiles,
-		LastRegionKey:        syncSt.LastRegionKey,
-		LastBlacklistResetAt: syncSt.BlacklistResetAt,
-		LastForceTestResetAt: syncSt.ForceTestResetAt,
-		LastExemptResetAt:    syncSt.ExemptResetAt,
+		AuthHMAC:                hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
+		SubscribedProfiles:      cfg.SelectedProfiles,
+		LastRegionKey:           syncSt.LastRegionKey,
+		LastBlacklistResetAt:    syncSt.BlacklistResetAt,
+		LastForceTestResetAt:    syncSt.ForceTestResetAt,
+		LastExemptResetAt:       syncSt.ExemptResetAt,
+		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig},
+		LastRegionPolicyVersion: syncSt.LastRegionPolicyVersion,
 	})
 	if err != nil {
 		return err, false, false
@@ -996,6 +1001,11 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		<-writerDone
 	}()
 
+	// Apply initial region unified node policy if enabled and sent on connect.
+	if okPayload.RegionConfig != nil && okPayload.RegionConfig.Policy != nil && okPayload.RegionConfig.Policy.Enabled {
+		c.handleRegionConfigSync(*okPayload.RegionConfig)
+	}
+
 	// Deliver any pending post-restart OTA result (success or rollback failure).
 	c.mu.Lock()
 	startupUpd := c.pendingStartupUpdate
@@ -1062,6 +1072,34 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 			if err := c.cb.ApplySyncLists(syncPayload); err != nil {
 				c.logger.Warn("应用管理端地区名单同步失败", "error", err)
 			}
+
+		case hubproto.TypeRegionConfigSync:
+			rc, err := hubproto.DecodePayload[hubproto.RegionConfigSyncPayload](in)
+			if err != nil {
+				continue
+			}
+			c.handleRegionConfigSync(rc)
+
+		case hubproto.TypeNodeRPCRequest:
+			req, err := hubproto.DecodePayload[hubproto.NodeRPCRequestPayload](in)
+			if err != nil || req.RequestID == "" {
+				continue
+			}
+			go func(r hubproto.NodeRPCRequestPayload) {
+				if c.cb.HandleNodeRPC == nil {
+					c.sendEnvelope(hubproto.TypeNodeRPCResponse, hubproto.NodeRPCResponsePayload{
+						RequestID: r.RequestID,
+						OK:        false,
+						Error:     "节点未启用远程配置处理器",
+					})
+					return
+				}
+				rpcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				resp := c.cb.HandleNodeRPC(rpcCtx, r)
+				resp.RequestID = r.RequestID
+				c.sendEnvelope(hubproto.TypeNodeRPCResponse, resp)
+			}(req)
 
 		case hubproto.TypeProfilesCatalog:
 			cat, err := hubproto.DecodePayload[hubproto.ProfilesCatalogPayload](in)
@@ -1157,6 +1195,34 @@ func (c *Client) PruneUnselectedCaches(selected []string) {
 			_ = os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}
+}
+
+func (c *Client) handleRegionConfigSync(rc hubproto.RegionConfigSyncPayload) {
+	if rc.Policy == nil || !rc.Policy.Enabled {
+		return
+	}
+	if c.cb.ApplyRegionConfig == nil {
+		return
+	}
+	ack := hubproto.RegionConfigAckPayload{
+		RegionKey: rc.RegionKey,
+		Version:   rc.Policy.Version,
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := c.cb.ApplyRegionConfig(rc); err != nil {
+		ack.Applied = false
+		ack.Error = err.Error()
+		c.logger.Warn("应用管理端地区统一配置失败", "region", rc.RegionKey, "version", rc.Policy.Version, "error", err)
+	} else {
+		ack.Applied = true
+		c.mu.Lock()
+		c.syncState.LastRegionPolicyVersion = rc.Policy.Version
+		st := c.syncState
+		c.mu.Unlock()
+		_ = c.saveSyncState(st)
+		c.NotifyProfileUpdate()
+	}
+	c.sendEnvelope(hubproto.TypeRegionConfigAck, ack)
 }
 
 func (c *Client) setError(msg string) {

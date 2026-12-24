@@ -1,0 +1,355 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+)
+
+const (
+	tabCookieName        = "cfnat_tab"
+	openRegionCookieName = "cfnat_open_region"
+	listsSearchCookie    = "cfnat_lists_q"
+)
+
+func normalizeTab(tab string) string {
+	switch strings.TrimSpace(tab) {
+	case "overview", "profiles", "nodes", "lists", "auth", "backup", "settings":
+		return strings.TrimSpace(tab)
+	default:
+		return "overview"
+	}
+}
+
+func setCookieSimple(w http.ResponseWriter, name, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    url.QueryEscape(value),
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: false,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func getCookieValue(r *http.Request, name string) string {
+	c, err := r.Cookie(name)
+	if err != nil {
+		return ""
+	}
+	v, err := url.QueryUnescape(c.Value)
+	if err != nil {
+		return c.Value
+	}
+	return v
+}
+
+func (s *Server) flashTabRedirect(w http.ResponseWriter, r *http.Request, msg, tab, openRegion string) {
+	if tab != "" {
+		setCookieSimple(w, tabCookieName, normalizeTab(tab), 86400*7)
+	}
+	if openRegion != "" {
+		setCookieSimple(w, openRegionCookieName, openRegion, 86400)
+	}
+	setFlash(w, msg)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleSwitchTab(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthed(r) {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	_ = r.ParseForm()
+	tab := normalizeTab(r.FormValue("tab"))
+	setCookieSimple(w, tabCookieName, tab, 86400*7)
+	if r.Form.Has("open") {
+		openVal := strings.TrimSpace(r.FormValue("open"))
+		if openVal == "" {
+			setCookieSimple(w, openRegionCookieName, "", -1)
+		} else {
+			setCookieSimple(w, openRegionCookieName, openVal, 86400)
+		}
+	}
+	if r.Form.Has("q") {
+		qVal := strings.TrimSpace(r.FormValue("q"))
+		if qVal == "" {
+			setCookieSimple(w, listsSearchCookie, "", -1)
+		} else {
+			setCookieSimple(w, listsSearchCookie, qVal, 3600)
+		}
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) handleHubListsClearAll(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	scope := strings.TrimSpace(r.FormValue("scope")) // "region" | "all"
+	includeLocked := r.FormValue("include_locked") == "1"
+	if scope == "all" {
+		regions, count, err := s.hub.store.manualClearAllRegions(includeLocked)
+		if err != nil {
+			s.flashTabRedirect(w, r, "全局清空三表失败："+err.Error(), "lists", "")
+			return
+		}
+		s.hub.BroadcastAllRegionLists()
+		s.notifyAdminState()
+		s.emitAdminAlert("warn", fmt.Sprintf("已一键清除全部 %d 个地区的 %d 条名单记录（含锁定：%v）", len(regions), count, includeLocked))
+		s.flashTabRedirect(w, r, fmt.Sprintf("已清空全部 %d 个地区的三表名单（共清除 %d 条，已保留分组水位线并广播给所有在线节点）。", len(regions), count), "lists", "")
+		return
+	}
+
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	if regionKey == "" {
+		s.flashTabRedirect(w, r, "缺少地区分组标识。", "lists", "")
+		return
+	}
+	count, err := s.hub.store.manualClearGroup(regionKey, "", includeLocked)
+	if err != nil {
+		s.flashTabRedirect(w, r, "清空本区三表失败："+err.Error(), "lists", regionKey)
+		return
+	}
+	s.hub.BroadcastRegionLists(regionKey)
+	s.notifyAdminState()
+	s.emitAdminAlert("info", fmt.Sprintf("已清除地区 %s 的全部三表名单（共 %d 条）", regionKey, count))
+	s.flashTabRedirect(w, r, fmt.Sprintf("已清空地区 %s 的全部三表名单（共清除 %d 条，已通知同地区在线节点）。", regionKey, count), "lists", regionKey)
+}
+
+func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	regionKey := strings.TrimSpace(r.FormValue("region_key"))
+	if regionKey == "" {
+		s.flashTabRedirect(w, r, "缺少地区分组标识。", "lists", "")
+		return
+	}
+	var p hubproto.RegionNodePolicy
+	p.Enabled = r.FormValue("policy_enabled") == "1"
+
+	parseIntPtr := func(enKey, valKey string) (*int, error) {
+		if r.FormValue(enKey) != "1" {
+			return nil, nil
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(r.FormValue(valKey)))
+		if err != nil {
+			return nil, fmt.Errorf("字段 %s 必须是有效整数", valKey)
+		}
+		return &v, nil
+	}
+	parseFloatPtr := func(enKey, valKey string) (*float64, error) {
+		if r.FormValue(enKey) != "1" {
+			return nil, nil
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue(valKey)), 64)
+		if err != nil {
+			return nil, fmt.Errorf("字段 %s 必须是有效数字", valKey)
+		}
+		return &v, nil
+	}
+	parseBoolPtr := func(enKey, valKey string) *bool {
+		if r.FormValue(enKey) != "1" {
+			return nil
+		}
+		b := r.FormValue(valKey) == "1"
+		return &b
+	}
+	parseStrPtr := func(enKey, valKey string) *string {
+		if r.FormValue(enKey) != "1" {
+			return nil
+		}
+		v := strings.TrimSpace(r.FormValue(valKey))
+		return &v
+	}
+
+	var err error
+	if p.MaxLatencyMS, err = parseIntPtr("m_max_latency_ms", "max_latency_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.CheckURL = parseStrPtr("m_check_url", "check_url")
+	p.ProbeMode = parseStrPtr("m_probe_mode", "probe_mode")
+
+	p.SpeedTestEnabled = parseBoolPtr("m_speed_test_enabled", "speed_test_enabled")
+	p.SpeedMode = parseStrPtr("m_speed_mode", "speed_mode")
+	p.SpeedURL = parseStrPtr("m_speed_url", "speed_url")
+	p.SpeedToken = parseStrPtr("m_speed_token", "speed_token")
+	clearToken := r.FormValue("clear_speed_token") == "1"
+	if p.SpeedStreams, err = parseIntPtr("m_speed_streams", "speed_streams"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.SpeedWarmupMS, err = parseIntPtr("m_speed_warmup_ms", "speed_warmup_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.SpeedEarlyStop = parseBoolPtr("m_speed_early_stop", "speed_early_stop")
+	if p.SpeedMinMBps, err = parseFloatPtr("m_speed_min_mbps", "speed_min_mbps"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	p.PostPoolEnabled = parseBoolPtr("m_post_pool_enabled", "post_pool_enabled")
+	if p.PostPoolMinMBps, err = parseFloatPtr("m_post_pool_min_mbps", "post_pool_min_mbps"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.AutoBlacklist = parseBoolPtr("m_auto_blacklist", "auto_blacklist")
+	if p.BlacklistFailThreshold, err = parseIntPtr("m_blacklist_fail_threshold", "blacklist_fail_threshold"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.BlacklistFailWindowHours, err = parseIntPtr("m_blacklist_fail_window_hours", "blacklist_fail_window_hours"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	p.ExemptEnabled = parseBoolPtr("m_exempt_enabled", "exempt_enabled")
+	if p.ExemptMaxLatencyMS, err = parseIntPtr("m_exempt_max_latency_ms", "exempt_max_latency_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	p.BlacklistRetestEnabled = parseBoolPtr("m_blacklist_retest_enabled", "blacklist_retest_enabled")
+	if p.BlacklistRetestIntervalHours, err = parseIntPtr("m_blacklist_retest_interval_hours", "blacklist_retest_interval_hours"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	saved, err := s.hub.store.setRegionPolicy(regionKey, p, clearToken)
+	if err != nil {
+		s.flashTabRedirect(w, r, "保存地区统一配置失败："+err.Error(), "lists", regionKey)
+		return
+	}
+	sent := 0
+	if saved.Policy != nil && saved.Policy.Enabled {
+		sent = s.hub.BroadcastRegionConfig(regionKey)
+	}
+	s.notifyAdminState()
+	if saved.Policy != nil && saved.Policy.Enabled {
+		s.flashTabRedirect(w, r, fmt.Sprintf("地区 %s 统一节点配置已保存（v%d，托管 %d 项），已下发给 %d 台在线节点。", regionKey, saved.Policy.Version, len(saved.Policy.ManagedFieldNames()), sent), "lists", regionKey)
+	} else {
+		s.flashTabRedirect(w, r, fmt.Sprintf("地区 %s 统一节点配置已保存为停用状态（v%d）。", regionKey, saved.Policy.Version), "lists", regionKey)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	if r.Method == http.MethodPost {
+		var reqBody struct {
+			NodeID string         `json:"node_id"`
+			Patch  map[string]any `json:"patch"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
+			return
+		}
+		if reqBody.NodeID != "" {
+			nodeID = strings.TrimSpace(reqBody.NodeID)
+		}
+		node, ok := s.hub.store.getNode(nodeID)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
+			return
+		}
+		// Enforce region-managed field locking when node follows region policy.
+		patch := reqBody.Patch
+		if patch == nil {
+			patch = map[string]any{}
+		}
+		if node.RegionConfigAllowed() && node.Region.IsSet() {
+			for _, f := range s.hub.store.regionManagedFields(node.Region.Key()) {
+				delete(patch, f)
+				if f == "speed_token" {
+					delete(patch, "clear_speed_token")
+				}
+			}
+		}
+		resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "set_config", patch)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if !resp.OK {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
+			return
+		}
+		s.notifyAdminState()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+		return
+	}
+
+	// GET: fetch current sanitized config + region managed field lock list.
+	node, ok := s.hub.store.getNode(nodeID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
+		return
+	}
+	resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "get_config", nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !resp.OK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
+		return
+	}
+	var managed []string
+	if node.RegionConfigAllowed() && node.Region.IsSet() {
+		managed = s.hub.store.regionManagedFields(node.Region.Key())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"node_id":             node.NodeID,
+		"device_name":         node.DeviceName,
+		"region_label":        node.Region.DisplayLabel(),
+		"allow_region_config": node.RegionConfigAllowed(),
+		"managed_fields":      managed,
+		"config":              json.RawMessage(resp.Data),
+	})
+}
+
+func (s *Server) handleHubNodeRemoteRuntime(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "get_runtime", nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !resp.OK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+}
+
+func (s *Server) handleHubNodeRemoteAction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		NodeID string `json:"node_id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
+		return
+	}
+	resp, err := s.hub.CallNodeRPC(r.Context(), strings.TrimSpace(body.NodeID), "action", map[string]string{"action": strings.TrimSpace(body.Action)})
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if !resp.OK {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
+		return
+	}
+	s.notifyAdminState()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+}
