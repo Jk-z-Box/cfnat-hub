@@ -139,6 +139,7 @@ type App struct {
 	proxy                  *proxy.Server
 	dns                    *cloudflare.Client
 	hubClient              *hubclient.Client
+	liveWatch              *nodeLiveWatch
 	otaMgr                 *nodeota.Manager
 	runCtx                 context.Context
 	version                string
@@ -189,6 +190,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		cfg: cfg, logger: logger, scanner: s,
 		proxy:          proxy.New(cfg.Listen, cfg.TargetPort, cfg.DialTimeout.Value(), logger),
 		dns:            cloudflare.New(cfg.DNS),
+		liveWatch:      newNodeLiveWatch(),
 		otaMgr:         nodeota.NewManager(filepath.Dir(cfg.StateFile), configPath, version),
 		version:        version,
 		configPath:     configPath,
@@ -224,6 +226,9 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		},
 		HandleNodeRPC: func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload {
 			return app.handleHubNodeRPC(ctx, req)
+		},
+		OnWatchControl: func(ctrl hubproto.NodeWatchControlPayload) {
+			app.handleHubWatchControl(ctrl)
 		},
 		OnIPSources: func(updatedProfiles []string) {
 			app.logger.Info("已从管理端更新共享 IP 源缓存", "profiles", updatedProfiles)

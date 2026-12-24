@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,4 +214,49 @@ func TestRemoteConfigV2AndRawConfigFileGuardrails(t *testing.T) {
 	if a.cfg.SpeedTest.Token != "SP_TOK_123" || a.cfg.Web.PasswordSHA256 != webHash || a.cfg.Management.PasswordSHA256 != mgmtHash {
 		t.Fatalf("redacted secrets were clobbered: sp=%q web=%q mgmt=%q", a.cfg.SpeedTest.Token, a.cfg.Web.PasswordSHA256, a.cfg.Management.PasswordSHA256)
 	}
+}
+
+func TestBuildRuntimeSnapshotAllTargetsAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.7.0", filepath.Join(dir, "config.json"))
+
+	// Seed 78 healthy targets (>50) and 3 recovery entries.
+	targets := make([]TargetState, 0, 78)
+	for i := 1; i <= 78; i++ {
+		targets = append(targets, TargetState{
+			IP:        netip.MustParseAddr(fmt.Sprintf("1.1.1.%d", i)),
+			LatencyMS: int64(20 + i),
+			Status:    "healthy",
+		})
+	}
+	rec := []TargetState{
+		{IP: netip.MustParseAddr("2.2.2.1"), Status: "cooling", LastError: "timeout"},
+		{IP: netip.MustParseAddr("2.2.2.2"), Status: "cooling", LastError: "reset"},
+		{IP: netip.MustParseAddr("2.2.2.3"), Status: "cooling", LastError: "eof"},
+	}
+	a.mu.Lock()
+	a.state.Targets = targets
+	a.state.Recovery = rec
+	a.mu.Unlock()
+
+	snap := a.buildRuntimeSnapshot(context.Background(), false)
+	gotTargets := snap["targets"].([]TargetState)
+	gotRecovery := snap["recovery"].([]TargetState)
+	if len(gotTargets) != 78 || snap["targets_total"].(int) != 78 {
+		t.Fatalf("expected all 78 targets without 50-cap, got len=%d total=%v", len(gotTargets), snap["targets_total"])
+	}
+	if len(gotRecovery) != 3 || snap["recovery_count"].(int) != 3 {
+		t.Fatalf("expected 3 recovery entries, got len=%d total=%v", len(gotRecovery), snap["recovery_count"])
+	}
+	if _, hasLogs := snap["logs"]; hasLogs {
+		t.Fatalf("expected includeLogs=false to omit logs")
+	}
+	// Verify handleHubWatchControl starts/stops cleanly with no race.
+	a.handleHubWatchControl(hubproto.NodeWatchControlPayload{Runtime: true, Logs: false, TTLSec: 5})
+	a.broadcastState()
+	a.handleHubWatchControl(hubproto.NodeWatchControlPayload{Runtime: false, Logs: false})
 }

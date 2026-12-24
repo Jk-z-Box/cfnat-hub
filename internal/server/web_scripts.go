@@ -244,7 +244,7 @@ func writeClearAllModal(b *strings.Builder) {
 func writeRemoteNodeModal(b *strings.Builder) {
 	b.WriteString(`<dialog id="remote-node-modal" class="modal"><div class="modal-shell">
   <div class="modal-head">
-    <div><h2 id="rn-title" style="margin:0;">远程管理节点</h2><div id="rn-sub" class="small" style="margin-top:2px;"></div></div>
+    <div><h2 id="rn-title" style="margin:0;display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;"><span>远程管理节点</span><span id="rn-live-pill" class="badge" style="display:none;font-size:12px;"></span></h2><div id="rn-sub" class="small" style="margin-top:2px;"></div></div>
     <button type="button" class="ghost sm" onclick="document.getElementById('remote-node-modal').close()">关闭</button>
   </div>
   <div class="modal-subtabs">
@@ -408,20 +408,31 @@ func writeRemoteNodeModal(b *strings.Builder) {
     <div id="rn-pane-rt" style="display:none;">
       <div class="actions" style="margin:0 0 12px;">
         <button type="button" class="sm" onclick="rnAction('scan')">立即扫描</button>
-        <button type="button" class="sec sm" onclick="rnAction('toggle_pause')">暂停/恢复扫描</button>
-        <button type="button" class="sec sm" onclick="rnAction('toggle_proxy')">暂停/恢复转发</button>
+        <button type="button" class="sec sm" id="rn-btn-pause" onclick="rnAction('toggle_pause')">暂停/恢复扫描</button>
+        <button type="button" class="sec sm" id="rn-btn-proxy" onclick="rnAction('toggle_proxy')">暂停/恢复转发</button>
         <button type="button" class="danger sm" onclick="if(confirm('确认远程重启该节点进程？')) rnAction('restart')">重启节点进程</button>
         <button type="button" class="ghost sm" onclick="loadRNRuntime()">刷新状态</button>
       </div>
       <div id="rn-rt-summary" class="grid" style="margin-bottom:10px;"></div>
-      <div class="table-wrap" style="max-height:360px;overflow:auto;">
+      <div id="rn-rt-progress" style="display:none;margin-bottom:10px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:#f8fafc;font-size:13px;"></div>
+      <div class="small" style="font-weight:600;margin:8px 0 4px;" id="rn-rt-title">健康转发池 (0)</div>
+      <div id="rn-rt-table-wrap" class="table-wrap" style="max-height:360px;overflow:auto;">
         <table><thead><tr><th>IP</th><th>状态</th><th>延迟</th><th>测速</th><th>Colo</th></tr></thead><tbody id="rn-rt-tbody"></tbody></table>
       </div>
+      <details id="rn-rec-details" class="sub-group" style="margin-top:10px;">
+        <summary><span><span class="group-caret"></span>冷却恢复池</span><span id="rn-rec-badge" class="badge">0</span></summary>
+        <div id="rn-rec-table-wrap" class="table-wrap" style="max-height:260px;overflow:auto;margin-top:8px;">
+          <table><thead><tr><th>IP</th><th>状态</th><th>延迟</th><th>最近错误 / 时间</th></tr></thead><tbody id="rn-rec-tbody"></tbody></table>
+        </div>
+      </details>
     </div>
 
     <div id="rn-pane-logs" style="display:none;">
-      <div class="actions" style="margin:0 0 8px;"><button type="button" class="ghost sm" onclick="loadRNRuntime()">刷新日志</button></div>
-      <pre id="rn-logs-pre" style="max-height:420px;margin:0;font-size:12px;">加载中...</pre>
+      <div class="actions" style="margin:0 0 8px;">
+        <button type="button" class="ghost sm" onclick="loadRNRuntime()">手动刷新</button>
+        <button type="button" class="sec sm" id="rn-logs-follow-btn" style="display:none;" onclick="followRNLogs()">回到最新</button>
+      </div>
+      <pre id="rn-logs-pre" style="max-height:420px;margin:0;font-size:12px;overflow:auto;">加载中...</pre>
     </div>
   </div>
   <div class="modal-foot">
@@ -510,19 +521,102 @@ let _rnManaged = new Set();
 let _rnSchemaVer = 2;
 let _rnStandaloneLists = false;
 let _rnRawLoaded = false;
+let _rnActiveTab = 'cfg';
+let _rnLogLines = [];
+let _rnLogAutoScroll = true;
+let _rnLiveCapable = true;
+
+function setRNLivePill(kind, text) {
+  const pill = document.getElementById('rn-live-pill');
+  if (!pill) return;
+  if (!text) { pill.style.display = 'none'; return; }
+  pill.style.display = '';
+  pill.className = 'badge ' + (kind || '');
+  pill.textContent = text;
+}
+function syncRNWatch() {
+  const dlg = document.getElementById('remote-node-modal');
+  if (!dlg || !dlg.open || !_rnNodeID) return;
+  if (!_adminWS || _adminWS.readyState !== WebSocket.OPEN) {
+    if (_rnActiveTab === 'rt' || _rnActiveTab === 'logs') setRNLivePill('warn', '○ 实时通道重连中');
+    return;
+  }
+  if (_rnActiveTab === 'rt') {
+    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, runtime: true, logs: false }));
+  } else if (_rnActiveTab === 'logs') {
+    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, runtime: false, logs: true }));
+  } else {
+    _adminWS.send(JSON.stringify({ type: 'unwatch_node' }));
+    setRNLivePill('', '');
+  }
+}
+function stopRNWatch() {
+  if (_adminWS && _adminWS.readyState === WebSocket.OPEN) {
+    try { _adminWS.send(JSON.stringify({ type: 'unwatch_node' })); } catch {}
+  }
+  setRNLivePill('', '');
+}
+function followRNLogs() {
+  _rnLogAutoScroll = true;
+  const pre = document.getElementById('rn-logs-pre');
+  if (pre) pre.scrollTop = pre.scrollHeight;
+  const fb = document.getElementById('rn-logs-follow-btn');
+  if (fb) fb.style.display = 'none';
+}
+(function bindRNModalEvents() {
+  const dlg = document.getElementById('remote-node-modal');
+  if (dlg) {
+    dlg.addEventListener('close', () => stopRNWatch());
+    dlg.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('.copy-ip-btn[data-copy-ip]');
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const ip = btn.dataset.copyIp || '';
+      if (!ip) return;
+      try {
+        await navigator.clipboard.writeText(ip);
+        const old = btn.textContent;
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = old; }, 900);
+      } catch {
+        window.prompt('请手动复制 IP', ip);
+      }
+    });
+  }
+  const pre = document.getElementById('rn-logs-pre');
+  if (pre) {
+    pre.addEventListener('scroll', () => {
+      const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 28;
+      _rnLogAutoScroll = nearBottom;
+      const fb = document.getElementById('rn-logs-follow-btn');
+      if (fb) fb.style.display = nearBottom ? 'none' : '';
+    });
+  }
+})();
+
 function openRemoteNodeModal(nodeID, deviceName) {
+  stopRNWatch();
   _rnNodeID = nodeID;
   _rnManaged = new Set();
   _rnSchemaVer = 2;
   _rnStandaloneLists = false;
   _rnRawLoaded = false;
+  _rnActiveTab = 'cfg';
+  _rnLogLines = [];
+  _rnLogAutoScroll = true;
+  _rnLiveCapable = true;
   const rawDet = document.getElementById('rn-raw-details');
   if (rawDet) rawDet.open = false;
   const rawTA = document.getElementById('rn-raw-json');
   if (rawTA) rawTA.value = '';
+  const recDet = document.getElementById('rn-rec-details');
+  if (recDet) recDet.open = false;
   const dlg = document.getElementById('remote-node-modal');
-  document.getElementById('rn-title').textContent = '远程管理节点：' + deviceName;
+  const titleSpan = document.querySelector('#rn-title span');
+  if (titleSpan) titleSpan.textContent = '远程管理节点：' + deviceName;
   document.getElementById('rn-sub').textContent = '节点 ID：' + nodeID;
+  setRNLivePill('', '');
   showRNBanner('', '');
   switchRNTab('cfg');
   dlg.showModal();
@@ -539,12 +633,21 @@ function showRNBanner(kind, text) {
   else { el.style.background = '#edf7ed'; el.style.color = '#14532d'; el.style.border = '1px solid #b9dfbc'; }
 }
 function switchRNTab(tab) {
+  _rnActiveTab = tab;
   document.querySelectorAll('[data-rn-tab]').forEach(b => b.classList.toggle('active', b.dataset.rnTab === tab));
   document.getElementById('rn-pane-cfg').style.display = tab === 'cfg' ? '' : 'none';
   document.getElementById('rn-pane-rt').style.display = tab === 'rt' ? '' : 'none';
   document.getElementById('rn-pane-logs').style.display = tab === 'logs' ? '' : 'none';
   document.getElementById('rn-save-btn').style.display = tab === 'cfg' ? '' : 'none';
-  if (tab === 'rt' || tab === 'logs') loadRNRuntime();
+  if (tab === 'rt' || tab === 'logs') {
+    if (_adminWS && _adminWS.readyState === WebSocket.OPEN) {
+      syncRNWatch();
+    } else {
+      loadRNRuntime();
+    }
+  } else {
+    syncRNWatch();
+  }
 }
 async function fetchJSON(url, opts = {}) {
   const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
@@ -916,6 +1019,95 @@ async function saveRNRawConfig() {
     btn.disabled = false;
   }
 }
+function ipCopyHTML(ip) {
+  const s = escHTML(ip);
+  return '<code>' + s + '</code> <button type="button" class="ghost sm copy-ip-btn" data-copy-ip="' + s + '" style="padding:2px 6px;font-size:11px;line-height:1.3;">复制</button>';
+}
+function renderRNRuntime(rt) {
+  if (!rt) return;
+  const pauseBtn = document.getElementById('rn-btn-pause');
+  if (pauseBtn) pauseBtn.textContent = rt.scan_paused ? '恢复扫描' : '暂停扫描';
+  const proxyBtn = document.getElementById('rn-btn-proxy');
+  if (proxyBtn) proxyBtn.textContent = rt.proxy_enabled ? '暂停转发' : '恢复转发';
+
+  const primHTML = rt.primary_ip ? ipCopyHTML(rt.primary_ip) : '-';
+  const targets = rt.targets || [];
+  const recovery = rt.recovery || [];
+  const targetsTotal = rt.targets_total != null ? rt.targets_total : targets.length;
+  const recTotal = rt.recovery_count != null ? rt.recovery_count : recovery.length;
+
+  document.getElementById('rn-rt-summary').innerHTML =
+    '<div class="card"><div class="k">节点状态</div><div class="v">' + escHTML(rt.status || '-') + '</div><div class="s">' + (rt.proxy_enabled ? '转发中' : '转发暂停') + ' · ' + (rt.scan_paused ? '扫描暂停' : '扫描正常') + '</div></div>' +
+    '<div class="card"><div class="k">主用 IP</div><div class="v" style="font-size:15px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' + primHTML + '</div><div class="s">监听：' + escHTML(rt.listen || '-') + '</div></div>' +
+    '<div class="card"><div class="k">健康目标 / 冷却</div><div class="v">' + escHTML(targetsTotal) + ' / ' + escHTML(recTotal) + '</div><div class="s">最大延迟：' + escHTML(rt.max_latency || '-') + '</div></div>';
+
+  const progBox = document.getElementById('rn-rt-progress');
+  if (progBox) {
+    const parts = [];
+    const sc = rt.scan || {};
+    if (sc.in_progress || sc.status === 'scanning' || sc.running) {
+      const total = sc.total || sc.candidates || 0;
+      const done = sc.checked || sc.tested || sc.completed || 0;
+      const pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : 0;
+      parts.push('<div><strong>扫描进行中：</strong>' + escHTML(sc.stage || sc.phase || '筛选中') + (total ? '（' + done + '/' + total + '，' + pct + '%）' : '') + '</div>' + (total ? '<div class="pbar"><div class="pbar-fill" style="width:' + pct + '%"></div></div>' : ''));
+    }
+    const pp = rt.post_pool_speed || {};
+    if (pp.in_progress) {
+      const pct = pp.total > 0 ? Math.min(100, Math.round((pp.checked || 0) * 100 / pp.total)) : 0;
+      const curInfo = pp.current_ip ? (' · 当前：' + escHTML(pp.current_ip)) : '';
+      const spdInfo = pp.last_speed_mbps ? (' · 上个：' + Number(pp.last_speed_mbps).toFixed(2) + ' MB/s') : '';
+      parts.push('<div style="margin-top:' + (parts.length ? '6px' : '0') + ';"><strong>入池后测速中：</strong>' + (pp.checked || 0) + '/' + (pp.total || 0) + '（剔除 ' + (pp.removed || 0) + '，跳过 ' + (pp.skipped || 0) + '）' + curInfo + spdInfo + '</div><div class="pbar"><div class="pbar-fill" style="width:' + pct + '%"></div></div>');
+    }
+    if (parts.length) { progBox.style.display = ''; progBox.innerHTML = parts.join(''); }
+    else { progBox.style.display = 'none'; progBox.innerHTML = ''; }
+  }
+
+  const rtTitle = document.getElementById('rn-rt-title');
+  if (rtTitle) rtTitle.textContent = '健康转发池 (' + targets.length + ')';
+  const rtWrap = document.getElementById('rn-rt-table-wrap');
+  const prevRTScroll = rtWrap ? rtWrap.scrollTop : 0;
+  const tb = document.getElementById('rn-rt-tbody');
+  let rtRows = '';
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i];
+    const sp = t.speed_mbps ? Number(t.speed_mbps).toFixed(2) + ' MB/s' : '-';
+    rtRows += '<tr><td style="white-space:nowrap;">' + ipCopyHTML(t.ip) + '</td><td>' + escHTML(t.status || '-') + '</td><td>' + escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-') + '</td><td>' + escHTML(sp) + '</td><td>' + escHTML(t.colo || '-') + '</td></tr>';
+  }
+  tb.innerHTML = rtRows || '<tr><td colspan="5" class="small">暂无健康目标</td></tr>';
+  if (rtWrap) rtWrap.scrollTop = prevRTScroll;
+
+  const recBadge = document.getElementById('rn-rec-badge');
+  if (recBadge) recBadge.textContent = String(recTotal);
+  const recWrap = document.getElementById('rn-rec-table-wrap');
+  const prevRecScroll = recWrap ? recWrap.scrollTop : 0;
+  const rtb = document.getElementById('rn-rec-tbody');
+  if (rtb) {
+    let recRows = '';
+    for (let i = 0; i < recovery.length; i++) {
+      const r = recovery[i];
+      const errOrAt = r.last_error || (r.checked_at ? String(r.checked_at).replace('T', ' ').slice(0, 19) : '-');
+      recRows += '<tr><td style="white-space:nowrap;">' + ipCopyHTML(r.ip) + '</td><td>' + escHTML(r.status || 'cooling') + '</td><td>' + escHTML(r.latency_ms ? r.latency_ms + ' ms' : '-') + '</td><td class="small">' + escHTML(errOrAt) + '</td></tr>';
+    }
+    rtb.innerHTML = recRows || '<tr><td colspan="4" class="small">冷却恢复池为空</td></tr>';
+    if (recWrap) recWrap.scrollTop = prevRecScroll;
+  }
+}
+function renderRNLogsPush(p) {
+  if (!p) return;
+  const pre = document.getElementById('rn-logs-pre');
+  if (!pre) return;
+  const lines = p.lines || [];
+  if (p.reset) {
+    _rnLogLines = lines.slice(-500);
+  } else {
+    for (let i = 0; i < lines.length; i++) _rnLogLines.push(lines[i]);
+    if (_rnLogLines.length > 500) _rnLogLines = _rnLogLines.slice(-500);
+  }
+  const prevScroll = pre.scrollTop;
+  pre.textContent = _rnLogLines.join('\n') || '暂无日志';
+  if (_rnLogAutoScroll) pre.scrollTop = pre.scrollHeight;
+  else pre.scrollTop = prevScroll;
+}
 async function loadRNRuntime() {
   try {
     const d = await adminNodeRPC(
@@ -924,19 +1116,11 @@ async function loadRNRuntime() {
     );
     if (!d.ok) { showRNBanner('err', '读取运行状态失败：' + (d.error || '未知错误')); return; }
     const rt = d.data || {};
-    document.getElementById('rn-rt-summary').innerHTML =
-      '<div class="card"><div class="k">节点状态</div><div class="v">' + escHTML(rt.status || '-') + '</div><div class="s">' + (rt.proxy_enabled ? '转发中' : '转发暂停') + ' · ' + (rt.scan_paused ? '扫描暂停' : '扫描正常') + '</div></div>' +
-      '<div class="card"><div class="k">主用 IP</div><div class="v" style="font-size:17px;">' + escHTML(rt.primary_ip || '-') + '</div><div class="s">监听：' + escHTML(rt.listen || '-') + '</div></div>' +
-      '<div class="card"><div class="k">健康目标 / 冷却</div><div class="v">' + escHTML(rt.targets_total || 0) + ' / ' + escHTML(rt.recovery_count || 0) + '</div><div class="s">最大延迟：' + escHTML(rt.max_latency || '-') + '</div></div>';
-    const tb = document.getElementById('rn-rt-tbody');
-    tb.innerHTML = '';
-    (rt.targets || []).forEach(t => {
-      const tr = document.createElement('tr');
-      const sp = t.speed_mbps ? Number(t.speed_mbps).toFixed(2) + ' MB/s' : '-';
-      tr.innerHTML = '<td><code>' + escHTML(t.ip) + '</code></td><td>' + escHTML(t.status || '-') + '</td><td>' + escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-') + '</td><td>' + escHTML(sp) + '</td><td>' + escHTML(t.colo || '-') + '</td>';
-      tb.appendChild(tr);
-    });
-    document.getElementById('rn-logs-pre').textContent = (rt.logs || []).join('\n') || '暂无日志';
+    renderRNRuntime(rt);
+    if (rt.logs) {
+      _rnLogLines = rt.logs.slice(-500);
+      renderRNLogsPush({ lines: _rnLogLines, reset: true });
+    }
   } catch (e) {
     showRNBanner('err', '加载运行状态失败：' + e);
   }
@@ -955,7 +1139,9 @@ async function rnAction(action) {
     if (!d.ok) showRNBanner('err', '操作失败：' + (d.error || '未知错误'));
     else {
       showRNBanner('ok', (d.data && d.data.message) || '指令已下发');
-      setTimeout(loadRNRuntime, 800);
+      if (!_rnLiveCapable || !_adminWS || _adminWS.readyState !== WebSocket.OPEN) {
+        setTimeout(loadRNRuntime, 800);
+      }
     }
   } catch (e) {
     showRNBanner('err', '操作请求失败：' + e);
@@ -1107,12 +1293,30 @@ function applyAdminSnapshot(s) {
       retryDelay = 1000;
       _adminWS = ws;
       if (pill) { pill.className = 'badge on'; pill.textContent = '● 实时已连接'; }
+      syncRNWatch();
     };
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') applyAdminSnapshot(msg.data);
         else if (msg.type === 'alert' && msg.data) showToast(msg.data.level, msg.data.message, msg.data.time);
+        else if (msg.type === 'watch_status' && msg.node_id === _rnNodeID) {
+          _rnLiveCapable = !!msg.live_capable;
+          if (!msg.online) {
+            setRNLivePill('warn', '○ 节点离线，等待重连...');
+          } else if (!msg.live_capable) {
+            setRNLivePill('', '静态快照 (需节点 v1.7+)');
+            if (_rnActiveTab === 'rt' || _rnActiveTab === 'logs') loadRNRuntime();
+          } else {
+            setRNLivePill('on', '● 实时推送中');
+          }
+        }
+        else if (msg.type === 'node_runtime' && msg.node_id === _rnNodeID) {
+          renderRNRuntime(msg.data);
+        }
+        else if (msg.type === 'node_logs' && msg.node_id === _rnNodeID) {
+          renderRNLogsPush(msg.data);
+        }
         else if (msg.type === 'rpc_response' && msg.request_id && _adminRPCPending.has(msg.request_id)) {
           const entry = _adminRPCPending.get(msg.request_id);
           _adminRPCPending.delete(msg.request_id);

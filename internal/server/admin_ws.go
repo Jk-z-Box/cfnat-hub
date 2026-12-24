@@ -21,12 +21,15 @@ const (
 )
 
 type adminWSClient struct {
-	hub  *adminWSHub
-	conn *websocket.Conn
-	sid  string
-	send chan []byte
-	done chan struct{}
-	once sync.Once
+	hub          *adminWSHub
+	conn         *websocket.Conn
+	sid          string
+	send         chan []byte
+	done         chan struct{}
+	once         sync.Once
+	watchNodeID  string
+	watchRuntime bool
+	watchLogs    bool
 }
 
 type adminWSRequest struct {
@@ -37,6 +40,8 @@ type adminWSRequest struct {
 	Patch      map[string]any `json:"patch,omitempty"`
 	ConfigJSON string         `json:"config_json,omitempty"`
 	Op         string         `json:"op,omitempty"`
+	Runtime    bool           `json:"runtime,omitempty"`
+	Logs       bool           `json:"logs,omitempty"`
 }
 
 func (c *adminWSClient) enqueue(data []byte) bool {
@@ -86,15 +91,223 @@ type adminWSHub struct {
 	mu      sync.Mutex
 	clients map[*adminWSClient]struct{}
 
+	stopCh   chan struct{}
+	stopOnce sync.Once
+
 	throttleMu sync.Mutex
 	timer      *time.Timer
 	pending    bool
 }
 
 func newAdminWSHub(srv *Server) *adminWSHub {
-	return &adminWSHub{
+	h := &adminWSHub{
 		srv:     srv,
 		clients: make(map[*adminWSClient]struct{}),
+		stopCh:  make(chan struct{}),
+	}
+	go h.watchLeaseRenewLoop()
+	return h
+}
+
+func (h *adminWSHub) watchLeaseRenewLoop() {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-ticker.C:
+			h.renewWatchedNodes()
+		}
+	}
+}
+
+func (h *adminWSHub) renewWatchedNodes() {
+	var expired []*adminWSClient
+	nodeSet := make(map[string]struct{})
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.watchNodeID == "" || (!c.watchRuntime && !c.watchLogs) {
+			continue
+		}
+		if h.srv != nil && h.srv.sessions != nil && !h.srv.sessions.valid(c.sid) {
+			nodeSet[c.watchNodeID] = struct{}{}
+			c.watchNodeID = ""
+			c.watchRuntime = false
+			c.watchLogs = false
+			expired = append(expired, c)
+			continue
+		}
+		nodeSet[c.watchNodeID] = struct{}{}
+	}
+	h.mu.Unlock()
+	for _, c := range expired {
+		h.srv.sendAdminWSRPCResponse(c, "", false, nil, "登录会话已过期，请刷新页面重新登录")
+		c.close()
+	}
+	for nodeID := range nodeSet {
+		h.syncNodeWatch(nodeID)
+	}
+}
+
+func (h *adminWSHub) syncNodeWatch(nodeID string) {
+	if nodeID == "" || h.srv == nil || h.srv.hub == nil {
+		return
+	}
+	var needRuntime, needLogs bool
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.watchNodeID == nodeID {
+			if c.watchRuntime {
+				needRuntime = true
+			}
+			if c.watchLogs {
+				needLogs = true
+			}
+		}
+	}
+	h.mu.Unlock()
+	if !needRuntime && !needLogs {
+		h.srv.hub.sendWatchControl(nodeID, hubproto.NodeWatchControlPayload{})
+		return
+	}
+	node, ok := h.srv.hub.store.getNode(nodeID)
+	if !ok || !node.Enabled || !node.HasCapability(hubproto.CapLiveStream) {
+		return
+	}
+	h.srv.hub.sendWatchControl(nodeID, hubproto.NodeWatchControlPayload{
+		Runtime: needRuntime,
+		Logs:    needLogs,
+		TTLSec:  90,
+	})
+}
+
+func (h *adminWSHub) sendWatchStatus(c *adminWSClient, nodeID string) {
+	online := false
+	liveCap := false
+	if h.srv != nil && h.srv.hub != nil && nodeID != "" {
+		online = h.srv.hub.isOnline(nodeID)
+		if n, ok := h.srv.hub.store.getNode(nodeID); ok && n.Enabled {
+			liveCap = n.HasCapability(hubproto.CapLiveStream)
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"type":         "watch_status",
+		"node_id":      nodeID,
+		"online":       online,
+		"live_capable": liveCap,
+	})
+	if err == nil {
+		c.enqueue(raw)
+	}
+}
+
+func (h *adminWSHub) OnNodeConnectionChanged(nodeID string, online bool) {
+	if nodeID == "" {
+		return
+	}
+	liveCap := false
+	if h.srv != nil && h.srv.hub != nil {
+		if n, ok := h.srv.hub.store.getNode(nodeID); ok && n.Enabled {
+			liveCap = n.HasCapability(hubproto.CapLiveStream)
+		}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"type":         "watch_status",
+		"node_id":      nodeID,
+		"online":       online,
+		"live_capable": liveCap,
+	})
+	var watchers []*adminWSClient
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.watchNodeID == nodeID && (c.watchRuntime || c.watchLogs) {
+			watchers = append(watchers, c)
+		}
+	}
+	h.mu.Unlock()
+	if err == nil {
+		for _, c := range watchers {
+			c.enqueue(raw)
+		}
+	}
+	if online && len(watchers) > 0 {
+		h.syncNodeWatch(nodeID)
+	}
+}
+
+func (h *adminWSHub) PushNodeRuntime(nodeID string, raw json.RawMessage) {
+	if nodeID == "" || len(raw) == 0 {
+		return
+	}
+	msg, err := json.Marshal(map[string]any{
+		"type":    "node_runtime",
+		"node_id": nodeID,
+		"data":    raw,
+	})
+	if err != nil {
+		return
+	}
+	var targets []*adminWSClient
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.watchNodeID == nodeID && c.watchRuntime {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range targets {
+		c.enqueue(msg)
+	}
+}
+
+func (h *adminWSHub) PushNodeLogs(nodeID string, payload hubproto.NodeLogPushPayload) {
+	if nodeID == "" || (len(payload.Lines) == 0 && !payload.Reset) {
+		return
+	}
+	msg, err := json.Marshal(map[string]any{
+		"type":    "node_logs",
+		"node_id": nodeID,
+		"data":    payload,
+	})
+	if err != nil {
+		return
+	}
+	var targets []*adminWSClient
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.watchNodeID == nodeID && c.watchLogs {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range targets {
+		c.enqueue(msg)
+	}
+}
+
+func (h *adminWSHub) unregister(c *adminWSClient) {
+	h.mu.Lock()
+	oldNodeID := c.watchNodeID
+	c.watchNodeID = ""
+	c.watchRuntime = false
+	c.watchLogs = false
+	delete(h.clients, c)
+	h.mu.Unlock()
+	if oldNodeID != "" {
+		h.syncNodeWatch(oldNodeID)
+	}
+}
+
+func (h *adminWSHub) broadcast(data []byte) {
+	h.mu.Lock()
+	list := make([]*adminWSClient, 0, len(h.clients))
+	for c := range h.clients {
+		list = append(list, c)
+	}
+	h.mu.Unlock()
+	for _, c := range list {
+		c.enqueue(data)
 	}
 }
 
@@ -110,25 +323,10 @@ func (h *adminWSHub) register(c *adminWSClient) {
 	h.mu.Unlock()
 }
 
-func (h *adminWSHub) unregister(c *adminWSClient) {
-	h.mu.Lock()
-	delete(h.clients, c)
-	h.mu.Unlock()
-}
-
-func (h *adminWSHub) broadcast(data []byte) {
-	h.mu.Lock()
-	list := make([]*adminWSClient, 0, len(h.clients))
-	for c := range h.clients {
-		list = append(list, c)
-	}
-	h.mu.Unlock()
-	for _, c := range list {
-		c.enqueue(data)
-	}
-}
-
 func (h *adminWSHub) closeAll() {
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+	})
 	h.throttleMu.Lock()
 	if h.timer != nil {
 		h.timer.Stop()
@@ -427,7 +625,7 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 		hub:  s.adminWS,
 		conn: conn,
 		sid:  sid,
-		send: make(chan []byte, 32),
+		send: make(chan []byte, 64),
 		done: make(chan struct{}),
 	}
 	s.adminWS.register(client)
@@ -465,8 +663,47 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(raw, &req); err != nil {
 			continue
 		}
-		if req.Type == "rpc_request" && strings.TrimSpace(req.RequestID) != "" {
-			go s.handleAdminWSRPC(client, req)
+		switch req.Type {
+		case "rpc_request":
+			if strings.TrimSpace(req.RequestID) != "" {
+				go s.handleAdminWSRPC(client, req)
+			}
+		case "watch_node":
+			if !s.sessions.valid(client.sid) {
+				s.sendAdminWSRPCResponse(client, "", false, nil, "登录会话已过期，请刷新页面重新登录")
+				time.AfterFunc(100*time.Millisecond, client.close)
+				continue
+			}
+			newNodeID := strings.TrimSpace(req.NodeID)
+			s.adminWS.mu.Lock()
+			oldNodeID := client.watchNodeID
+			if newNodeID != "" && (req.Runtime || req.Logs) {
+				client.watchNodeID = newNodeID
+				client.watchRuntime = req.Runtime
+				client.watchLogs = req.Logs
+			} else {
+				client.watchNodeID = ""
+				client.watchRuntime = false
+				client.watchLogs = false
+			}
+			s.adminWS.mu.Unlock()
+			if oldNodeID != "" && oldNodeID != newNodeID {
+				s.adminWS.syncNodeWatch(oldNodeID)
+			}
+			if newNodeID != "" && (req.Runtime || req.Logs) {
+				s.adminWS.sendWatchStatus(client, newNodeID)
+				s.adminWS.syncNodeWatch(newNodeID)
+			}
+		case "unwatch_node":
+			s.adminWS.mu.Lock()
+			oldNodeID := client.watchNodeID
+			client.watchNodeID = ""
+			client.watchRuntime = false
+			client.watchLogs = false
+			s.adminWS.mu.Unlock()
+			if oldNodeID != "" {
+				s.adminWS.syncNodeWatch(oldNodeID)
+			}
 		}
 	}
 }

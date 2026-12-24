@@ -99,6 +99,7 @@ type Callbacks struct {
 	ApplySyncLists    func(syncPayload hubproto.RegionListsSyncPayload) error
 	ApplyRegionConfig func(syncPayload hubproto.RegionConfigSyncPayload) error
 	HandleNodeRPC     func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload
+	OnWatchControl    func(ctrl hubproto.NodeWatchControlPayload)
 	OnIPSources       func(updatedProfiles []string)
 	OnNodeUpdate      func(ctx context.Context, req hubproto.NodeUpdatePayload)
 	GetRuntimeInfo    func() nodeota.RuntimeInfo
@@ -541,6 +542,19 @@ func (c *Client) sendEnvelope(msgType string, payload any) bool {
 	}
 }
 
+// SendLiveRuntime pushes a real-time runtime snapshot without blocking critical hub messages.
+func (c *Client) SendLiveRuntime(data json.RawMessage) bool {
+	return c.sendEnvelope(hubproto.TypeNodeRuntimePush, hubproto.NodeRuntimePushPayload{Data: data})
+}
+
+// SendLiveLogs pushes a batch of real-time log lines without blocking critical hub messages.
+func (c *Client) SendLiveLogs(lines []string, reset bool) bool {
+	if len(lines) == 0 && !reset {
+		return true
+	}
+	return c.sendEnvelope(hubproto.TypeNodeLogPush, hubproto.NodeLogPushPayload{Lines: lines, Reset: reset})
+}
+
 // ReportPayload sends a full 3-list report payload, persisting it to disk if offline.
 func (c *Client) ReportPayload(rep hubproto.ListsReportPayload) {
 	fullCfg := c.cb.GetConfig()
@@ -868,7 +882,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		LastBlacklistResetAt:    syncSt.BlacklistResetAt,
 		LastForceTestResetAt:    syncSt.ForceTestResetAt,
 		LastExemptResetAt:       syncSt.ExemptResetAt,
-		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig},
+		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream},
 		LastRegionPolicyVersion: syncSt.LastRegionPolicyVersion,
 	})
 	if err != nil {
@@ -997,6 +1011,9 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		}
 	}()
 	defer func() {
+		if c.cb.OnWatchControl != nil {
+			c.cb.OnWatchControl(hubproto.NodeWatchControlPayload{})
+		}
 		close(stopConn)
 		<-writerDone
 	}()
@@ -1100,6 +1117,15 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 				resp.RequestID = r.RequestID
 				c.sendEnvelope(hubproto.TypeNodeRPCResponse, resp)
 			}(req)
+
+		case hubproto.TypeNodeWatchControl:
+			ctrl, err := hubproto.DecodePayload[hubproto.NodeWatchControlPayload](in)
+			if err != nil {
+				continue
+			}
+			if c.cb.OnWatchControl != nil {
+				c.cb.OnWatchControl(ctrl)
+			}
 
 		case hubproto.TypeProfilesCatalog:
 			cat, err := hubproto.DecodePayload[hubproto.ProfilesCatalogPayload](in)

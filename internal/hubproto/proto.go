@@ -37,6 +37,7 @@ const (
 	TypeNodeControl      = "node_control"
 	TypeNodeUpdate       = "node_update"
 	TypeNodeRPCRequest   = "node_rpc_request"
+	TypeNodeWatchControl = "node_watch_control"
 
 	// Message types (Node -> Server).
 	TypeAuth             = "auth"
@@ -46,10 +47,13 @@ const (
 	TypeNodeUpdateStatus = "node_update_status"
 	TypeRegionConfigAck  = "region_config_ack"
 	TypeNodeRPCResponse  = "node_rpc_response"
+	TypeNodeRuntimePush  = "node_runtime_push"
+	TypeNodeLogPush      = "node_log_push"
 
 	// Capability strings advertised by nodes in AuthPayload.
 	CapRemoteConfig = "remote_config"
 	CapRegionConfig = "region_config"
+	CapLiveStream   = "live_stream"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -462,4 +466,22 @@ type ListsReportPayload struct {
 
 type IPSourcesRequestPayload struct {
 	Profiles []string `json:"profiles"`
+}
+
+// NodeWatchControlPayload instructs a node to start/stop real-time runtime/log streaming.
+type NodeWatchControlPayload struct {
+	Runtime bool `json:"runtime"`
+	Logs    bool `json:"logs"`
+	TTLSec  int  `json:"ttl_sec,omitempty"`
+}
+
+// NodeRuntimePushPayload carries a live runtime snapshot pushed from a node over WebSocket.
+type NodeRuntimePushPayload struct {
+	Data json.RawMessage `json:"data"`
+}
+
+// NodeLogPushPayload carries live log lines pushed from a node over WebSocket.
+type NodeLogPushPayload struct {
+	Lines []string `json:"lines"`
+	Reset bool     `json:"reset,omitempty"`
 }

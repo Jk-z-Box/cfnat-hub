@@ -820,35 +820,7 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		})
 
 	case "get_runtime":
-		a.mu.Lock()
-		st := a.state
-		paused := a.scanPaused
-		recCount := len(a.recovery)
-		a.mu.Unlock()
-		proxyEnabled := true
-		if a.proxy != nil {
-			proxyEnabled = a.proxy.Enabled()
-		}
-		targets := st.Targets
-		if len(targets) > 50 {
-			targets = targets[:50]
-		}
-		logs := readRecentNodeLogs(ctx, 100)
-		return replyOK(map[string]any{
-			"status":          st.Status,
-			"primary_ip":      st.PrimaryIP,
-			"listen":          st.Listen,
-			"max_latency":     st.MaxLatency,
-			"scan_paused":     paused,
-			"proxy_enabled":   proxyEnabled,
-			"targets_total":   len(st.Targets),
-			"targets":         targets,
-			"recovery_count":  recCount,
-			"scan":            st.Scan,
-			"post_pool_speed": st.PostPoolSpeed,
-			"dns":             st.DNS,
-			"logs":            logs,
-		})
+		return replyOK(a.buildRuntimeSnapshot(ctx, true))
 
 	case "action":
 		var params struct {
@@ -900,6 +872,40 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 	default:
 		return replyErr(fmt.Errorf("未知 RPC 方法: %s", req.Method))
 	}
+}
+
+func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[string]any {
+	a.mu.Lock()
+	st := a.state
+	targets := append([]TargetState(nil), st.Targets...)
+	recovery := append([]TargetState(nil), st.Recovery...)
+	paused := a.scanPaused
+	a.mu.Unlock()
+	proxyEnabled := true
+	if a.proxy != nil {
+		proxyEnabled = a.proxy.Enabled()
+	}
+	snap := map[string]any{
+		"status":          st.Status,
+		"primary_ip":      st.PrimaryIP,
+		"listen":          st.Listen,
+		"max_latency":     st.MaxLatency,
+		"scan_paused":     paused,
+		"proxy_enabled":   proxyEnabled,
+		"targets_total":   len(targets),
+		"targets":         targets,
+		"recovery_count":  len(recovery),
+		"recovery":        recovery,
+		"scan":            st.Scan,
+		"post_pool_speed": st.PostPoolSpeed,
+		"pinned_pool":     st.PinnedPool,
+		"dns":             st.DNS,
+		"updated_at":      st.UpdatedAt,
+	}
+	if includeLogs {
+		snap["logs"] = readRecentNodeLogs(ctx, 100)
+	}
+	return snap
 }
 
 func readRecentNodeLogs(ctx context.Context, lines int) []string {

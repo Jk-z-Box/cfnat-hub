@@ -183,6 +183,16 @@ func (h *wsHub) sendNodeUpdate(nodeID string, payload hubproto.NodeUpdatePayload
 	return c.sendJSON(hubproto.TypeNodeUpdate, payload)
 }
 
+func (h *wsHub) sendWatchControl(nodeID string, ctrl hubproto.NodeWatchControlPayload) bool {
+	h.mu.RLock()
+	c := h.clients[nodeID]
+	h.mu.RUnlock()
+	if c == nil {
+		return false
+	}
+	return c.sendJSON(hubproto.TypeNodeWatchControl, ctrl)
+}
+
 func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params any) (hubproto.NodeRPCResponsePayload, error) {
 	h.mu.RLock()
 	c := h.clients[nodeID]
@@ -631,10 +641,16 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	h.register(client)
 	h.srv.ota.OnNodeConnected(node.NodeID, node.Version)
+	if h.srv.adminWS != nil {
+		h.srv.adminWS.OnNodeConnectionChanged(node.NodeID, true)
+	}
 	h.srv.notifyAdminState()
 	defer func() {
 		h.unregister(client)
 		client.close()
+		if h.srv.adminWS != nil {
+			h.srv.adminWS.OnNodeConnectionChanged(node.NodeID, false)
+		}
 		h.srv.notifyAdminState()
 	}()
 
@@ -811,6 +827,24 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			h.deliverRPCResponse(resp)
+
+		case hubproto.TypeNodeRuntimePush:
+			p, err := hubproto.DecodePayload[hubproto.NodeRuntimePushPayload](in)
+			if err != nil {
+				continue
+			}
+			if h.srv.adminWS != nil {
+				h.srv.adminWS.PushNodeRuntime(curNode.NodeID, p.Data)
+			}
+
+		case hubproto.TypeNodeLogPush:
+			p, err := hubproto.DecodePayload[hubproto.NodeLogPushPayload](in)
+			if err != nil {
+				continue
+			}
+			if h.srv.adminWS != nil {
+				h.srv.adminWS.PushNodeLogs(curNode.NodeID, p)
+			}
 		}
 	}
 }

@@ -540,3 +540,144 @@ func TestAdminWSNodeRPCEndToEndAndJSONAuth(t *testing.T) {
 		t.Fatalf("expected expired session error, got %+v", r5)
 	}
 }
+
+func TestAdminWSLiveNodeStreamingRelay(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.7.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if err := srv.hub.store.saveFixedPasscode(true, "live-pass-123"); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	baseWS := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	nodeConn, _, err := websocket.DefaultDialer.Dial(baseWS+hubproto.DefaultWSPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeConn.Close()
+
+	_, chRaw, err := nodeConn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chEnv hubproto.Envelope
+	_ = json.Unmarshal(chRaw, &chEnv)
+	ch, _ := hubproto.DecodePayload[hubproto.ChallengePayload](chEnv)
+	nodeID := "live-node-1"
+	authMsg, _ := hubproto.Encode(hubproto.TypeAuth, hubproto.AuthPayload{
+		Mode:         "pair",
+		NodeID:       nodeID,
+		DeviceName:   "Live Box",
+		ConnMode:     "port",
+		Version:      "v1.7.0",
+		Capabilities: []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream},
+		AuthHMAC:     hubproto.ComputeAuthHMAC("live-pass-123", ch.Nonce, nodeID),
+	})
+	if err := nodeConn.WriteMessage(websocket.TextMessage, authMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := nodeConn.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+
+	watchCh := make(chan hubproto.NodeWatchControlPayload, 8)
+	go func() {
+		for {
+			_, raw, err := nodeConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var env hubproto.Envelope
+			if err := json.Unmarshal(raw, &env); err != nil {
+				continue
+			}
+			if env.Type == hubproto.TypeNodeWatchControl {
+				ctrl, err := hubproto.DecodePayload[hubproto.NodeWatchControlPayload](env)
+				if err == nil {
+					watchCh <- ctrl
+				}
+			}
+		}
+	}()
+
+	sid := srv.sessions.create("admin")
+	hdr := http.Header{}
+	hdr.Set("Cookie", sessionCookieName+"="+sid)
+	hdr.Set("Origin", ts.URL)
+	adminConn, _, err := websocket.DefaultDialer.Dial(baseWS+"/ws/admin", hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adminConn.Close()
+
+	// 1. Admin sends watch_node -> node receives TypeNodeWatchControl{Runtime:true, Logs:false}.
+	_ = adminConn.WriteJSON(map[string]any{"type": "watch_node", "node_id": nodeID, "runtime": true, "logs": false})
+	select {
+	case ctrl := <-watchCh:
+		if !ctrl.Runtime || ctrl.Logs {
+			t.Fatalf("unexpected watch control: %+v", ctrl)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for node watch control")
+	}
+
+	// 2. Node pushes live runtime -> admin receives node_runtime immediately.
+	rtMsg, _ := hubproto.Encode(hubproto.TypeNodeRuntimePush, hubproto.NodeRuntimePushPayload{
+		Data: json.RawMessage(`{"status":"running","targets_total":78}`),
+	})
+	_ = nodeConn.WriteMessage(websocket.TextMessage, rtMsg)
+	_ = adminConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	foundRT := false
+	for !foundRT {
+		_, raw, err := adminConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("failed reading live node_runtime: %v", err)
+		}
+		if strings.Contains(string(raw), `"type":"node_runtime"`) && strings.Contains(string(raw), `"targets_total":78`) {
+			foundRT = true
+		}
+	}
+
+	// 3. Switch to logs -> push log lines -> admin receives node_logs immediately.
+	_ = adminConn.WriteJSON(map[string]any{"type": "watch_node", "node_id": nodeID, "runtime": false, "logs": true})
+	select {
+	case ctrl := <-watchCh:
+		if ctrl.Runtime || !ctrl.Logs {
+			t.Fatalf("expected logs=true runtime=false, got %+v", ctrl)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for logs watch control")
+	}
+	logMsg, _ := hubproto.Encode(hubproto.TypeNodeLogPush, hubproto.NodeLogPushPayload{
+		Lines: []string{"2026-12-25T01:00:00Z live log line"},
+		Reset: true,
+	})
+	_ = nodeConn.WriteMessage(websocket.TextMessage, logMsg)
+	_ = adminConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	foundLog := false
+	for !foundLog {
+		_, raw, err := adminConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("failed reading live node_logs: %v", err)
+		}
+		if strings.Contains(string(raw), `"type":"node_logs"`) && strings.Contains(string(raw), "live log line") {
+			foundLog = true
+		}
+	}
+
+	// 4. unwatch_node stops node stream immediately.
+	_ = adminConn.WriteJSON(map[string]any{"type": "unwatch_node"})
+	select {
+	case ctrl := <-watchCh:
+		if ctrl.Runtime || ctrl.Logs {
+			t.Fatalf("expected watch stopped, got %+v", ctrl)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stop watch control")
+	}
+}
