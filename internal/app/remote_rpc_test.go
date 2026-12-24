@@ -29,7 +29,7 @@ func TestRegionConfigAndRemoteNodeRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	a := New(cfg, logger, scanner.New(cfg, logger), cfgPath, "v1.5.0")
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.5.0", cfgPath)
 
 	// 1. Apply region policy managing only max_latency_ms and post_pool_min_mbps.
 	lat := 220
