@@ -285,11 +285,7 @@ func (s *Server) flashRedirect(w http.ResponseWriter, r *http.Request, msg, targ
 			setCookieSimple(w, tabCookieName, normalizeTab(tab), 86400*7)
 		}
 		if q.Has("open") {
-			if openReg == "" {
-				setCookieSimple(w, openRegionCookieName, "", -1)
-			} else {
-				setCookieSimple(w, openRegionCookieName, openReg, 86400)
-			}
+			setOpenRegion(w, openReg)
 		}
 		target = "/"
 	}
@@ -354,15 +350,16 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	} else if tab == "lists" {
 		search = getCookieValue(r, listsSearchCookie)
 	}
-	openRegion := q.Get("open")
+	var openRegion string
 	if q.Has("open") {
-		if strings.TrimSpace(openRegion) == "" {
-			setCookieSimple(w, openRegionCookieName, "", -1)
-		} else {
-			setCookieSimple(w, openRegionCookieName, strings.TrimSpace(openRegion), 86400)
+		openRegion = strings.TrimSpace(q.Get("open"))
+		if _, err := r.Cookie(openRegionCookieName); err == nil {
+			setOpenRegion(w, "")
 		}
 	} else if tab == "lists" {
-		openRegion = getCookieValue(r, openRegionCookieName)
+		openRegion = popOpenRegion(w, r)
+	} else if _, err := r.Cookie(openRegionCookieName); err == nil {
+		setOpenRegion(w, "")
 	}
 	s.renderDashboard(w, popFlash(w, r), tab, search, openRegion)
 }

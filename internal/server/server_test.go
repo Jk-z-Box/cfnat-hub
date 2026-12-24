@@ -451,11 +451,13 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 		t.Fatalf("expected clean redirect %q, got %q", "/", loc)
 	}
 	var gotTab, gotOpen string
+	var gotOpenMaxAge int
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == tabCookieName {
 			gotTab = c.Value
 		}
 		if c.Name == openRegionCookieName {
+			gotOpenMaxAge = c.MaxAge
 			if u, err := url.QueryUnescape(c.Value); err == nil {
 				gotOpen = u
 			} else {
@@ -463,8 +465,76 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 			}
 		}
 	}
-	if gotTab != "lists" || gotOpen != keyA {
-		t.Fatalf("expected cookies tab=lists open=%q, got tab=%q open=%q", keyA, gotTab, gotOpen)
+	if gotTab != "lists" || gotOpen != keyA || gotOpenMaxAge != 30 {
+		t.Fatalf("expected cookies tab=lists open=%q maxAge=30, got tab=%q open=%q maxAge=%d", keyA, gotTab, gotOpen, gotOpenMaxAge)
+	}
+
+	// Helper to find openRegion cookie in response.
+	findOpenCookie := func(resp *http.Response) (*http.Cookie, bool) {
+		for _, c := range resp.Cookies() {
+			if c.Name == openRegionCookieName {
+				return c, true
+			}
+		}
+		return nil, false
+	}
+
+	// 1. First GET "/" after redirect expands keyA and immediately clears cfnat_open_region (MaxAge < 0).
+	reqFirst := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqFirst.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	reqFirst.AddCookie(&http.Cookie{Name: tabCookieName, Value: "lists"})
+	reqFirst.AddCookie(&http.Cookie{Name: openRegionCookieName, Value: url.QueryEscape(keyA)})
+	rrFirst := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrFirst, reqFirst)
+	if rrFirst.Code != http.StatusOK {
+		t.Fatalf("first GET / returned %d", rrFirst.Code)
+	}
+	if strings.Count(rrFirst.Body.String(), ` open>`) != 1 {
+		t.Fatalf("expected exactly 1 open region group on first GET / after action")
+	}
+	if c, ok := findOpenCookie(rrFirst.Result()); !ok || c.MaxAge >= 0 {
+		t.Fatalf("expected cfnat_open_region cookie to be cleared on first GET /, got ok=%v cookie=%+v", ok, c)
+	}
+
+	// 2. Second GET "/" (simulated browser refresh without open cookie) collapses all groups.
+	reqRefresh := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRefresh.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	reqRefresh.AddCookie(&http.Cookie{Name: tabCookieName, Value: "lists"})
+	rrRefresh := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrRefresh, reqRefresh)
+	if rrRefresh.Code != http.StatusOK {
+		t.Fatalf("refresh GET / returned %d", rrRefresh.Code)
+	}
+	if strings.Contains(rrRefresh.Body.String(), ` open>`) {
+		t.Fatalf("expected all region groups collapsed on refresh")
+	}
+
+	// 3. Visiting another tab (overview) clears any leftover cfnat_open_region cookie.
+	reqOther := httptest.NewRequest(http.MethodGet, "/?tab=overview", nil)
+	reqOther.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	reqOther.AddCookie(&http.Cookie{Name: openRegionCookieName, Value: url.QueryEscape(keyA)})
+	rrOther := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrOther, reqOther)
+	if rrOther.Code != http.StatusOK {
+		t.Fatalf("GET /?tab=overview returned %d", rrOther.Code)
+	}
+	if c, ok := findOpenCookie(rrOther.Result()); !ok || c.MaxAge >= 0 {
+		t.Fatalf("expected cfnat_open_region cookie to be cleared on overview tab, got ok=%v cookie=%+v", ok, c)
+	}
+
+	// 4. Global clear_all clears any leftover cfnat_open_region cookie.
+	clearForm := url.Values{"scope": {"all"}}
+	reqClear := httptest.NewRequest(http.MethodPost, "/hub/lists/clear_all", strings.NewReader(clearForm.Encode()))
+	reqClear.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqClear.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	reqClear.AddCookie(&http.Cookie{Name: openRegionCookieName, Value: url.QueryEscape(keyA)})
+	rrClear := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrClear, reqClear)
+	if rrClear.Code != http.StatusSeeOther {
+		t.Fatalf("POST /hub/lists/clear_all returned %d", rrClear.Code)
+	}
+	if c, ok := findOpenCookie(rrClear.Result()); !ok || c.MaxAge >= 0 {
+		t.Fatalf("expected cfnat_open_region cookie to be cleared on clear_all, got ok=%v cookie=%+v", ok, c)
 	}
 }
 

@@ -51,13 +51,29 @@ func getCookieValue(r *http.Request, name string) string {
 	return v
 }
 
+func setOpenRegion(w http.ResponseWriter, regionKey string) {
+	regionKey = strings.TrimSpace(regionKey)
+	if regionKey == "" {
+		setCookieSimple(w, openRegionCookieName, "", -1)
+		return
+	}
+	setCookieSimple(w, openRegionCookieName, regionKey, 30)
+}
+
+func popOpenRegion(w http.ResponseWriter, r *http.Request) string {
+	if _, err := r.Cookie(openRegionCookieName); err != nil {
+		return ""
+	}
+	val := getCookieValue(r, openRegionCookieName)
+	setCookieSimple(w, openRegionCookieName, "", -1)
+	return val
+}
+
 func (s *Server) flashTabRedirect(w http.ResponseWriter, r *http.Request, msg, tab, openRegion string) {
 	if tab != "" {
 		setCookieSimple(w, tabCookieName, normalizeTab(tab), 86400*7)
 	}
-	if openRegion != "" {
-		setCookieSimple(w, openRegionCookieName, openRegion, 86400)
-	}
+	setOpenRegion(w, openRegion)
 	setFlash(w, msg)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -71,12 +87,9 @@ func (s *Server) handleSwitchTab(w http.ResponseWriter, r *http.Request) {
 	tab := normalizeTab(r.FormValue("tab"))
 	setCookieSimple(w, tabCookieName, tab, 86400*7)
 	if r.Form.Has("open") {
-		openVal := strings.TrimSpace(r.FormValue("open"))
-		if openVal == "" {
-			setCookieSimple(w, openRegionCookieName, "", -1)
-		} else {
-			setCookieSimple(w, openRegionCookieName, openVal, 86400)
-		}
+		setOpenRegion(w, r.FormValue("open"))
+	} else if tab != "lists" {
+		setOpenRegion(w, "")
 	}
 	if r.Form.Has("q") {
 		qVal := strings.TrimSpace(r.FormValue("q"))
