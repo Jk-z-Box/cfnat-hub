@@ -261,3 +261,52 @@ func TestCleanURLNoSuffixesAndRegionPolicy(t *testing.T) {
 		t.Fatal("expected CallNodeRPC on offline node to fail")
 	}
 }
+
+func TestNodeNameSpecialCharsDoNotBreakInlineJS(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.5.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	nodeName := `Boyuan's "Home" \Test`
+	rec, err := srv.hub.store.registerOrUpdateNode("n-quote", nodeName, region.Region{}, "port", "127.0.0.1", "v1.5.0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) {
+		n.Enabled = true
+		n.OTAReady = true
+		n.Capabilities = []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig}
+	})
+	// Mark node online in ws hub for button rendering.
+	srv.hub.mu.Lock()
+	srv.hub.clients[rec.NodeID] = &wsClient{nodeID: rec.NodeID}
+	srv.hub.mu.Unlock()
+	defer func() {
+		srv.hub.mu.Lock()
+		delete(srv.hub.clients, rec.NodeID)
+		srv.hub.mu.Unlock()
+	}()
+
+	sid := srv.sessions.create("admin")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+	req.AddCookie(&http.Cookie{Name: tabCookieName, Value: "nodes"})
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	body := rr.Body.String()
+
+	if !strings.Contains(body, `data-open-remote-node="`+rec.NodeID+`"`) {
+		t.Fatalf("expected data-open-remote-node attribute")
+	}
+	if !strings.Contains(body, `onclick="openRemoteNodeModal(this.dataset.openRemoteNode, this.dataset.nodeName)"`) {
+		t.Fatalf("expected dataset-based openRemoteNodeModal onclick handler")
+	}
+	if !strings.Contains(body, `data-confirm="`) || !strings.Contains(body, `onsubmit="return confirm(this.dataset.confirm);"`) {
+		t.Fatalf("expected dataset-based confirm handlers for node actions")
+	}
+	if strings.Contains(body, `openRemoteNodeModal('`) {
+		t.Fatalf("found unsafe inline-quoted openRemoteNodeModal call in rendered HTML")
+	}
+}

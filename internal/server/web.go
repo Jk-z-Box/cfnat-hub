@@ -896,14 +896,14 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		remoteBtn := ""
 		if online[n.NodeID] && n.Enabled {
 			if n.HasCapability(hubproto.CapRemoteConfig) {
-				remoteBtn = `<button type="button" class="sec sm" onclick="openRemoteNodeModal('` + esc(n.NodeID) + `','` + esc(n.DeviceName) + `')">远程配置</button>`
+				remoteBtn = `<button type="button" class="sec sm" data-open-remote-node="` + esc(n.NodeID) + `" data-node-name="` + esc(n.DeviceName) + `" onclick="openRemoteNodeModal(this.dataset.openRemoteNode, this.dataset.nodeName)">远程配置</button>`
 			} else {
 				remoteBtn = `<button type="button" class="ghost sm" disabled title="请先升级节点至 v1.5.0">远程配置(需v1.5+)</button>`
 			}
 		}
 		updateBtn := ""
 		if online[n.NodeID] && n.Enabled && n.OTAReady {
-			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" onsubmit="return confirm('确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><input type="hidden" name="max_retries" value="2"><button class="sm" type="submit">更新</button></form>`
+			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" data-confirm="确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？" onsubmit="return confirm(this.dataset.confirm);"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><input type="hidden" name="max_retries" value="2"><button class="sm" type="submit">更新</button></form>`
 		}
 		b.WriteString(`<tr data-node-live="` + esc(n.NodeID) + `">
       <td><span data-nm="status" class="` + condStr(!n.Enabled, "badge off", condStr(online[n.NodeID], "badge on", "badge")) + `">` + condStr(!n.Enabled, "已禁用", condStr(online[n.NodeID], "在线", "离线")) + `</span></td>
@@ -920,7 +920,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
       <td class="small" data-nm="seen">` + esc(fmtTime(n.LastSeenAt)) + `</td>
       <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + cancelRetryBtn + `
         <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
-        <form method="post" action="/hub/node/delete" class="inline-form" onsubmit="return confirm('确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。');"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
+        <form method="post" action="/hub/node/delete" class="inline-form" data-confirm="确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。" onsubmit="return confirm(this.dataset.confirm);"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
       </div></td>
     </tr>`)
 	}
@@ -1010,7 +1010,7 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `"` + openAttr + `>
   <summary>
     <span><span class="group-caret"></span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
-    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" onclick="event.preventDefault();event.stopPropagation();openClearListsModal('region','` + esc(g.Key) + `','` + esc(g.Region.DisplayLabel()) + `')">一键清除本区三表</button></span>
+    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" data-clear-scope="region" data-clear-region="` + esc(g.Key) + `" data-clear-label="` + esc(g.Region.DisplayLabel()) + `" onclick="event.preventDefault();event.stopPropagation();openClearListsModal(this.dataset.clearScope, this.dataset.clearRegion, this.dataset.clearLabel)">一键清除本区三表</button></span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {
 			b.WriteString(`<div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;"><strong>多节点拉黑门槛待确认（未生效、暂不广播）：</strong> `)
