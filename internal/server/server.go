@@ -529,6 +529,7 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	name := r.FormValue("profile_name")
 	var msg string
+	var deleted, slugInUse bool
 	_, err := s.cfgStore.update(func(c *Config) error {
 		if c.Profiles[name] == nil {
 			msg = "配置不存在。"
@@ -539,6 +540,14 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		delete(c.Profiles, name)
+		deleted = true
+		targetSlug := ProfileSlug(name)
+		for k := range c.Profiles {
+			if ProfileSlug(k) == targetSlug {
+				slugInUse = true
+				break
+			}
+		}
 		if c.ActiveProfile == name {
 			c.ActiveProfile = sortedKeys(c.Profiles)[0]
 		}
@@ -548,6 +557,11 @@ func (s *Server) handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.flashRedirect(w, r, "删除失败："+err.Error(), "/?tab=profiles")
 		return
+	}
+	if deleted && !slugInUse {
+		_ = os.Remove(s.profileDownloadPath(name))
+		_ = os.Remove(s.profileRawPath(name))
+		_ = os.Remove(s.profileVerifyReportPath(name))
 	}
 	s.hub.BroadcastProfilesCatalog()
 	s.flashRedirect(w, r, msg, "/?tab=profiles")

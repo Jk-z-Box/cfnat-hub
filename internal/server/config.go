@@ -311,6 +311,9 @@ func readConfigFile(path string, envPort int) (Config, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg, err
 	}
+	// Clear pre-populated default profile so json.Unmarshal does not merge
+	// "default" back into configs where it was deleted.
+	cfg.Profiles = nil
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
 	}

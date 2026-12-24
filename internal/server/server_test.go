@@ -452,3 +452,98 @@ func TestListsTabDefaultCollapsedSearchAndOpen(t *testing.T) {
 		t.Fatalf("expected redirect %q, got %q", wantLoc, loc)
 	}
 }
+
+func TestDeleteDefaultProfilePersistsAcrossReload(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := New(Options{DataDir: dir, Port: 8787, DisableSched: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Seed "default" and "HK" profiles, with "default" active.
+	_, err = srv.cfgStore.update(func(c *Config) error {
+		c.Profiles["default"] = normalizeProfile("default", defaultProfile("default"))
+		c.Profiles["HK"] = normalizeProfile("HK", &Profile{Name: "HK", Countries: "HK", Ports: "443"})
+		c.ActiveProfile = "default"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create dummy generated files for "default".
+	defFiles := []string{
+		srv.profileDownloadPath("default"),
+		srv.profileRawPath("default"),
+		srv.profileVerifyReportPath("default"),
+	}
+	for _, f := range defFiles {
+		if err := os.WriteFile(f, []byte("1.2.3.4\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sid := srv.sessions.create("admin")
+	deleteProfile := func(name string) {
+		form := url.Values{"profile_name": {name}}
+		req := httptest.NewRequest(http.MethodPost, "/delete_profile", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusSeeOther {
+			t.Fatalf("delete %q unexpected status %d", name, rr.Code)
+		}
+	}
+
+	// Delete "default": must stay gone across reads and no-op updates.
+	deleteProfile("default")
+	cfg := srv.cfgStore.get()
+	if _, exists := cfg.Profiles["default"]; exists {
+		t.Fatalf("expected 'default' profile to be deleted, got profiles: %v", sortedKeys(cfg.Profiles))
+	}
+	if len(cfg.Profiles) != 1 || cfg.ActiveProfile != "HK" {
+		t.Fatalf("expected only HK active, got len=%d active=%q", len(cfg.Profiles), cfg.ActiveProfile)
+	}
+	for _, f := range defFiles {
+		if _, err := os.Stat(f); !os.IsNotExist(err) {
+			t.Fatalf("expected generated file %s to be removed, err=%v", f, err)
+		}
+	}
+
+	reloaded, err := readConfigFile(srv.configPath(), 8787)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := reloaded.Profiles["default"]; exists {
+		t.Fatalf("expected 'default' absent after readConfigFile reload, got %v", sortedKeys(reloaded.Profiles))
+	}
+
+	updated, err := srv.cfgStore.update(func(c *Config) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := updated.Profiles["default"]; exists {
+		t.Fatalf("expected 'default' absent after no-op update, got %v", sortedKeys(updated.Profiles))
+	}
+
+	// Deleting the last remaining profile ("HK") must be refused.
+	deleteProfile("HK")
+	cfgAfter := srv.cfgStore.get()
+	if len(cfgAfter.Profiles) != 1 || cfgAfter.Profiles["HK"] == nil {
+		t.Fatalf("expected last profile HK to be preserved, got %v", sortedKeys(cfgAfter.Profiles))
+	}
+
+	// Legacy config without "profiles" must still migrate to "default".
+	legacyPath := filepath.Join(dir, "legacy-config.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"panel_username":"admin","api_key":"K1","countries":"US"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyCfg, err := readConfigFile(legacyPath, 8787)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyCfg.Profiles["default"] == nil || legacyCfg.Profiles["default"].APIKey != "K1" {
+		t.Fatalf("expected legacy migration to recreate default profile, got %+v", legacyCfg.Profiles)
+	}
+}
