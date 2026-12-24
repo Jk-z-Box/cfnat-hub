@@ -772,15 +772,24 @@ func (s *Scanner) Probe(ctx context.Context, ip netip.Addr) (Result, error) {
 }
 
 func (s *Scanner) ProbeWithMode(ctx context.Context, ip netip.Addr, mode string) (Result, error) {
+	return s.ProbeWithModeAndMaxLatency(ctx, ip, mode, s.cfg.MaxLatency.Value())
+}
+
+// ProbeWithModeAndMaxLatency probes an IP using the specified mode and an explicit
+// latency limit (e.g. a wider hysteresis limit for in-pool health checks).
+func (s *Scanner) ProbeWithModeAndMaxLatency(ctx context.Context, ip netip.Addr, mode string, maxLatency time.Duration) (Result, error) {
+	if maxLatency <= 0 {
+		maxLatency = s.cfg.MaxLatency.Value()
+	}
 	var result Result
 	var err error
 	switch mode {
 	case "tcp":
-		result, err = s.probeTCP(ctx, ip)
+		result, err = s.probeTCP(ctx, ip, maxLatency)
 	case "icmp":
-		result, err = s.probeICMP(ctx, ip)
+		result, err = s.probeICMP(ctx, ip, maxLatency)
 	default:
-		return s.probeHTTP(ctx, ip)
+		return s.probeHTTP(ctx, ip, maxLatency)
 	}
 	if err != nil {
 		return Result{}, err
@@ -812,20 +821,25 @@ func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) error {
 	return nil
 }
 
-func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr) (Result, error) {
+func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
-	start := time.Now()
 	needBody := len(s.cfg.Colos) > 0 && u.Path == "/cdn-cgi/trace"
-	status, body, err := s.request(ctx, ip, u.RequestURI(), needBody)
-	latency := time.Since(start)
+	status, body, handshakeDur, ttfb, err := s.requestDetailed(ctx, ip, u.RequestURI(), needBody)
 	if err != nil {
 		return Result{}, err
 	}
 	if s.cfg.AvailabilityCheckEnabled && status != s.cfg.ExpectedStatus {
 		return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
 	}
-	if latency > s.cfg.MaxLatency.Value() {
-		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", latency, s.cfg.MaxLatency.Value()))
+	handshakeLimit := max(maxLatency*4, 1500*time.Millisecond)
+	if dt := s.cfg.DialTimeout.Value(); dt > 0 && handshakeLimit > dt {
+		handshakeLimit = dt
+	}
+	if handshakeDur > handshakeLimit {
+		return Result{}, probeError("handshake_latency", fmt.Errorf("握手耗时 %s 超过上限 %s", handshakeDur, handshakeLimit))
+	}
+	if ttfb > maxLatency {
+		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", ttfb, maxLatency))
 	}
 	colo := ""
 	if len(s.cfg.Colos) > 0 {
@@ -840,10 +854,10 @@ func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr) (Result, error) 
 			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
 		}
 	}
-	return Result{IP: ip, LatencyMS: latency.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
+	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
 }
 
-func (s *Scanner) probeTCP(ctx context.Context, ip netip.Addr) (Result, error) {
+func (s *Scanner) probeTCP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
 	dialer := net.Dialer{Timeout: s.cfg.DialTimeout.Value()}
 	start := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), fmt.Sprint(s.cfg.TargetPort)))
@@ -858,13 +872,13 @@ func (s *Scanner) probeTCP(ctx context.Context, ip netip.Addr) (Result, error) {
 		return Result{}, probeError(kind, err)
 	}
 	_ = conn.Close()
-	if latency > s.cfg.MaxLatency.Value() {
-		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", latency, s.cfg.MaxLatency.Value()))
+	if latency > maxLatency {
+		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", latency, maxLatency))
 	}
 	return Result{IP: ip, LatencyMS: latency.Milliseconds(), CheckedAt: time.Now().UTC()}, nil
 }
 
-func (s *Scanner) probeICMP(ctx context.Context, ip netip.Addr) (Result, error) {
+func (s *Scanner) probeICMP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
 	timeout := max(1, int(s.cfg.DialTimeout.Value().Round(time.Second)/time.Second))
 	args := []string{"-c", "1", "-W", fmt.Sprint(timeout), ip.String()}
 	if ip.Is6() {
@@ -883,8 +897,8 @@ func (s *Scanner) probeICMP(ctx context.Context, ip netip.Addr) (Result, error) 
 	if parsed, ok := parsePingLatency(string(out)); ok {
 		latency = parsed
 	}
-	if latency > s.cfg.MaxLatency.Value() {
-		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", latency, s.cfg.MaxLatency.Value()))
+	if latency > maxLatency {
+		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", latency, maxLatency))
 	}
 	return Result{IP: ip, LatencyMS: latency.Milliseconds(), CheckedAt: time.Now().UTC()}, nil
 }
@@ -905,6 +919,11 @@ func parsePingLatency(output string) (time.Duration, bool) {
 }
 
 func (s *Scanner) request(ctx context.Context, ip netip.Addr, path string, readBody bool) (int, string, error) {
+	status, body, _, _, err := s.requestDetailed(ctx, ip, path, readBody)
+	return status, body, err
+}
+
+func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path string, readBody bool) (int, string, time.Duration, time.Duration, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
 	host := u.Hostname()
 	serverName := s.cfg.TLSServerName
@@ -913,6 +932,7 @@ func (s *Scanner) request(ctx context.Context, ip netip.Addr, path string, readB
 	}
 	dialer := &net.Dialer{Timeout: s.cfg.DialTimeout.Value()}
 	address := net.JoinHostPort(ip.String(), fmt.Sprint(s.cfg.TargetPort))
+	hsStart := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		kind := "connect"
@@ -921,7 +941,7 @@ func (s *Scanner) request(ctx context.Context, ip netip.Addr, path string, readB
 		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			kind = "timeout"
 		}
-		return 0, "", probeError(kind, err)
+		return 0, "", 0, 0, probeError(kind, err)
 	}
 	defer conn.Close()
 	deadline := time.Now().Add(s.cfg.DialTimeout.Value())
@@ -929,31 +949,34 @@ func (s *Scanner) request(ctx context.Context, ip netip.Addr, path string, readB
 	if s.cfg.TLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: s.cfg.InsecureSkipVerify}) // #nosec G402: explicit opt-in configuration
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return 0, "", probeError("tls", err)
+			return 0, "", time.Since(hsStart), 0, probeError("tls", err)
 		}
 		conn = tlsConn
 	}
+	handshakeDur := time.Since(hsStart)
 	if path == "" {
 		path = "/"
 	}
+	reqStart := time.Now()
 	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, u.Host)
 	if _, err := io.WriteString(conn, req); err != nil {
-		return 0, "", probeError("http", err)
+		return 0, "", handshakeDur, 0, probeError("http", err)
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	ttfb := time.Since(reqStart)
 	if err != nil {
-		return 0, "", probeError("http", err)
+		return 0, "", handshakeDur, ttfb, probeError("http", err)
 	}
 	defer resp.Body.Close()
 	body := ""
 	if readBody {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		if err != nil {
-			return 0, "", probeError("http", err)
+			return 0, "", handshakeDur, ttfb, probeError("http", err)
 		}
 		body = string(data)
 	}
-	return resp.StatusCode, body, nil
+	return resp.StatusCode, body, handshakeDur, ttfb, nil
 }
 
 var nonHubSlugRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)

@@ -166,6 +166,7 @@ type Config struct {
 	ScanProbeConcurrency       int                      `json:"scan_probe_concurrency"`
 	HealthConcurrencyEnabled   bool                     `json:"health_concurrency_enabled"`
 	HealthConcurrency          int                      `json:"health_concurrency"`
+	HealthLatencyMultiplier    float64                  `json:"health_latency_multiplier"`
 	RecoveryConcurrencyEnabled bool                     `json:"recovery_concurrency_enabled"`
 	RecoveryConcurrency        int                      `json:"recovery_concurrency"`
 	TargetPort                 int                      `json:"target_port"`
@@ -219,6 +220,7 @@ func Defaults() Config {
 		ScanProbeConcurrency:       20,
 		HealthConcurrencyEnabled:   true,
 		HealthConcurrency:          20,
+		HealthLatencyMultiplier:    1.5,
 		RecoveryConcurrencyEnabled: true,
 		RecoveryConcurrency:        10,
 		TargetPort:                 443,
@@ -378,6 +380,13 @@ func Migrate(path string) (bool, error) {
 	}
 	if _, ok := raw["health_concurrency_enabled"]; !ok {
 		raw["health_concurrency_enabled"] = true
+		changed = true
+	}
+	if _, ok := raw["health_latency_multiplier"]; !ok {
+		raw["health_latency_multiplier"] = 1.5
+		changed = true
+	} else if v, ok := raw["health_latency_multiplier"].(float64); ok && v <= 0 {
+		raw["health_latency_multiplier"] = 1.5
 		changed = true
 	}
 	if _, ok := raw["recovery_concurrency"]; !ok {
@@ -772,6 +781,12 @@ func applyKey(cfg *Config, key, value string) error {
 			return errors.New("health_concurrency 必须是整数")
 		}
 		cfg.HealthConcurrency = parsed
+	case "health_latency_multiplier":
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return errors.New("health_latency_multiplier 必须是数字")
+		}
+		cfg.HealthLatencyMultiplier = parsed
 	case "recovery_probe_mode":
 		cfg.RecoveryProbeMode = strings.TrimSpace(value)
 	case "recovery_concurrency_enabled":
@@ -1375,6 +1390,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxCandidates < 1 || c.Concurrency < 1 || c.ScanProbeConcurrency < 1 || c.HealthConcurrency < 1 || c.RecoveryConcurrency < 1 || c.ValidIPCount < 1 || c.PoolSize < 1 || c.MinHealthyCount < 1 {
 		return errors.New("候选数、并发数、复筛并发、健康检查并发、冷却恢复并发、有效 IP 数、池大小和最小健康 IP 数必须大于 0")
+	}
+	if c.HealthLatencyMultiplier == 0 {
+		c.HealthLatencyMultiplier = 1.5
+	}
+	if c.HealthLatencyMultiplier < 1.0 || c.HealthLatencyMultiplier > 3.0 {
+		return errors.New("health_latency_multiplier 必须在 1.0 到 3.0 之间")
 	}
 	if c.PoolSize > c.ValidIPCount {
 		return errors.New("pool_size 不能大于 valid_ip_count")

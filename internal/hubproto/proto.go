@@ -218,9 +218,10 @@ type RegionNodePolicy struct {
 	Version   int64     `json:"version"`
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 
-	MaxLatencyMS *int    `json:"max_latency_ms,omitempty"`
-	CheckURL     *string `json:"check_url,omitempty"`
-	ProbeMode    *string `json:"probe_mode,omitempty"`
+	MaxLatencyMS            *int     `json:"max_latency_ms,omitempty"`
+	HealthLatencyMultiplier *float64 `json:"health_latency_multiplier,omitempty"`
+	CheckURL                *string  `json:"check_url,omitempty"`
+	ProbeMode               *string  `json:"probe_mode,omitempty"`
 
 	SpeedTestEnabled *bool    `json:"speed_test_enabled,omitempty"`
 	SpeedMode        *string  `json:"speed_mode,omitempty"`
@@ -253,6 +254,9 @@ func (p *RegionNodePolicy) ManagedFieldNames() []string {
 	var out []string
 	if p.MaxLatencyMS != nil {
 		out = append(out, "max_latency_ms")
+	}
+	if p.HealthLatencyMultiplier != nil {
+		out = append(out, "health_latency_multiplier")
 	}
 	if p.CheckURL != nil {
 		out = append(out, "check_url")

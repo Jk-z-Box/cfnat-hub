@@ -47,6 +47,7 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	chk := func(on bool) string { return checked(on) }
 
 	mMaxLat := p != nil && p.MaxLatencyMS != nil
+	mHealthMult := p != nil && p.HealthLatencyMultiplier != nil
 	mCheckURL := p != nil && p.CheckURL != nil
 	mProbe := p != nil && p.ProbeMode != nil
 	mSpEn := p != nil && p.SpeedTestEnabled != nil
@@ -90,6 +91,11 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-top"><label>最大延迟 (ms)</label><label class="mini-check"><input type="checkbox" name="m_max_latency_ms" value="1"` + chk(mMaxLat) + `>托管</label></div>
           <input name="max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxLatencyMS }), 300)) + `">
           <div class="field-hint">范围 20–10000 ms</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>健康延迟宽出倍率</label><label class="mini-check"><input type="checkbox" name="m_health_latency_multiplier" value="1"` + chk(mHealthMult) + `>托管</label></div>
+          <input name="health_latency_multiplier" type="number" step="0.1" min="1" max="3" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.HealthLatencyMultiplier }), 1.5)) + `">
+          <div class="field-hint">范围 1.0–3.0（默认 1.5×）</div>
         </div>
         <div class="field">
           <div class="field-top"><label>探测模式</label><label class="mini-check"><input type="checkbox" name="m_probe_mode" value="1"` + chk(mProbe) + `>托管</label></div>
@@ -280,6 +286,7 @@ func writeRemoteNodeModal(b *strings.Builder) {
           <div style="margin-top:10px;">
             <div class="grid-3">
               <div class="field"><label>最大优选延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
+              <div class="field"><label>健康延迟宽出倍率 (1.0–3.0)</label><input id="rn-health-lat-mult" data-rf="health_latency_multiplier" data-v3="1" type="number" step="0.1" min="1" max="3"></div>
               <div class="field"><label>扫描复筛检测方式</label><select id="rn-scan-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
               <div class="field"><label>健康/延迟监控方式</label><select id="rn-health-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
               <div class="field"><label>冷却恢复检测方式</label><select id="rn-rec-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
@@ -767,6 +774,7 @@ async function loadRNConfig() {
     }
 
     document.getElementById('rn-max-latency').value = c.max_latency_ms ?? '';
+    document.getElementById('rn-health-lat-mult').value = c.health_latency_multiplier ?? 1.5;
     document.getElementById('rn-scan-probe').value = c.scan_probe_mode || c.probe_mode || 'http';
     document.getElementById('rn-health-probe').value = c.health_probe_mode || c.probe_mode || 'http';
     document.getElementById('rn-rec-probe').value = c.recovery_probe_mode || c.probe_mode || 'http';
@@ -839,10 +847,14 @@ async function loadRNConfig() {
     document.querySelectorAll('#rn-cfg-form [data-v2]').forEach(el => {
       el.disabled = _rnSchemaVer < 2;
     });
+    document.querySelectorAll('#rn-cfg-form [data-v3]').forEach(el => {
+      el.disabled = _rnSchemaVer < 3;
+    });
     document.querySelectorAll('#rn-cfg-form [data-rf]').forEach(el => {
       const v2Blocked = el.hasAttribute('data-v2') && _rnSchemaVer < 2;
+      const v3Blocked = el.hasAttribute('data-v3') && _rnSchemaVer < 3;
       const locked = _rnManaged.has(el.dataset.rf);
-      el.disabled = v2Blocked || locked;
+      el.disabled = v2Blocked || v3Blocked || locked;
       el.classList.toggle('region-locked', locked);
       const field = el.closest('.field');
       if (field) {
@@ -949,6 +961,9 @@ async function saveRNConfig() {
     }
   } else if (!_rnManaged.has('probe_mode')) {
     patch.probe_mode = document.getElementById('rn-scan-probe').value;
+  }
+  if (_rnSchemaVer >= 3 && !_rnManaged.has('health_latency_multiplier')) {
+    patch.health_latency_multiplier = Number(document.getElementById('rn-health-lat-mult').value);
   }
 
   const btn = document.getElementById('rn-save-btn');

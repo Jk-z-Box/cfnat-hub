@@ -122,8 +122,8 @@ func TestRemoteConfigV2AndRawConfigFileGuardrails(t *testing.T) {
 	if err := json.Unmarshal(getResp.Data, &view); err != nil {
 		t.Fatal(err)
 	}
-	if view.SchemaVersion != 2 {
-		t.Fatalf("expected schema_version 2, got %d", view.SchemaVersion)
+	if view.SchemaVersion != 3 {
+		t.Fatalf("expected schema_version 3, got %d", view.SchemaVersion)
 	}
 
 	// 2. set_config updates v2 fields cleanly.
@@ -259,4 +259,73 @@ func TestBuildRuntimeSnapshotAllTargetsAndRecovery(t *testing.T) {
 	a.handleHubWatchControl(hubproto.NodeWatchControlPayload{Runtime: true, Logs: false, TTLSec: 5})
 	a.broadcastState()
 	a.handleHubWatchControl(hubproto.NodeWatchControlPayload{Runtime: false, Logs: false})
+}
+
+func TestHealthCircuitBreakerAndEWMASmoothing(t *testing.T) {
+	// 1. Verify health_latency_multiplier validation in config & remote patch.
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	cfg.HealthFailures = 1
+	cfg.HealthConcurrencyEnabled = true
+	cfg.HealthConcurrency = 5
+	cfg.MaxLatency = config.Duration(50 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(100 * time.Millisecond)
+	cfg.ProbeMode = "tcp"
+	cfg.HealthProbeMode = "tcp"
+	cfg.AvailabilityCheckEnabled = false
+	cfg.TargetPort = 1 // closed port -> instant dial failure
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.8.0", filepath.Join(dir, "config.json"))
+
+	// Seed 5 targets (meets pool >= 5 threshold).
+	pool := make([]scanner.Result, 0, 5)
+	for i := 1; i <= 5; i++ {
+		ip := netip.MustParseAddr(fmt.Sprintf("127.0.0.%d", i))
+		pool = append(pool, scanner.Result{IP: ip, LatencyMS: int64(20 + i)})
+	}
+	a.mu.Lock()
+	a.pool = pool
+	a.state.Targets = targetStatesFromResults(pool, "healthy")
+	a.mu.Unlock()
+
+	// Rounds 1..3: breaker trips, NO target removed even with HealthFailures == 1.
+	for round := 1; round <= 3; round++ {
+		st := a.checkAndPrunePool(context.Background())
+		if st.healthyCount != 5 || st.removed != 0 {
+			t.Fatalf("round %d: expected breaker to retain all 5 targets, got healthy=%d removed=%d", round, st.healthyCount, st.removed)
+		}
+	}
+	// Round 4: breaker releases and evicts failing targets.
+	st4 := a.checkAndPrunePool(context.Background())
+	if st4.removed == 0 {
+		t.Fatalf("round 4: expected breaker release to evict failing targets, got %+v", st4)
+	}
+
+	// Small pool (<5) bypasses breaker immediately.
+	small := pool[:2]
+	a.mu.Lock()
+	a.pool = small
+	a.failures = make(map[netip.Addr]int)
+	a.consecutiveBreakers = 0
+	a.state.Targets = targetStatesFromResults(small, "healthy")
+	a.mu.Unlock()
+	stSmall := a.checkAndPrunePool(context.Background())
+	if stSmall.removed != 2 {
+		t.Fatalf("expected small pool (<5) to bypass breaker and remove 2, got %+v", stSmall)
+	}
+
+	// Test health_latency_multiplier range validation in RemoteConfigPatch.
+	bad := 5.0
+	if err := a.applyRemoteConfigPatch(context.Background(), RemoteConfigPatch{HealthLatencyMultiplier: &bad}); err == nil {
+		t.Fatal("expected out-of-range health_latency_multiplier to fail validation")
+	}
+	okMult := 2.0
+	if err := a.applyRemoteConfigPatch(context.Background(), RemoteConfigPatch{HealthLatencyMultiplier: &okMult}); err != nil {
+		t.Fatalf("expected health_latency_multiplier=2.0 to succeed, got %v", err)
+	}
+	if a.cfg.HealthLatencyMultiplier != 2.0 {
+		t.Fatalf("expected 2.0, got %v", a.cfg.HealthLatencyMultiplier)
+	}
 }

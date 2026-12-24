@@ -191,6 +191,62 @@ func TestTCPProbeAvailabilityCheckIsIndependent(t *testing.T) {
 	}
 }
 
+func TestProbeHTTPSegmentedTTFBAndMultiplier(t *testing.T) {
+	// 1. Slow handshake (120ms TLS delay) with fast HTTP TTFB (<20ms) passes 80ms maxLatency.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var httpDelay atomic.Int64
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if httpDelay.Load() == 0 {
+					// Simulate slow handshake/accept before HTTP request is sent.
+					time.Sleep(120 * time.Millisecond)
+				}
+				buf := make([]byte, 1024)
+				_, _ = c.Read(buf)
+				if d := httpDelay.Load(); d > 0 {
+					time.Sleep(time.Duration(d) * time.Millisecond)
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}(conn)
+		}
+	}()
+
+	_, portText, _ := net.SplitHostPort(listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.CheckURL = "http://example.com/"
+	cfg.MaxLatency = config.Duration(80 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ip := netip.MustParseAddr("127.0.0.1")
+
+	// When HTTP server takes 120ms to respond, 80ms maxLatency fails, while 1.5x (120ms+buffer) passes.
+	httpDelay.Store(120)
+	if _, err := s.ProbeWithModeAndMaxLatency(context.Background(), ip, "http", 80*time.Millisecond); err == nil {
+		t.Fatal("expected 120ms TTFB to fail 80ms maxLatency")
+	}
+	res, err := s.ProbeWithModeAndMaxLatency(context.Background(), ip, "http", 220*time.Millisecond)
+	if err != nil {
+		t.Fatalf("expected 120ms TTFB to pass 220ms health maxLatency, got %v", err)
+	}
+	if res.LatencyMS < 100 {
+		t.Fatalf("expected TTFB latency >= 100ms, got %dms", res.LatencyMS)
+	}
+}
+
 func TestParsePingLatency(t *testing.T) {
 	got, ok := parsePingLatency("64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=12.345 ms")
 	if !ok {

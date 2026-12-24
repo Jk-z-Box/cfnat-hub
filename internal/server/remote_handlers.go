@@ -172,6 +172,10 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
 		return
 	}
+	if p.HealthLatencyMultiplier, err = parseFloatPtr("m_health_latency_multiplier", "health_latency_multiplier"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
 	p.CheckURL = parseStrPtr("m_check_url", "check_url")
 	p.ProbeMode = parseStrPtr("m_probe_mode", "probe_mode")
 

@@ -30,7 +30,8 @@ type RemoteConfigView struct {
 	HubSyncLists     bool     `json:"hub_sync_lists"`
 	RegionSet        bool     `json:"region_set"`
 
-	MaxLatencyMS               int    `json:"max_latency_ms"`
+	MaxLatencyMS               int     `json:"max_latency_ms"`
+	HealthLatencyMultiplier    float64 `json:"health_latency_multiplier"`
 	AvailabilityCheckEnabled   bool   `json:"availability_check_enabled"`
 	CheckURL                   string `json:"check_url"`
 	ExpectedStatus             int    `json:"expected_status"`
@@ -107,7 +108,8 @@ type RemoteConfigPatch struct {
 	IPSources        *[]string `json:"ip_sources,omitempty"`
 	SelectedProfiles *[]string `json:"selected_profiles,omitempty"`
 
-	MaxLatencyMS               *int    `json:"max_latency_ms,omitempty"`
+	MaxLatencyMS               *int     `json:"max_latency_ms,omitempty"`
+	HealthLatencyMultiplier    *float64 `json:"health_latency_multiplier,omitempty"`
 	AvailabilityCheckEnabled   *bool   `json:"availability_check_enabled,omitempty"`
 	CheckURL                   *string `json:"check_url,omitempty"`
 	ExpectedStatus             *int    `json:"expected_status,omitempty"`
@@ -177,7 +179,7 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 	regionSet := cfg.NodeHub.Region.IsSet()
 	syncLists := cfg.NodeHub.SyncLists
 	view := RemoteConfigView{
-		SchemaVersion:    2,
+		SchemaVersion:    3,
 		Listen:           cfg.Listen,
 		TargetPort:       cfg.TargetPort,
 		IPSources:        append([]string(nil), cfg.IPSources...),
@@ -186,6 +188,7 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		RegionSet:        regionSet,
 
 		MaxLatencyMS:               int(cfg.MaxLatency.Value() / time.Millisecond),
+		HealthLatencyMultiplier:    cfg.HealthLatencyMultiplier,
 		AvailabilityCheckEnabled:   cfg.AvailabilityCheckEnabled,
 		CheckURL:                   cfg.CheckURL,
 		ExpectedStatus:             cfg.ExpectedStatus,
@@ -286,6 +289,9 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	next := a.cfg
 	if p.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*p.MaxLatencyMS) * time.Millisecond)
+	}
+	if p.HealthLatencyMultiplier != nil {
+		next.HealthLatencyMultiplier = *p.HealthLatencyMultiplier
 	}
 	if p.CheckURL != nil && strings.TrimSpace(*p.CheckURL) != "" {
 		next.CheckURL = strings.TrimSpace(*p.CheckURL)
@@ -400,6 +406,9 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 
 	if patch.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*patch.MaxLatencyMS) * time.Millisecond)
+	}
+	if patch.HealthLatencyMultiplier != nil {
+		next.HealthLatencyMultiplier = *patch.HealthLatencyMultiplier
 	}
 	if patch.AvailabilityCheckEnabled != nil {
 		next.AvailabilityCheckEnabled = *patch.AvailabilityCheckEnabled

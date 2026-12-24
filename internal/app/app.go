@@ -154,6 +154,8 @@ type App struct {
 	recoveryAt             map[netip.Addr]time.Time
 	recoveryOK             map[netip.Addr]int
 	failures               map[netip.Addr]int
+	ewmaLatency            map[netip.Addr]float64
+	consecutiveBreakers    int
 	lowSpeedStrikes        map[netip.Addr]lowSpeedStrike
 	pinnedEligible         map[netip.Addr]scanner.Result
 	scanPaused             bool
@@ -197,6 +199,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		recoveryAt:      make(map[netip.Addr]time.Time),
 		recoveryOK:      make(map[netip.Addr]int),
 		failures:        make(map[netip.Addr]int),
+		ewmaLatency:     make(map[netip.Addr]float64),
 		lowSpeedStrikes: make(map[netip.Addr]lowSpeedStrike),
 		pinnedEligible:  make(map[netip.Addr]scanner.Result),
 		state:           state,
@@ -341,7 +344,11 @@ func (a *App) maintain(ctx context.Context) {
 		defer scanTicker.Stop()
 		scanC = scanTicker.C
 	}
-	monitorTicker := time.NewTicker(a.cfg.LatencyMonitorInterval.Value())
+	monitorInterval := a.cfg.LatencyMonitorInterval.Value()
+	if monitorInterval < time.Second {
+		monitorInterval = time.Second
+	}
+	monitorTimer := time.NewTimer(monitorInterval)
 	retryTicker := time.NewTicker(a.cfg.HealthInterval.Value())
 	blacklistSpeedTicker := time.NewTicker(time.Minute)
 	var updateC <-chan time.Time
@@ -351,7 +358,7 @@ func (a *App) maintain(ctx context.Context) {
 		updateC = updateTicker.C
 		go a.checkUpdate(ctx)
 	}
-	defer monitorTicker.Stop()
+	defer monitorTimer.Stop()
 	defer retryTicker.Stop()
 	defer blacklistSpeedTicker.Stop()
 	if updateTicker != nil {
@@ -393,11 +400,21 @@ func (a *App) maintain(ctx context.Context) {
 				}
 				continue
 			}
-		case <-monitorTicker.C:
+		case <-monitorTimer.C:
+			resetMonitor := func() {
+				a.mu.Lock()
+				iv := a.cfg.LatencyMonitorInterval.Value()
+				a.mu.Unlock()
+				if iv < time.Second {
+					iv = time.Second
+				}
+				monitorTimer.Reset(iv)
+			}
 			a.mu.Lock()
 			empty := len(a.pool) == 0 && len(a.recovery) == 0
 			a.mu.Unlock()
 			if empty {
+				resetMonitor()
 				continue
 			}
 			status := a.checkAndPrunePool(ctx)
@@ -417,6 +434,7 @@ func (a *App) maintain(ctx context.Context) {
 			}
 			if status.healthyCount < a.cfg.MinHealthyCount {
 				if a.scansPaused() {
+					resetMonitor()
 					continue
 				}
 				a.mu.Lock()
@@ -424,6 +442,7 @@ func (a *App) maintain(ctx context.Context) {
 				a.mu.Unlock()
 				if scanning {
 					a.logger.Debug("健康 IP 数低于阈值，但已有扫描正在进行，跳过重复重选", "healthy", status.healthyCount, "min_healthy_count", a.cfg.MinHealthyCount)
+					resetMonitor()
 					continue
 				}
 				a.logger.Warn("健康 IP 数低于阈值，触发整池重选", "healthy", status.healthyCount, "min_healthy_count", a.cfg.MinHealthyCount)
@@ -432,12 +451,15 @@ func (a *App) maintain(ctx context.Context) {
 						a.logger.Error("故障重选失败，继续使用原池", "error", err)
 					}
 				}
+				resetMonitor()
 				continue
 			}
 			if status.allHealthy || status.removed == 0 {
+				resetMonitor()
 				continue
 			}
 			a.logger.Warn("目标池健康检查发现异常 IP，已保留健康 IP 继续转发", "healthy", status.healthyCount, "removed", status.removed)
+			resetMonitor()
 		}
 	}
 }
@@ -1742,6 +1764,12 @@ type healthStatus struct {
 func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	a.mu.Lock()
 	pool := append([]scanner.Result(nil), a.pool...)
+	healthProbeMode := a.cfg.HealthProbeMode
+	mult := a.cfg.HealthLatencyMultiplier
+	if mult < 1.0 {
+		mult = 1.5
+	}
+	healthMaxLat := time.Duration(float64(a.cfg.MaxLatency.Value()) * mult)
 	a.mu.Unlock()
 	if len(pool) == 0 {
 		return healthStatus{allHealthy: false, healthyCount: 0}
@@ -1765,7 +1793,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		go func() {
 			defer wg.Done()
 			for result := range jobs {
-				checked, err := a.scanner.ProbeWithMode(checkCtx, result.IP, a.cfg.HealthProbeMode)
+				checked, err := a.scanner.ProbeWithModeAndMaxLatency(checkCtx, result.IP, healthProbeMode, healthMaxLat)
 				probeResults <- probeItem{base: result, checked: checked, err: err}
 			}
 		}()
@@ -1784,7 +1812,34 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		wg.Wait()
 		close(probeResults)
 	}()
+
+	items := make([]probeItem, 0, len(pool))
+	failedCount := 0
 	for item := range probeResults {
+		items = append(items, item)
+		if item.err != nil {
+			failedCount++
+		}
+	}
+
+	// Mass-failure circuit breaker: skip failure accounting & eviction for up to 3 consecutive
+	// rounds when >= 70% of a pool (size >= 5) fails simultaneously (likely local jitter).
+	if len(pool) >= 5 && failedCount*10 >= len(pool)*7 {
+		a.mu.Lock()
+		a.consecutiveBreakers++
+		tripCount := a.consecutiveBreakers
+		a.mu.Unlock()
+		if tripCount <= 3 {
+			a.logger.Warn("本轮健康检查异常比例过高，疑似本地网络瞬时抖动，已触发保护熔断跳过本轮剔除", "failed", failedCount, "total", len(pool), "breaker_round", tripCount)
+			return healthStatus{allHealthy: false, healthyCount: len(pool)}
+		}
+	} else {
+		a.mu.Lock()
+		a.consecutiveBreakers = 0
+		a.mu.Unlock()
+	}
+
+	for _, item := range items {
 		result := item.base
 		a.mu.Lock()
 		targetIndex := -1
@@ -1808,6 +1863,11 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		} else {
 			a.failures[result.IP] = 0
 			checkedByIP[result.IP] = item.checked
+			if oldEWMA, ok := a.ewmaLatency[result.IP]; ok && oldEWMA > 0 {
+				a.ewmaLatency[result.IP] = 0.65*oldEWMA + 0.35*float64(item.checked.LatencyMS)
+			} else {
+				a.ewmaLatency[result.IP] = float64(item.checked.LatencyMS)
+			}
 			if targetIndex >= 0 {
 				a.state.Targets[targetIndex].Status = "healthy"
 				a.state.Targets[targetIndex].LatencyMS = item.checked.LatencyMS
@@ -1821,11 +1881,16 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	reordered := false
 	healthyCount := len(pool)
 	a.mu.Lock()
+	var oldPrimary netip.Addr
+	if len(a.pool) > 0 {
+		oldPrimary = a.pool[0].IP
+	}
 	oldSyncedIPs := append([]string(nil), a.state.DNS.SyncedIPs...)
 	newPool := make([]scanner.Result, 0, len(a.pool))
 	for _, result := range a.pool {
 		if _, drop := removed[result.IP]; drop {
 			delete(a.failures, result.IP)
+			delete(a.ewmaLatency, result.IP)
 			a.addRecoveryLocked(result)
 			continue
 		}
@@ -1838,12 +1903,42 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		}
 		newPool = append(newPool, result)
 	}
+	scoreOf := func(r scanner.Result) float64 {
+		if isSyntheticLatency(r.LatencyMS) {
+			return float64(int64(1) << 62)
+		}
+		if e, ok := a.ewmaLatency[r.IP]; ok && e > 0 {
+			return e
+		}
+		return float64(r.LatencyMS)
+	}
 	sort.SliceStable(newPool, func(i, j int) bool {
-		if newPool[i].LatencyMS == newPool[j].LatencyMS {
+		si, sj := scoreOf(newPool[i]), scoreOf(newPool[j])
+		if si == sj {
 			return newPool[i].IP.String() < newPool[j].IP.String()
 		}
-		return newPool[i].LatencyMS < newPool[j].LatencyMS
+		return si < sj
 	})
+	// Primary IP hysteresis: avoid switching pool[0] unless the challenger is meaningfully faster.
+	if oldPrimary.IsValid() && len(newPool) > 1 && newPool[0].IP != oldPrimary && a.failures[oldPrimary] == 0 {
+		oldIdx := -1
+		for i := 1; i < len(newPool); i++ {
+			if newPool[i].IP == oldPrimary {
+				oldIdx = i
+				break
+			}
+		}
+		if oldIdx > 0 && !isSyntheticLatency(newPool[oldIdx].LatencyMS) && !isSyntheticLatency(newPool[0].LatencyMS) {
+			oldScore := scoreOf(newPool[oldIdx])
+			bestScore := scoreOf(newPool[0])
+			threshold := max(10.0, oldScore*0.10)
+			if oldScore-bestScore < threshold {
+				kept := newPool[oldIdx]
+				copy(newPool[1:oldIdx+1], newPool[0:oldIdx])
+				newPool[0] = kept
+			}
+		}
+	}
 	oldOrder := make([]netip.Addr, 0, len(a.pool))
 	for _, result := range a.pool {
 		oldOrder = append(oldOrder, result.IP)

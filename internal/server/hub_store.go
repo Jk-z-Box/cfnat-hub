@@ -1397,6 +1397,9 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	if p.BlacklistRetestIntervalHours != nil && (*p.BlacklistRetestIntervalHours < 1 || *p.BlacklistRetestIntervalHours > 720) {
 		return errors.New("黑名单重测间隔必须在 1–720 小时之间。")
 	}
+	if p.HealthLatencyMultiplier != nil && (*p.HealthLatencyMultiplier < 1.0 || *p.HealthLatencyMultiplier > 3.0) {
+		return errors.New("健康延迟宽出倍率必须在 1.0–3.0 之间。")
+	}
 	return nil
 }
 
