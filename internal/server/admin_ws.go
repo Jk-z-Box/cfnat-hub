@@ -30,12 +30,13 @@ type adminWSClient struct {
 }
 
 type adminWSRequest struct {
-	Type      string         `json:"type"`
-	RequestID string         `json:"request_id"`
-	Action    string         `json:"action"` // "get_config" | "set_config" | "get_runtime" | "action"
-	NodeID    string         `json:"node_id"`
-	Patch     map[string]any `json:"patch,omitempty"`
-	Op        string         `json:"op,omitempty"`
+	Type       string         `json:"type"`
+	RequestID  string         `json:"request_id"`
+	Action     string         `json:"action"` // "get_config" | "set_config" | "get_config_file" | "set_config_file" | "get_runtime" | "action"
+	NodeID     string         `json:"node_id"`
+	Patch      map[string]any `json:"patch,omitempty"`
+	ConfigJSON string         `json:"config_json,omitempty"`
+	Op         string         `json:"op,omitempty"`
 }
 
 func (c *adminWSClient) enqueue(data []byte) bool {
@@ -421,7 +422,7 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn.SetReadLimit(512 * 1024)
+	conn.SetReadLimit(2 * 1024 * 1024)
 	client := &adminWSClient{
 		hub:  s.adminWS,
 		conn: conn,
@@ -508,6 +509,20 @@ func (s *Server) handleAdminWSRPC(c *adminWSClient, req adminWSRequest) {
 		s.sendAdminWSRPCResponse(c, reqID, true, out, "")
 	case "set_config":
 		data, _, err := s.execNodeRemoteSetConfig(ctx, req.NodeID, req.Patch)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	case "get_config_file":
+		data, _, err := s.execNodeRemoteGetConfigFile(ctx, req.NodeID)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	case "set_config_file":
+		data, _, err := s.execNodeRemoteSetConfigFile(ctx, req.NodeID, req.ConfigJSON)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return

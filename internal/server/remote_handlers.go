@@ -261,12 +261,18 @@ func (s *Server) execNodeRemoteGetConfig(ctx context.Context, nodeID string) (ma
 	if node.RegionConfigAllowed() && node.Region.IsSet() {
 		managed = s.hub.store.regionManagedFields(node.Region.Key())
 	}
+	catalog := s.hub.sharedProfilesCatalog()
+	availableProfiles := make([]string, 0, len(catalog))
+	for _, p := range catalog {
+		availableProfiles = append(availableProfiles, p.Name)
+	}
 	return map[string]any{
 		"node_id":             node.NodeID,
 		"device_name":         node.DeviceName,
 		"region_label":        node.Region.DisplayLabel(),
 		"allow_region_config": node.RegionConfigAllowed(),
 		"managed_fields":      managed,
+		"available_profiles":  availableProfiles,
 		"config":              json.RawMessage(resp.Data),
 	}, http.StatusOK, nil
 }
@@ -286,6 +292,11 @@ func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, pat
 			delete(patch, f)
 			if f == "speed_token" {
 				delete(patch, "clear_speed_token")
+			}
+			if f == "probe_mode" {
+				delete(patch, "scan_probe_mode")
+				delete(patch, "health_probe_mode")
+				delete(patch, "recovery_probe_mode")
 			}
 		}
 	}
@@ -359,6 +370,56 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleHubNodeRemoteRuntime(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
 	data, code, err := s.execNodeRemoteGetRuntime(r.Context(), nodeID)
+	if err != nil {
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})
+}
+
+func (s *Server) execNodeRemoteGetConfigFile(ctx context.Context, nodeID string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "get_config_file", nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
+func (s *Server) execNodeRemoteSetConfigFile(ctx context.Context, nodeID, configJSON string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "set_config_file", map[string]string{"config_json": configJSON})
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	s.notifyAdminState()
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
+func (s *Server) handleHubNodeRemoteConfigFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var body struct {
+			NodeID     string `json:"node_id"`
+			ConfigJSON string `json:"config_json"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
+			return
+		}
+		data, code, err := s.execNodeRemoteSetConfigFile(r.Context(), body.NodeID, body.ConfigJSON)
+		if err != nil {
+			writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})
+		return
+	}
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	data, code, err := s.execNodeRemoteGetConfigFile(r.Context(), nodeID)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return

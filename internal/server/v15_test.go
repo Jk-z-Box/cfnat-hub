@@ -339,9 +339,11 @@ func TestAdminWSNodeRPCEndToEndAndJSONAuth(t *testing.T) {
 
 	reg := region.Region{Province: "广东省", City: "揭阳市", District: "榕城区", ISP: "电信"}
 	lat := 200
+	pm := "http"
 	if _, err := srv.hub.store.setRegionPolicy(reg.Key(), hubproto.RegionNodePolicy{
 		Enabled:      true,
 		MaxLatencyMS: &lat,
+		ProbeMode:    &pm,
 	}, false); err != nil {
 		t.Fatal(err)
 	}
@@ -409,12 +411,16 @@ func TestAdminWSNodeRPCEndToEndAndJSONAuth(t *testing.T) {
 			resp.OK = true
 			switch req.Method {
 			case "get_config":
-				resp.Data = json.RawMessage(`{"listen":"127.0.0.1:1234","pool_size":10,"max_latency_ms":200}`)
+				resp.Data = json.RawMessage(`{"schema_version":2,"listen":"127.0.0.1:1234","pool_size":10,"max_latency_ms":200}`)
 			case "set_config":
 				var p map[string]any
 				_ = json.Unmarshal(req.Params, &p)
 				gotSetPatch <- p
 				resp.Data = json.RawMessage(`{"message":"配置已保存并生效"}`)
+			case "get_config_file":
+				resp.Data = json.RawMessage(`{"config_json":"{\"pool_size\":10}","config_path":"/etc/cfnat/config.json"}`)
+			case "set_config_file":
+				resp.Data = json.RawMessage(`{"message":"配置文件已验证并保存生效","config_json":"{\"pool_size\":20}"}`)
 			case "get_runtime":
 				resp.Data = json.RawMessage(`{"status":"running","targets":[],"logs":["line1"]}`)
 			case "action":
@@ -479,24 +485,42 @@ func TestAdminWSNodeRPCEndToEndAndJSONAuth(t *testing.T) {
 		t.Fatalf("expected max_latency_ms in managed_fields, got %s", string(rawMF))
 	}
 
-	// set_config strips region-locked max_latency_ms while keeping pool_size.
+	// set_config strips region-locked max_latency_ms and all 3 probe mode fields while keeping pool_size.
 	r2 := sendRPC(map[string]any{
 		"type": "rpc_request", "request_id": "r2", "action": "set_config", "node_id": nodeID,
-		"patch": map[string]any{"pool_size": 16, "max_latency_ms": 999},
+		"patch": map[string]any{
+			"pool_size":           16,
+			"max_latency_ms":      999,
+			"scan_probe_mode":     "icmp",
+			"health_probe_mode":   "icmp",
+			"recovery_probe_mode": "icmp",
+		},
 	})
 	if r2["ok"] != true {
 		t.Fatalf("expected set_config ok, got %+v", r2)
 	}
 	select {
 	case p := <-gotSetPatch:
-		if _, locked := p["max_latency_ms"]; locked {
-			t.Fatalf("expected max_latency_ms stripped, got %+v", p)
+		for _, lockedKey := range []string{"max_latency_ms", "scan_probe_mode", "health_probe_mode", "recovery_probe_mode"} {
+			if _, locked := p[lockedKey]; locked {
+				t.Fatalf("expected %s stripped, got %+v", lockedKey, p)
+			}
 		}
 		if p["pool_size"] != float64(16) {
 			t.Fatalf("expected pool_size=16, got %+v", p)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("mock node did not receive set_config")
+	}
+
+	// get_config_file & set_config_file round-trip over /ws/admin.
+	rgf := sendRPC(map[string]any{"type": "rpc_request", "request_id": "rgf", "action": "get_config_file", "node_id": nodeID})
+	if rgf["ok"] != true {
+		t.Fatalf("expected get_config_file ok, got %+v", rgf)
+	}
+	rsf := sendRPC(map[string]any{"type": "rpc_request", "request_id": "rsf", "action": "set_config_file", "node_id": nodeID, "config_json": `{"pool_size":20}`})
+	if rsf["ok"] != true {
+		t.Fatalf("expected set_config_file ok, got %+v", rsf)
 	}
 
 	// get_runtime & action

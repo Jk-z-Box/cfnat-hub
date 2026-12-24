@@ -205,6 +205,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/node/delete", s.requireAuth(s.handleHubNodeDelete))
 	m.HandleFunc("/hub/node/note", s.requireAuth(s.handleHubNodeNote))
 	m.HandleFunc("/hub/node/remote_config", s.requireAuth(s.handleHubNodeRemoteConfig))
+	m.HandleFunc("/hub/node/remote_config_file", s.requireAuth(s.handleHubNodeRemoteConfigFile))
 	m.HandleFunc("/hub/node/remote_runtime", s.requireAuth(s.handleHubNodeRemoteRuntime))
 	m.HandleFunc("/hub/node/remote_action", s.requireAuth(s.handleHubNodeRemoteAction))
 

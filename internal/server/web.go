@@ -195,6 +195,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
   details.sub-group>summary{cursor:pointer;font-weight:600;font-size:13px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;list-style:none;border-radius:6px;}
   .grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start;}
   .grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start;}
+  .grid-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:start;}
   .field{display:flex;flex-direction:column;gap:4px;min-width:0;}
   .field label{margin:0;font-size:13px;font-weight:600;line-height:1.35;}
   .field-top{display:flex;justify-content:space-between;align-items:center;gap:6px;min-height:18px;}
@@ -209,7 +210,7 @@ func (s *Server) renderDashboard(w http.ResponseWriter, flash, activeTab, search
   .two-col{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:12px;}
   .three-col{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:12px;}
   @media (max-width:1100px){.three-col{grid-template-columns:1fr;}}
-  @media (max-width:760px){.grid-3,.grid-2{grid-template-columns:1fr;}}
+  @media (max-width:760px){.grid-4,.grid-3,.grid-2{grid-template-columns:1fr;}}
   .ip-list{max-height:300px;overflow:auto;border:1px solid #e5ebf3;border-radius:8px;background:#fff;}
   .ip-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px;}
   .ip-item:last-child{border-bottom:0;}

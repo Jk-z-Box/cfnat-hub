@@ -10,69 +10,125 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jk-z-Box/cfnat-hub/internal/cloudflare"
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 )
 
+const redactedSecretPlaceholder = "__REDACTED_KEEP__"
+
 // RemoteConfigView is the sanitized, editable subset of node configuration exposed over hub WS-RPC.
+// Strictly excludes Web/Management/Shodan/DNS credentials and node_hub tokens.
 type RemoteConfigView struct {
-	Listen          string   `json:"listen"`
-	TargetPort      int      `json:"target_port"`
-	IPSources       []string `json:"ip_sources"`
-	MaxLatencyMS    int      `json:"max_latency_ms"`
-	CheckURL        string   `json:"check_url"`
-	ProbeMode       string   `json:"probe_mode"`
-	DialTimeoutMS   int      `json:"dial_timeout_ms"`
-	ValidIPCount    int      `json:"valid_ip_count"`
-	PoolSize        int      `json:"pool_size"`
-	MinHealthyCount int      `json:"min_healthy_count"`
-	Concurrency     int      `json:"concurrency"`
-	ScanIntervalEn  bool     `json:"scan_interval_enabled"`
-	ScanInterval    string   `json:"scan_interval"`
+	SchemaVersion int `json:"schema_version"`
 
-	SpeedTestEnabled  bool    `json:"speed_test_enabled"`
-	SpeedMode         string  `json:"speed_mode"`
-	SpeedURL          string  `json:"speed_url"`
-	SpeedTokenSet     bool    `json:"speed_token_set"`
-	SpeedStreams      int     `json:"speed_streams"`
-	SpeedWarmupMS     int     `json:"speed_warmup_ms"`
-	SpeedEarlyStop    bool    `json:"speed_early_stop"`
-	SpeedMinMBps      float64 `json:"speed_min_mbps"`
-	SpeedTimeoutMS    int     `json:"speed_timeout_ms"`
-	SpeedMaxCand      int     `json:"speed_max_candidates"`
-	SpeedConcurrency  int     `json:"speed_concurrency"`
+	Listen           string   `json:"listen"`
+	TargetPort       int      `json:"target_port"`
+	IPSources        []string `json:"ip_sources"`
+	SelectedProfiles []string `json:"selected_profiles"`
+	HubSyncLists     bool     `json:"hub_sync_lists"`
+	RegionSet        bool     `json:"region_set"`
 
-	PostPoolEnabled          bool    `json:"post_pool_enabled"`
-	PostPoolMinMBps          float64 `json:"post_pool_min_mbps"`
-	PostPoolTimeoutMS        int     `json:"post_pool_timeout_ms"`
-	AutoBlacklist            bool    `json:"auto_blacklist"`
-	BlacklistFailThreshold   int     `json:"blacklist_fail_threshold"`
-	BlacklistFailWindowHours int     `json:"blacklist_fail_window_hours"`
-	ExemptEnabled            bool    `json:"exempt_enabled"`
-	ExemptMaxLatencyMS       int     `json:"exempt_max_latency_ms"`
+	MaxLatencyMS               int    `json:"max_latency_ms"`
+	AvailabilityCheckEnabled   bool   `json:"availability_check_enabled"`
+	CheckURL                   string `json:"check_url"`
+	ExpectedStatus             int    `json:"expected_status"`
+	ProbeMode                  string `json:"probe_mode"`
+	ScanProbeMode              string `json:"scan_probe_mode"`
+	HealthProbeMode            string `json:"health_probe_mode"`
+	RecoveryProbeMode          string `json:"recovery_probe_mode"`
+	ScanProbeConcurrency       int    `json:"scan_probe_concurrency"`
+	HealthConcurrencyEnabled   bool   `json:"health_concurrency_enabled"`
+	HealthConcurrency          int    `json:"health_concurrency"`
+	RecoveryConcurrencyEnabled bool   `json:"recovery_concurrency_enabled"`
+	RecoveryConcurrency        int    `json:"recovery_concurrency"`
+	LatencyMonitorIntervalSecs int    `json:"latency_monitor_interval_secs"`
+	MaxCandidates              int    `json:"max_candidates"`
+	DialTimeoutMS              int    `json:"dial_timeout_ms"`
+	ValidIPCount               int    `json:"valid_ip_count"`
+	PoolSize                   int    `json:"pool_size"`
+	MinHealthyCount            int    `json:"min_healthy_count"`
+	Concurrency                int    `json:"concurrency"`
+	ScanIntervalEn             bool   `json:"scan_interval_enabled"`
+	ScanInterval               string `json:"scan_interval"`
+
+	SpeedTestEnabled bool    `json:"speed_test_enabled"`
+	SpeedMode        string  `json:"speed_mode"`
+	SpeedURL         string  `json:"speed_url"`
+	SpeedTokenSet    bool    `json:"speed_token_set"`
+	SpeedStreams     int     `json:"speed_streams"`
+	SpeedWarmupMS    int     `json:"speed_warmup_ms"`
+	SpeedWarmupSecs  float64 `json:"speed_warmup_secs"`
+	SpeedEarlyStop   bool    `json:"speed_early_stop"`
+	SpeedMinMBps     float64 `json:"speed_min_mbps"`
+	SpeedTimeoutMS   int     `json:"speed_timeout_ms"`
+	SpeedTimeoutSecs int     `json:"speed_timeout_secs"`
+	SpeedMaxCand     int     `json:"speed_max_candidates"`
+	SpeedConcurrency int     `json:"speed_concurrency"`
+
+	PostPoolEnabled            bool    `json:"post_pool_enabled"`
+	PostPoolMinMBps            float64 `json:"post_pool_min_mbps"`
+	PostPoolTimeoutMS          int     `json:"post_pool_timeout_ms"`
+	PostPoolTimeoutSecs        int     `json:"post_pool_timeout_secs"`
+	AutoBlacklist              bool    `json:"auto_blacklist"`
+	BlacklistFailThreshold     int     `json:"blacklist_fail_threshold"`
+	BlacklistFailWindowHours   int     `json:"blacklist_fail_window_hours"`
+	ExemptEnabled              bool    `json:"exempt_enabled"`
+	ExemptDirectPoolEnabled    bool    `json:"exempt_direct_pool_enabled"`
+	ExemptLatencyFilterEnabled bool    `json:"exempt_latency_filter_enabled"`
+	ExemptMaxLatencyMS         int     `json:"exempt_max_latency_ms"`
+	ExemptProbeMode            string  `json:"exempt_probe_mode"`
+	ExemptLatencyConcurrency   int     `json:"exempt_latency_concurrency"`
+	ExemptRecoveryEvictEnabled bool    `json:"exempt_recovery_evict_enabled"`
+	ExemptRecoveryWindowHours  int     `json:"exempt_recovery_window_hours"`
+	ExemptRecoveryMaxRatio     float64 `json:"exempt_recovery_max_ratio"`
+	ExemptRecoveryMinSamples   int     `json:"exempt_recovery_min_samples"`
 
 	BlacklistRetestEnabled       bool `json:"blacklist_retest_enabled"`
 	BlacklistRetestIntervalHours int  `json:"blacklist_retest_interval_hours"`
+	BlacklistRetestConcurrency   int  `json:"blacklist_retest_concurrency"`
+	BlacklistRetestTimeoutSecs   int  `json:"blacklist_retest_timeout_secs"`
+
+	BlacklistCount int      `json:"blacklist_count"`
+	ForceTestCount int      `json:"force_test_count"`
+	ExemptCount    int      `json:"exempt_count"`
+	IPBlacklist    []string `json:"ip_blacklist,omitempty"`
+	ForceTestList  []string `json:"force_test_list,omitempty"`
+	ExemptList     []string `json:"exempt_list,omitempty"`
 
 	DNSEnabled    bool   `json:"dns_enabled"`
 	DNSRecordName string `json:"dns_record_name"`
 }
 
 // RemoteConfigPatch holds editable fields accepted from the management server via WS-RPC.
-// Strictly excludes node_hub, web, management, shodan, and cloudflare_dns secrets to prevent lockout.
+// Strictly excludes node_hub credentials/region, web, management, shodan, and cloudflare_dns.
 type RemoteConfigPatch struct {
-	IPSources       *[]string `json:"ip_sources,omitempty"`
-	MaxLatencyMS    *int      `json:"max_latency_ms,omitempty"`
-	CheckURL        *string   `json:"check_url,omitempty"`
-	ProbeMode       *string   `json:"probe_mode,omitempty"`
-	DialTimeoutMS   *int      `json:"dial_timeout_ms,omitempty"`
-	ValidIPCount    *int      `json:"valid_ip_count,omitempty"`
-	PoolSize        *int      `json:"pool_size,omitempty"`
-	MinHealthyCount *int      `json:"min_healthy_count,omitempty"`
-	Concurrency     *int      `json:"concurrency,omitempty"`
-	ScanIntervalEn  *bool     `json:"scan_interval_enabled,omitempty"`
-	ScanInterval    *string   `json:"scan_interval,omitempty"`
+	IPSources        *[]string `json:"ip_sources,omitempty"`
+	SelectedProfiles *[]string `json:"selected_profiles,omitempty"`
+
+	MaxLatencyMS               *int    `json:"max_latency_ms,omitempty"`
+	AvailabilityCheckEnabled   *bool   `json:"availability_check_enabled,omitempty"`
+	CheckURL                   *string `json:"check_url,omitempty"`
+	ExpectedStatus             *int    `json:"expected_status,omitempty"`
+	ProbeMode                  *string `json:"probe_mode,omitempty"`
+	ScanProbeMode              *string `json:"scan_probe_mode,omitempty"`
+	HealthProbeMode            *string `json:"health_probe_mode,omitempty"`
+	RecoveryProbeMode          *string `json:"recovery_probe_mode,omitempty"`
+	ScanProbeConcurrency       *int    `json:"scan_probe_concurrency,omitempty"`
+	HealthConcurrencyEnabled   *bool   `json:"health_concurrency_enabled,omitempty"`
+	HealthConcurrency          *int    `json:"health_concurrency,omitempty"`
+	RecoveryConcurrencyEnabled *bool   `json:"recovery_concurrency_enabled,omitempty"`
+	RecoveryConcurrency        *int    `json:"recovery_concurrency,omitempty"`
+	LatencyMonitorIntervalSecs *int    `json:"latency_monitor_interval_secs,omitempty"`
+	MaxCandidates              *int    `json:"max_candidates,omitempty"`
+	DialTimeoutMS              *int    `json:"dial_timeout_ms,omitempty"`
+	ValidIPCount               *int    `json:"valid_ip_count,omitempty"`
+	PoolSize                   *int    `json:"pool_size,omitempty"`
+	MinHealthyCount            *int    `json:"min_healthy_count,omitempty"`
+	Concurrency                *int    `json:"concurrency,omitempty"`
+	ScanIntervalEn             *bool   `json:"scan_interval_enabled,omitempty"`
+	ScanInterval               *string `json:"scan_interval,omitempty"`
 
 	SpeedTestEnabled *bool    `json:"speed_test_enabled,omitempty"`
 	SpeedMode        *string  `json:"speed_mode,omitempty"`
@@ -81,40 +137,76 @@ type RemoteConfigPatch struct {
 	ClearSpeedToken  bool     `json:"clear_speed_token,omitempty"`
 	SpeedStreams     *int     `json:"speed_streams,omitempty"`
 	SpeedWarmupMS    *int     `json:"speed_warmup_ms,omitempty"`
+	SpeedWarmupSecs  *float64 `json:"speed_warmup_secs,omitempty"`
 	SpeedEarlyStop   *bool    `json:"speed_early_stop,omitempty"`
 	SpeedMinMBps     *float64 `json:"speed_min_mbps,omitempty"`
 	SpeedTimeoutMS   *int     `json:"speed_timeout_ms,omitempty"`
+	SpeedTimeoutSecs *int     `json:"speed_timeout_secs,omitempty"`
 	SpeedMaxCand     *int     `json:"speed_max_candidates,omitempty"`
 	SpeedConcurrency *int     `json:"speed_concurrency,omitempty"`
 
-	PostPoolEnabled          *bool    `json:"post_pool_enabled,omitempty"`
-	PostPoolMinMBps          *float64 `json:"post_pool_min_mbps,omitempty"`
-	PostPoolTimeoutMS        *int     `json:"post_pool_timeout_ms,omitempty"`
-	AutoBlacklist            *bool    `json:"auto_blacklist,omitempty"`
-	BlacklistFailThreshold   *int     `json:"blacklist_fail_threshold,omitempty"`
-	BlacklistFailWindowHours *int     `json:"blacklist_fail_window_hours,omitempty"`
-	ExemptEnabled            *bool    `json:"exempt_enabled,omitempty"`
-	ExemptMaxLatencyMS       *int     `json:"exempt_max_latency_ms,omitempty"`
+	PostPoolEnabled            *bool    `json:"post_pool_enabled,omitempty"`
+	PostPoolMinMBps            *float64 `json:"post_pool_min_mbps,omitempty"`
+	PostPoolTimeoutMS          *int     `json:"post_pool_timeout_ms,omitempty"`
+	PostPoolTimeoutSecs        *int     `json:"post_pool_timeout_secs,omitempty"`
+	AutoBlacklist              *bool    `json:"auto_blacklist,omitempty"`
+	BlacklistFailThreshold     *int     `json:"blacklist_fail_threshold,omitempty"`
+	BlacklistFailWindowHours   *int     `json:"blacklist_fail_window_hours,omitempty"`
+	ExemptEnabled              *bool    `json:"exempt_enabled,omitempty"`
+	ExemptDirectPoolEnabled    *bool    `json:"exempt_direct_pool_enabled,omitempty"`
+	ExemptLatencyFilterEnabled *bool    `json:"exempt_latency_filter_enabled,omitempty"`
+	ExemptMaxLatencyMS         *int     `json:"exempt_max_latency_ms,omitempty"`
+	ExemptProbeMode            *string  `json:"exempt_probe_mode,omitempty"`
+	ExemptLatencyConcurrency   *int     `json:"exempt_latency_concurrency,omitempty"`
+	ExemptRecoveryEvictEnabled *bool    `json:"exempt_recovery_evict_enabled,omitempty"`
+	ExemptRecoveryWindowHours  *int     `json:"exempt_recovery_window_hours,omitempty"`
+	ExemptRecoveryMaxRatio     *float64 `json:"exempt_recovery_max_ratio,omitempty"`
+	ExemptRecoveryMinSamples   *int     `json:"exempt_recovery_min_samples,omitempty"`
 
 	BlacklistRetestEnabled       *bool `json:"blacklist_retest_enabled,omitempty"`
 	BlacklistRetestIntervalHours *int  `json:"blacklist_retest_interval_hours,omitempty"`
+	BlacklistRetestConcurrency   *int  `json:"blacklist_retest_concurrency,omitempty"`
+	BlacklistRetestTimeoutSecs   *int  `json:"blacklist_retest_timeout_secs,omitempty"`
+
+	IPBlacklist   *[]string `json:"ip_blacklist,omitempty"`
+	ForceTestList *[]string `json:"force_test_list,omitempty"`
+	ExemptList    *[]string `json:"exempt_list,omitempty"`
 }
 
 func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
-	return RemoteConfigView{
-		Listen:          cfg.Listen,
-		TargetPort:      cfg.TargetPort,
-		IPSources:       append([]string(nil), cfg.IPSources...),
-		MaxLatencyMS:    int(cfg.MaxLatency.Value() / time.Millisecond),
-		CheckURL:        cfg.CheckURL,
-		ProbeMode:       cfg.ProbeMode,
-		DialTimeoutMS:   int(cfg.DialTimeout.Value() / time.Millisecond),
-		ValidIPCount:    cfg.ValidIPCount,
-		PoolSize:        cfg.PoolSize,
-		MinHealthyCount: cfg.MinHealthyCount,
-		Concurrency:     cfg.Concurrency,
-		ScanIntervalEn:  cfg.ScanIntervalEnabled,
-		ScanInterval:    cfg.ScanInterval.Value().String(),
+	regionSet := cfg.NodeHub.Region.IsSet()
+	syncLists := cfg.NodeHub.SyncLists
+	view := RemoteConfigView{
+		SchemaVersion:    2,
+		Listen:           cfg.Listen,
+		TargetPort:       cfg.TargetPort,
+		IPSources:        append([]string(nil), cfg.IPSources...),
+		SelectedProfiles: append([]string(nil), cfg.NodeHub.SelectedProfiles...),
+		HubSyncLists:     syncLists,
+		RegionSet:        regionSet,
+
+		MaxLatencyMS:               int(cfg.MaxLatency.Value() / time.Millisecond),
+		AvailabilityCheckEnabled:   cfg.AvailabilityCheckEnabled,
+		CheckURL:                   cfg.CheckURL,
+		ExpectedStatus:             cfg.ExpectedStatus,
+		ProbeMode:                  cfg.ProbeMode,
+		ScanProbeMode:              cfg.ScanProbeMode,
+		HealthProbeMode:            cfg.HealthProbeMode,
+		RecoveryProbeMode:          cfg.RecoveryProbeMode,
+		ScanProbeConcurrency:       cfg.ScanProbeConcurrency,
+		HealthConcurrencyEnabled:   cfg.HealthConcurrencyEnabled,
+		HealthConcurrency:          cfg.HealthConcurrency,
+		RecoveryConcurrencyEnabled: cfg.RecoveryConcurrencyEnabled,
+		RecoveryConcurrency:        cfg.RecoveryConcurrency,
+		LatencyMonitorIntervalSecs: int(cfg.LatencyMonitorInterval.Value() / time.Second),
+		MaxCandidates:              cfg.MaxCandidates,
+		DialTimeoutMS:              int(cfg.DialTimeout.Value() / time.Millisecond),
+		ValidIPCount:               cfg.ValidIPCount,
+		PoolSize:                   cfg.PoolSize,
+		MinHealthyCount:            cfg.MinHealthyCount,
+		Concurrency:                cfg.Concurrency,
+		ScanIntervalEn:             cfg.ScanIntervalEnabled,
+		ScanInterval:               cfg.ScanInterval.Value().String(),
 
 		SpeedTestEnabled: cfg.SpeedTest.Enabled,
 		SpeedMode:        cfg.SpeedTest.Mode,
@@ -122,27 +214,67 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		SpeedTokenSet:    cfg.SpeedTest.Token != "",
 		SpeedStreams:     cfg.SpeedTest.Streams,
 		SpeedWarmupMS:    int(cfg.SpeedTest.Warmup.Value() / time.Millisecond),
+		SpeedWarmupSecs:  cfg.SpeedTest.Warmup.Value().Seconds(),
 		SpeedEarlyStop:   cfg.SpeedTest.EarlyStop,
 		SpeedMinMBps:     cfg.SpeedTest.MinMBps,
 		SpeedTimeoutMS:   int(cfg.SpeedTest.Timeout.Value() / time.Millisecond),
+		SpeedTimeoutSecs: int(cfg.SpeedTest.Timeout.Value() / time.Second),
 		SpeedMaxCand:     cfg.SpeedTest.MaxCandidates,
 		SpeedConcurrency: cfg.SpeedTest.Concurrency,
 
-		PostPoolEnabled:          cfg.PostPoolSpeedTest.Enabled,
-		PostPoolMinMBps:          cfg.PostPoolSpeedTest.MinMBps,
-		PostPoolTimeoutMS:        int(cfg.PostPoolSpeedTest.Timeout.Value() / time.Millisecond),
-		AutoBlacklist:            cfg.PostPoolSpeedTest.AutoBlacklist,
-		BlacklistFailThreshold:   cfg.PostPoolSpeedTest.BlacklistFailThreshold,
-		BlacklistFailWindowHours: int(cfg.PostPoolSpeedTest.BlacklistFailWindow.Value() / time.Hour),
-		ExemptEnabled:            cfg.PostPoolSpeedTest.ExemptEnabled,
-		ExemptMaxLatencyMS:       int(cfg.PostPoolSpeedTest.ExemptMaxLatency.Value() / time.Millisecond),
+		PostPoolEnabled:            cfg.PostPoolSpeedTest.Enabled,
+		PostPoolMinMBps:            cfg.PostPoolSpeedTest.MinMBps,
+		PostPoolTimeoutMS:          int(cfg.PostPoolSpeedTest.Timeout.Value() / time.Millisecond),
+		PostPoolTimeoutSecs:        int(cfg.PostPoolSpeedTest.Timeout.Value() / time.Second),
+		AutoBlacklist:              cfg.PostPoolSpeedTest.AutoBlacklist,
+		BlacklistFailThreshold:     cfg.PostPoolSpeedTest.BlacklistFailThreshold,
+		BlacklistFailWindowHours:   int(cfg.PostPoolSpeedTest.BlacklistFailWindow.Value() / time.Hour),
+		ExemptEnabled:              cfg.PostPoolSpeedTest.ExemptEnabled,
+		ExemptDirectPoolEnabled:    cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled,
+		ExemptLatencyFilterEnabled: cfg.PostPoolSpeedTest.ExemptLatencyFilterEnabled,
+		ExemptMaxLatencyMS:         int(cfg.PostPoolSpeedTest.ExemptMaxLatency.Value() / time.Millisecond),
+		ExemptProbeMode:            cfg.PostPoolSpeedTest.ExemptProbeMode,
+		ExemptLatencyConcurrency:   cfg.PostPoolSpeedTest.ExemptLatencyConcurrency,
+		ExemptRecoveryEvictEnabled: cfg.PostPoolSpeedTest.ExemptRecoveryEvictEnabled,
+		ExemptRecoveryWindowHours:  int(cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value() / time.Hour),
+		ExemptRecoveryMaxRatio:     cfg.PostPoolSpeedTest.ExemptRecoveryMaxRatio,
+		ExemptRecoveryMinSamples:   cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples,
 
 		BlacklistRetestEnabled:       cfg.BlacklistSpeedTest.Enabled,
 		BlacklistRetestIntervalHours: int(cfg.BlacklistSpeedTest.Interval.Value() / time.Hour),
+		BlacklistRetestConcurrency:   cfg.BlacklistSpeedTest.Concurrency,
+		BlacklistRetestTimeoutSecs:   int(cfg.BlacklistSpeedTest.Timeout.Value() / time.Second),
+
+		BlacklistCount: len(cfg.IPBlacklist),
+		ForceTestCount: len(cfg.PostPoolSpeedTest.ForceTestList),
+		ExemptCount:    len(cfg.PostPoolSpeedTest.ExemptList),
 
 		DNSEnabled:    cfg.DNS.Enabled,
 		DNSRecordName: cfg.DNS.RecordName,
 	}
+	if !syncLists || !regionSet {
+		view.IPBlacklist = append([]string(nil), cfg.IPBlacklist...)
+		view.ForceTestList = append([]string(nil), cfg.PostPoolSpeedTest.ForceTestList...)
+		view.ExemptList = append([]string(nil), cfg.PostPoolSpeedTest.ExemptList...)
+	}
+	return view
+}
+
+func redactConfigForRemote(cfg config.Config) config.Config {
+	c := cfg
+	if c.NodeHub.NodeToken != "" {
+		c.NodeHub.NodeToken = redactedSecretPlaceholder
+	}
+	if c.Web.PasswordSHA256 != "" {
+		c.Web.PasswordSHA256 = redactedSecretPlaceholder
+	}
+	if c.Management.PasswordSHA256 != "" {
+		c.Management.PasswordSHA256 = redactedSecretPlaceholder
+	}
+	if c.SpeedTest.Token != "" {
+		c.SpeedTest.Token = redactedSecretPlaceholder
+	}
+	return c
 }
 
 func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) error {
@@ -240,9 +372,12 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	return nil
 }
 
-func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
+func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatch) error {
 	a.mu.Lock()
 	next := a.cfg
+	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
+	oldFT := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
+	oldEX := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
 	a.mu.Unlock()
 
 	if patch.IPSources != nil {
@@ -255,18 +390,65 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 		}
 		next.IPSources = cleaned
 	}
+	selectedChanged := false
+	var newSelected []string
+	if patch.SelectedProfiles != nil {
+		newSelected = dedupTrimList(*patch.SelectedProfiles)
+		next.NodeHub.SelectedProfiles = newSelected
+		selectedChanged = true
+	}
+
 	if patch.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*patch.MaxLatencyMS) * time.Millisecond)
+	}
+	if patch.AvailabilityCheckEnabled != nil {
+		next.AvailabilityCheckEnabled = *patch.AvailabilityCheckEnabled
 	}
 	if patch.CheckURL != nil && strings.TrimSpace(*patch.CheckURL) != "" {
 		next.CheckURL = strings.TrimSpace(*patch.CheckURL)
 	}
-	if patch.ProbeMode != nil && strings.TrimSpace(*patch.ProbeMode) != "" {
+	if patch.ExpectedStatus != nil {
+		next.ExpectedStatus = *patch.ExpectedStatus
+	}
+	hasSpecificProbe := patch.ScanProbeMode != nil || patch.HealthProbeMode != nil || patch.RecoveryProbeMode != nil
+	if patch.ProbeMode != nil && strings.TrimSpace(*patch.ProbeMode) != "" && !hasSpecificProbe {
 		m := strings.ToLower(strings.TrimSpace(*patch.ProbeMode))
 		next.ProbeMode = m
 		next.ScanProbeMode = m
 		next.HealthProbeMode = m
 		next.RecoveryProbeMode = m
+	}
+	if patch.ScanProbeMode != nil && strings.TrimSpace(*patch.ScanProbeMode) != "" {
+		m := strings.ToLower(strings.TrimSpace(*patch.ScanProbeMode))
+		next.ScanProbeMode = m
+		next.ProbeMode = m
+	}
+	if patch.HealthProbeMode != nil && strings.TrimSpace(*patch.HealthProbeMode) != "" {
+		next.HealthProbeMode = strings.ToLower(strings.TrimSpace(*patch.HealthProbeMode))
+	}
+	if patch.RecoveryProbeMode != nil && strings.TrimSpace(*patch.RecoveryProbeMode) != "" {
+		next.RecoveryProbeMode = strings.ToLower(strings.TrimSpace(*patch.RecoveryProbeMode))
+	}
+	if patch.ScanProbeConcurrency != nil {
+		next.ScanProbeConcurrency = *patch.ScanProbeConcurrency
+	}
+	if patch.HealthConcurrencyEnabled != nil {
+		next.HealthConcurrencyEnabled = *patch.HealthConcurrencyEnabled
+	}
+	if patch.HealthConcurrency != nil {
+		next.HealthConcurrency = *patch.HealthConcurrency
+	}
+	if patch.RecoveryConcurrencyEnabled != nil {
+		next.RecoveryConcurrencyEnabled = *patch.RecoveryConcurrencyEnabled
+	}
+	if patch.RecoveryConcurrency != nil {
+		next.RecoveryConcurrency = *patch.RecoveryConcurrency
+	}
+	if patch.LatencyMonitorIntervalSecs != nil {
+		next.LatencyMonitorInterval = config.Duration(time.Duration(*patch.LatencyMonitorIntervalSecs) * time.Second)
+	}
+	if patch.MaxCandidates != nil {
+		next.MaxCandidates = *patch.MaxCandidates
 	}
 	if patch.DialTimeoutMS != nil {
 		next.DialTimeout = config.Duration(time.Duration(*patch.DialTimeoutMS) * time.Millisecond)
@@ -310,7 +492,9 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 	if patch.SpeedStreams != nil {
 		next.SpeedTest.Streams = *patch.SpeedStreams
 	}
-	if patch.SpeedWarmupMS != nil {
+	if patch.SpeedWarmupSecs != nil {
+		next.SpeedTest.Warmup = config.Duration(time.Duration(*patch.SpeedWarmupSecs * float64(time.Second)))
+	} else if patch.SpeedWarmupMS != nil {
 		next.SpeedTest.Warmup = config.Duration(time.Duration(*patch.SpeedWarmupMS) * time.Millisecond)
 	}
 	if patch.SpeedEarlyStop != nil {
@@ -319,7 +503,9 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 	if patch.SpeedMinMBps != nil {
 		next.SpeedTest.MinMBps = *patch.SpeedMinMBps
 	}
-	if patch.SpeedTimeoutMS != nil {
+	if patch.SpeedTimeoutSecs != nil {
+		next.SpeedTest.Timeout = config.Duration(time.Duration(*patch.SpeedTimeoutSecs) * time.Second)
+	} else if patch.SpeedTimeoutMS != nil {
 		next.SpeedTest.Timeout = config.Duration(time.Duration(*patch.SpeedTimeoutMS) * time.Millisecond)
 	}
 	if patch.SpeedMaxCand != nil {
@@ -334,7 +520,9 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 	if patch.PostPoolMinMBps != nil {
 		next.PostPoolSpeedTest.MinMBps = *patch.PostPoolMinMBps
 	}
-	if patch.PostPoolTimeoutMS != nil {
+	if patch.PostPoolTimeoutSecs != nil {
+		next.PostPoolSpeedTest.Timeout = config.Duration(time.Duration(*patch.PostPoolTimeoutSecs) * time.Second)
+	} else if patch.PostPoolTimeoutMS != nil {
 		next.PostPoolSpeedTest.Timeout = config.Duration(time.Duration(*patch.PostPoolTimeoutMS) * time.Millisecond)
 	}
 	if patch.AutoBlacklist != nil {
@@ -344,19 +532,90 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 		next.PostPoolSpeedTest.BlacklistFailThreshold = *patch.BlacklistFailThreshold
 	}
 	if patch.BlacklistFailWindowHours != nil {
-		next.PostPoolSpeedTest.BlacklistFailWindow = config.Duration(time.Duration(*patch.BlacklistFailWindowHours) * time.Hour)
+		if *patch.BlacklistFailWindowHours == 0 {
+			next.PostPoolSpeedTest.BlacklistFailWindow = 0
+		} else {
+			next.PostPoolSpeedTest.BlacklistFailWindow = config.Duration(time.Duration(*patch.BlacklistFailWindowHours) * time.Hour)
+		}
 	}
 	if patch.ExemptEnabled != nil {
 		next.PostPoolSpeedTest.ExemptEnabled = *patch.ExemptEnabled
 	}
+	if patch.ExemptDirectPoolEnabled != nil {
+		next.PostPoolSpeedTest.ExemptDirectPoolEnabled = *patch.ExemptDirectPoolEnabled
+	}
+	if patch.ExemptLatencyFilterEnabled != nil {
+		next.PostPoolSpeedTest.ExemptLatencyFilterEnabled = *patch.ExemptLatencyFilterEnabled
+	}
 	if patch.ExemptMaxLatencyMS != nil {
 		next.PostPoolSpeedTest.ExemptMaxLatency = config.Duration(time.Duration(*patch.ExemptMaxLatencyMS) * time.Millisecond)
+	}
+	if patch.ExemptProbeMode != nil && strings.TrimSpace(*patch.ExemptProbeMode) != "" {
+		next.PostPoolSpeedTest.ExemptProbeMode = strings.ToLower(strings.TrimSpace(*patch.ExemptProbeMode))
+	}
+	if patch.ExemptLatencyConcurrency != nil {
+		next.PostPoolSpeedTest.ExemptLatencyConcurrency = *patch.ExemptLatencyConcurrency
+	}
+	if patch.ExemptRecoveryEvictEnabled != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryEvictEnabled = *patch.ExemptRecoveryEvictEnabled
+	}
+	if patch.ExemptRecoveryWindowHours != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryWindow = config.Duration(time.Duration(*patch.ExemptRecoveryWindowHours) * time.Hour)
+	}
+	if patch.ExemptRecoveryMaxRatio != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryMaxRatio = *patch.ExemptRecoveryMaxRatio
+	}
+	if patch.ExemptRecoveryMinSamples != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryMinSamples = *patch.ExemptRecoveryMinSamples
 	}
 	if patch.BlacklistRetestEnabled != nil {
 		next.BlacklistSpeedTest.Enabled = *patch.BlacklistRetestEnabled
 	}
 	if patch.BlacklistRetestIntervalHours != nil {
 		next.BlacklistSpeedTest.Interval = config.Duration(time.Duration(*patch.BlacklistRetestIntervalHours) * time.Hour)
+	}
+	if patch.BlacklistRetestConcurrency != nil {
+		next.BlacklistSpeedTest.Concurrency = *patch.BlacklistRetestConcurrency
+	}
+	if patch.BlacklistRetestTimeoutSecs != nil {
+		next.BlacklistSpeedTest.Timeout = config.Duration(time.Duration(*patch.BlacklistRetestTimeoutSecs) * time.Second)
+	}
+
+	// Only edit 3-lists directly on standalone nodes (not synced with a region group).
+	listsEdited := false
+	standalone := !next.NodeHub.SyncLists || !next.NodeHub.Region.IsSet()
+	if standalone && (patch.IPBlacklist != nil || patch.ExemptList != nil || patch.ForceTestList != nil) {
+		bl := append([]string(nil), oldBL...)
+		ex := append([]string(nil), oldEX...)
+		ft := append([]string(nil), oldFT...)
+		if patch.IPBlacklist != nil {
+			bl = dedupTrimList(*patch.IPBlacklist)
+		}
+		if patch.ExemptList != nil {
+			ex = dedupTrimList(*patch.ExemptList)
+		}
+		if patch.ForceTestList != nil {
+			ft = dedupTrimList(*patch.ForceTestList)
+		}
+		addedExempt := addedListEntries(ex, oldEX)
+		if len(addedExempt) > 0 {
+			bl = removeListEntries(bl, addedExempt)
+			ft = removeListEntries(ft, addedExempt)
+		}
+		addedForce := addedListEntries(ft, oldFT)
+		if len(addedForce) > 0 {
+			bl = removeListEntries(bl, addedForce)
+			ex = removeListEntries(ex, addedForce)
+		}
+		addedBL := addedListEntries(bl, oldBL)
+		if len(addedBL) > 0 {
+			ft = removeListEntries(ft, addedBL)
+			ex = removeListEntries(ex, addedBL)
+		}
+		next.IPBlacklist = bl
+		next.PostPoolSpeedTest.ExemptList = ex
+		next.PostPoolSpeedTest.ForceTestList = ft
+		listsEdited = true
 	}
 
 	if err := next.Validate(); err != nil {
@@ -368,19 +627,127 @@ func (a *App) applyRemoteConfigPatch(patch RemoteConfigPatch) error {
 		}
 	}
 	a.mu.Lock()
-	next.IPBlacklist = a.cfg.IPBlacklist
-	next.PostPoolSpeedTest.ExemptList = a.cfg.PostPoolSpeedTest.ExemptList
-	next.PostPoolSpeedTest.ForceTestList = a.cfg.PostPoolSpeedTest.ForceTestList
+	if !listsEdited {
+		next.IPBlacklist = a.cfg.IPBlacklist
+		next.PostPoolSpeedTest.ExemptList = a.cfg.PostPoolSpeedTest.ExemptList
+		next.PostPoolSpeedTest.ForceTestList = a.cfg.PostPoolSpeedTest.ForceTestList
+	}
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = next
 	a.scanner = scanner.New(next, a.logger)
 	a.mu.Unlock()
 	if a.hubClient != nil {
+		if selectedChanged {
+			a.hubClient.PruneUnselectedCaches(newSelected)
+		}
 		a.hubClient.NotifyProfileUpdate()
+		if selectedChanged && len(newSelected) > 0 {
+			a.hubClient.RequestIPSources(newSelected)
+		}
+	}
+	if listsEdited {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		a.refreshPinnedPool(ctx, "remote_config")
+		_, _ = a.applyBlacklistNow()
 	}
 	a.broadcastState()
 	a.logger.Info("已通过管理端远程更新节点配置")
 	return nil
+}
+
+func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string, error) {
+	content := strings.TrimSpace(rawJSON)
+	if content == "" {
+		return "", errors.New("配置文件内容为空")
+	}
+	var syntaxCheck any
+	if err := json.Unmarshal([]byte(content), &syntaxCheck); err != nil {
+		return "", fmt.Errorf("JSON 格式错误: %w", err)
+	}
+
+	a.mu.Lock()
+	cur := a.cfg
+	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
+	oldFT := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
+	oldEX := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
+	oldMinMBps := a.cfg.PostPoolSpeedTest.MinMBps
+	oldSpeedMode := a.cfg.SpeedTest.Mode
+	oldSpeedStreams := a.cfg.SpeedTest.Streams
+	a.mu.Unlock()
+
+	if a.configPath != "" {
+		if loaded, err := config.Load(a.configPath); err == nil {
+			cur = loaded
+		}
+	}
+
+	parsed := config.Defaults()
+	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
+		return "", fmt.Errorf("配置结构解析失败: %w", err)
+	}
+
+	// Safety guardrails: NEVER allow raw JSON edit to modify node_hub or clobber redacted secrets.
+	parsed.NodeHub = cur.NodeHub
+	if parsed.Web.PasswordSHA256 == redactedSecretPlaceholder {
+		parsed.Web.PasswordSHA256 = cur.Web.PasswordSHA256
+	}
+	if parsed.Management.PasswordSHA256 == redactedSecretPlaceholder {
+		parsed.Management.PasswordSHA256 = cur.Management.PasswordSHA256
+	}
+	if parsed.SpeedTest.Token == redactedSecretPlaceholder {
+		parsed.SpeedTest.Token = cur.SpeedTest.Token
+	}
+
+	if err := parsed.Validate(); err != nil {
+		return "", fmt.Errorf("配置校验未通过: %w", err)
+	}
+	if a.configPath != "" {
+		if err := config.Save(a.configPath, parsed); err != nil {
+			return "", fmt.Errorf("写入配置失败: %w", err)
+		}
+	}
+
+	a.mu.Lock()
+	parsed.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
+	a.cfg = parsed
+	a.scanner = scanner.New(parsed, a.logger)
+	a.dns = cloudflare.New(parsed.DNS)
+	a.mu.Unlock()
+
+	if a.hubClient != nil {
+		if parsed.PostPoolSpeedTest.MinMBps != oldMinMBps || parsed.SpeedTest.Mode != oldSpeedMode || parsed.SpeedTest.Streams != oldSpeedStreams {
+			a.hubClient.NotifyProfileUpdate()
+		}
+		addBL, remBL := diffStringSlices(oldBL, parsed.IPBlacklist)
+		addFT, remFT := diffStringSlices(oldFT, parsed.PostPoolSpeedTest.ForceTestList)
+		addEX, remEX := diffStringSlices(oldEX, parsed.PostPoolSpeedTest.ExemptList)
+		if len(addBL)+len(remBL)+len(addFT)+len(remFT)+len(addEX)+len(remEX) > 0 {
+			a.hubClient.ReportPayload(hubproto.ListsReportPayload{
+				AddBlacklist:    addBL,
+				RemoveBlacklist: remBL,
+				AddForceTest:    addFT,
+				RemoveForceTest: remFT,
+				AddExempt:       addEX,
+				RemoveExempt:    remEX,
+				Manual:          true,
+			})
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.refreshPinnedPool(ctx, "remote_config_file")
+	_, _ = a.applyBlacklistNow()
+	a.broadcastState()
+	a.logger.Info("已通过管理端远程保存原始配置文件")
+
+	norm, err := json.MarshalIndent(redactConfigForRemote(parsed), "", "  ")
+	if err != nil {
+		return "", nil
+	}
+	return string(norm), nil
 }
 
 func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload {
@@ -407,7 +774,7 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		if err := json.Unmarshal(req.Params, &patch); err != nil {
 			return replyErr(fmt.Errorf("解析远程配置参数失败: %w", err))
 		}
-		if err := a.applyRemoteConfigPatch(patch); err != nil {
+		if err := a.applyRemoteConfigPatch(ctx, patch); err != nil {
 			return replyErr(err)
 		}
 		a.mu.Lock()
@@ -416,6 +783,40 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		return replyOK(map[string]any{
 			"message": "配置已保存并生效",
 			"config":  buildRemoteConfigView(cfg),
+		})
+
+	case "get_config_file":
+		a.mu.Lock()
+		cfg := a.cfg
+		a.mu.Unlock()
+		if a.configPath != "" {
+			if loaded, err := config.Load(a.configPath); err == nil {
+				cfg = loaded
+			}
+		}
+		raw, err := json.MarshalIndent(redactConfigForRemote(cfg), "", "  ")
+		if err != nil {
+			return replyErr(err)
+		}
+		return replyOK(map[string]any{
+			"config_json": string(raw),
+			"config_path": a.configPath,
+		})
+
+	case "set_config_file":
+		var params struct {
+			ConfigJSON string `json:"config_json"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return replyErr(fmt.Errorf("解析参数失败: %w", err))
+		}
+		norm, err := a.applyRemoteConfigFile(ctx, params.ConfigJSON)
+		if err != nil {
+			return replyErr(err)
+		}
+		return replyOK(map[string]any{
+			"message":     "配置文件已验证并保存生效（监听端口、Web/Shodan 开关等需重启节点进程生效；node_hub 对接配置已自动受保护保留）",
+			"config_json": norm,
 		})
 
 	case "get_runtime":

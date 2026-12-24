@@ -89,3 +89,127 @@ func TestRegionConfigAndRemoteNodeRPC(t *testing.T) {
 		t.Fatalf("expected logs field in get_runtime: %s", string(rtResp.Data))
 	}
 }
+
+func TestRemoteConfigV2AndRawConfigFileGuardrails(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	webHash := strings.Repeat("a", 64)
+	mgmtHash := strings.Repeat("b", 64)
+	cfg.SpeedTest.Token = "SP_TOK_123"
+	cfg.Web.PasswordSHA256 = webHash
+	cfg.Management.PasswordSHA256 = mgmtHash
+	cfg.NodeHub.Enabled = true
+	cfg.NodeHub.ServerHost = "hub.example.com"
+	cfg.NodeHub.NodeToken = "HUB_TOK_KEEP"
+	cfg.NodeHub.NodeID = "node-abc"
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.6.0", cfgPath)
+
+	// 1. get_config returns SchemaVersion == 2 and all extended fields.
+	getResp := a.handleHubNodeRPC(context.Background(), hubproto.NodeRPCRequestPayload{RequestID: "g1", Method: "get_config"})
+	if !getResp.OK {
+		t.Fatalf("get_config failed: %s", getResp.Error)
+	}
+	var view RemoteConfigView
+	if err := json.Unmarshal(getResp.Data, &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.SchemaVersion != 2 {
+		t.Fatalf("expected schema_version 2, got %d", view.SchemaVersion)
+	}
+
+	// 2. set_config updates v2 fields cleanly.
+	patch := json.RawMessage(`{
+		"scan_probe_mode":"icmp",
+		"health_probe_mode":"tcp",
+		"recovery_probe_mode":"http",
+		"scan_probe_concurrency":15,
+		"health_concurrency_enabled":false,
+		"latency_monitor_interval_secs":5,
+		"max_candidates":1200,
+		"exempt_direct_pool_enabled":false,
+		"exempt_probe_mode":"icmp",
+		"blacklist_retest_concurrency":4,
+		"blacklist_retest_timeout_secs":8,
+		"blacklist_fail_window_hours":0,
+		"selected_profiles":["HK","SG"]
+	}`)
+	setResp := a.handleHubNodeRPC(context.Background(), hubproto.NodeRPCRequestPayload{RequestID: "s1", Method: "set_config", Params: patch})
+	if !setResp.OK {
+		t.Fatalf("set_config failed: %s", setResp.Error)
+	}
+	if a.cfg.ScanProbeMode != "icmp" || a.cfg.HealthProbeMode != "tcp" || a.cfg.RecoveryProbeMode != "http" {
+		t.Fatalf("probe modes mismatch: scan=%s health=%s rec=%s", a.cfg.ScanProbeMode, a.cfg.HealthProbeMode, a.cfg.RecoveryProbeMode)
+	}
+	if a.cfg.ScanProbeConcurrency != 15 || a.cfg.HealthConcurrencyEnabled || a.cfg.MaxCandidates != 1200 {
+		t.Fatalf("health/scan fields not updated: %+v", a.cfg)
+	}
+	if a.cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled || a.cfg.PostPoolSpeedTest.ExemptProbeMode != "icmp" {
+		t.Fatalf("exempt fields not updated: %+v", a.cfg.PostPoolSpeedTest)
+	}
+	if a.cfg.BlacklistSpeedTest.Concurrency != 4 || a.cfg.BlacklistSpeedTest.Timeout.Value() != 8*time.Second {
+		t.Fatalf("blacklist retest fields not updated: %+v", a.cfg.BlacklistSpeedTest)
+	}
+	if a.cfg.PostPoolSpeedTest.BlacklistFailWindow != 0 {
+		t.Fatalf("expected fail window 0 allowed, got %v", a.cfg.PostPoolSpeedTest.BlacklistFailWindow)
+	}
+	if len(a.cfg.NodeHub.SelectedProfiles) != 2 || a.cfg.NodeHub.SelectedProfiles[0] != "HK" {
+		t.Fatalf("expected selected_profiles [HK SG], got %v", a.cfg.NodeHub.SelectedProfiles)
+	}
+
+	// 3. get_config_file redacts all sensitive tokens/hashes.
+	gfResp := a.handleHubNodeRPC(context.Background(), hubproto.NodeRPCRequestPayload{RequestID: "gf", Method: "get_config_file"})
+	if !gfResp.OK {
+		t.Fatalf("get_config_file failed: %s", gfResp.Error)
+	}
+	var gfData struct {
+		ConfigJSON string `json:"config_json"`
+	}
+	if err := json.Unmarshal(gfResp.Data, &gfData); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"SP_TOK_123", webHash, mgmtHash, "HUB_TOK_KEEP"} {
+		if strings.Contains(gfData.ConfigJSON, secret) {
+			t.Fatalf("get_config_file leaked secret %q", secret)
+		}
+	}
+	if !strings.Contains(gfData.ConfigJSON, redactedSecretPlaceholder) {
+		t.Fatalf("expected placeholder %q in redacted config_json", redactedSecretPlaceholder)
+	}
+
+	// 4. set_config_file rejects invalid JSON.
+	badParams, _ := json.Marshal(map[string]string{"config_json": "{not-valid"})
+	if r := a.handleHubNodeRPC(context.Background(), hubproto.NodeRPCRequestPayload{RequestID: "sf0", Method: "set_config_file", Params: badParams}); r.OK {
+		t.Fatal("expected invalid JSON to be rejected")
+	}
+
+	// 5. set_config_file preserves node_hub even if tampered AND restores <REDACTED_KEEP> secrets.
+	var edited map[string]any
+	if err := json.Unmarshal([]byte(gfData.ConfigJSON), &edited); err != nil {
+		t.Fatal(err)
+	}
+	edited["valid_ip_count"] = 30
+	edited["pool_size"] = 25
+	edited["node_hub"] = map[string]any{"server_host": "evil.example.com", "node_token": "STOLEN", "enabled": false}
+	editedBytes, _ := json.Marshal(edited)
+	okParams, _ := json.Marshal(map[string]string{"config_json": string(editedBytes)})
+	sfResp := a.handleHubNodeRPC(context.Background(), hubproto.NodeRPCRequestPayload{RequestID: "sf1", Method: "set_config_file", Params: okParams})
+	if !sfResp.OK {
+		t.Fatalf("set_config_file failed: %s", sfResp.Error)
+	}
+	if a.cfg.PoolSize != 25 {
+		t.Fatalf("expected pool_size=25, got %d", a.cfg.PoolSize)
+	}
+	if a.cfg.NodeHub.ServerHost != "hub.example.com" || a.cfg.NodeHub.NodeToken != "HUB_TOK_KEEP" || !a.cfg.NodeHub.Enabled {
+		t.Fatalf("node_hub was NOT protected: %+v", a.cfg.NodeHub)
+	}
+	if a.cfg.SpeedTest.Token != "SP_TOK_123" || a.cfg.Web.PasswordSHA256 != webHash || a.cfg.Management.PasswordSHA256 != mgmtHash {
+		t.Fatalf("redacted secrets were clobbered: sp=%q web=%q mgmt=%q", a.cfg.SpeedTest.Token, a.cfg.Web.PasswordSHA256, a.cfg.Management.PasswordSHA256)
+	}
+}

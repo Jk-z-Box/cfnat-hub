@@ -258,60 +258,150 @@ func writeRemoteNodeModal(b *strings.Builder) {
     <div id="rn-pane-cfg">
       <div id="rn-cfg-loading" class="small" style="padding:18px 0;">正在通过 WebSocket 读取节点配置...</div>
       <div id="rn-cfg-form" style="display:none;">
-        <div class="form-block">
-          <div class="form-block-title">基础与 IP 源（只读信息：监听 / DNS）</div>
-          <div class="grid-3">
-            <div class="field"><label>本地监听</label><input id="rn-listen" readonly class="readonly"></div>
-            <div class="field"><label>目标端口</label><input id="rn-target-port" readonly class="readonly"></div>
-            <div class="field"><label>DNS 同步（设备私有）</label><input id="rn-dns" readonly class="readonly"></div>
-          </div>
-          <div class="field" style="margin-top:10px;"><label>IP 源（每行一个，留空仅用管理端共享源）</label><textarea id="rn-ip-sources" style="min-height:66px;"></textarea></div>
-          <div class="grid-3" style="margin-top:10px;">
-            <div class="field"><label>最大延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
-            <div class="field"><label>探测模式</label><select id="rn-probe-mode" data-rf="probe_mode"><option value="http">HTTP</option><option value="tcp">TCP</option></select></div>
-            <div class="field"><label>总并发数</label><input id="rn-concurrency" type="number" min="1"></div>
-            <div class="field"><label>可用性检测 URL</label><input id="rn-check-url" data-rf="check_url"></div>
-            <div class="field"><label>池目标数量 (pool_size)</label><input id="rn-pool-size" type="number" min="1"></div>
-            <div class="field"><label>最小健康数</label><input id="rn-min-healthy" type="number" min="1"></div>
-            <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
-            <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
-          </div>
+        <div class="grid-3" style="margin-bottom:10px;padding:10px 12px;background:#f8fafc;border:1px solid var(--line);border-radius:10px;">
+          <div class="field"><label>本地监听（只读）</label><input id="rn-listen" readonly class="readonly"></div>
+          <div class="field"><label>目标端口（只读）</label><input id="rn-target-port" readonly class="readonly"></div>
+          <div class="field"><label>DNS 同步状态（只读）</label><input id="rn-dns" readonly class="readonly"></div>
         </div>
 
-        <div class="form-block">
-          <div class="form-block-title">下载测速引擎</div>
-          <div class="grid-3">
-            <div class="field"><label>启用测速</label><select id="rn-sp-en" data-rf="speed_test_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>测速模式</label><select id="rn-sp-mode" data-rf="speed_mode"><option value="http">HTTP</option><option value="ws">WebSocket</option></select></div>
-            <div class="field"><label>初筛最低速度 (MB/s)</label><input id="rn-sp-min" data-rf="speed_min_mbps" type="number" step="0.1" min="0"></div>
-            <div class="field"><label>并发流数 (1–4)</label><input id="rn-sp-streams" data-rf="speed_streams" type="number" min="1" max="4"></div>
-            <div class="field"><label>跳过预热 (ms)</label><input id="rn-sp-warmup" data-rf="speed_warmup_ms" type="number" min="0" max="10000"></div>
-            <div class="field"><label>双向早停省流</label><select id="rn-sp-early" data-rf="speed_early_stop"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" type="number" min="1"></div>
-            <div class="field"><label>初筛最大值</label><input id="rn-sp-maxcand" type="number" min="1"></div>
-            <div class="field"><label>测速超时 (ms)</label><input id="rn-sp-timeout" type="number" min="500"></div>
+        <details class="sub-group" open style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>IP 源设置</span><span class="small" style="font-weight:400;">本地/URL 源 + 管理端共享订阅</span></summary>
+          <div style="margin-top:10px;">
+            <div class="field"><label>IP 源（每行一个，留空仅用管理端共享源）</label><textarea id="rn-ip-sources" style="min-height:68px;" placeholder="https://www.cloudflare.com/ips-v4"></textarea></div>
+            <div class="field" style="margin-top:10px;">
+              <label>从管理端获取共享 IP 源（可多选，需节点 v1.6+）</label>
+              <div id="rn-hub-profiles" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;min-height:36px;"></div>
+            </div>
           </div>
-          <div class="grid-2" style="margin-top:10px;">
-            <div class="field"><label>测速地址 URL</label><input id="rn-sp-url" data-rf="speed_url"></div>
-            <div class="field"><label>SPEED_TOKEN</label><input id="rn-sp-token" data-rf="speed_token" type="password" placeholder="留空不修改"></div>
-          </div>
-        </div>
+        </details>
 
-        <div class="form-block">
-          <div class="form-block-title">入池后测速、防误杀与免测策略</div>
-          <div class="grid-3">
-            <div class="field"><label>入池后测速</label><select id="rn-pp-en" data-rf="post_pool_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>入池最低速度 (MB/s)</label><input id="rn-pp-min" data-rf="post_pool_min_mbps" type="number" step="0.1" min="0"></div>
-            <div class="field"><label>低速自动拉黑</label><select id="rn-auto-bl" data-rf="auto_blacklist"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>拉黑连续次数</label><input id="rn-fail-thr" data-rf="blacklist_fail_threshold" type="number" min="1" max="20"></div>
-            <div class="field"><label>防误杀窗口 (小时)</label><input id="rn-fail-win" data-rf="blacklist_fail_window_hours" type="number" min="1" max="720"></div>
-            <div class="field"><label>免测开关</label><select id="rn-ex-en" data-rf="exempt_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>免测延迟门槛 (ms)</label><input id="rn-ex-lat" data-rf="exempt_max_latency_ms" type="number" min="20"></div>
-            <div class="field"><label>黑名单定时重测</label><select id="rn-blr-en" data-rf="blacklist_retest_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
-            <div class="field"><label>重测间隔 (小时)</label><input id="rn-blr-h" data-rf="blacklist_retest_interval_hours" type="number" min="1" max="720"></div>
+        <details class="sub-group" style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>优选与健康</span><span class="small" style="font-weight:400;">延迟门槛 · 三阶段探测 · 并发控制</span></summary>
+          <div style="margin-top:10px;">
+            <div class="grid-3">
+              <div class="field"><label>最大优选延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
+              <div class="field"><label>扫描复筛检测方式</label><select id="rn-scan-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>健康/延迟监控方式</label><select id="rn-health-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>冷却恢复检测方式</label><select id="rn-rec-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>扫描复筛并发</label><input id="rn-scan-conc" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>最小健康 IP 数</label><input id="rn-min-healthy" type="number" min="1"></div>
+              <div class="field"><label>启用健康检查并发</label><select id="rn-health-conc-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>健康检查并发</label><input id="rn-health-conc" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>启用冷却恢复并发</label><select id="rn-rec-conc-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>冷却恢复并发</label><input id="rn-rec-conc" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>延迟监控间隔 (秒)</label><input id="rn-lat-interval" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>TCP 初筛最大值</label><input id="rn-max-cand" data-v2="1" type="number" min="1"></div>
+            </div>
+            <div class="grid-3" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+              <div class="field"><label>启用可用性检测</label><select id="rn-avail-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>可用性检测 URL</label><input id="rn-check-url" data-rf="check_url"></div>
+              <div class="field"><label>预期 HTTP 状态码</label><input id="rn-expected-status" data-v2="1" type="number" min="100" max="599"></div>
+            </div>
+            <details class="sub-group" style="margin-top:10px;">
+              <summary><span><span class="group-caret"></span>高级扫描参数</span></summary>
+              <div class="grid-3" style="margin-top:8px;">
+                <div class="field"><label>池目标数量 (pool_size)</label><input id="rn-pool-size" type="number" min="1"></div>
+                <div class="field"><label>有效 IP 目标数</label><input id="rn-valid-cnt" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>总并发数</label><input id="rn-concurrency" type="number" min="1"></div>
+                <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
+                <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
+              </div>
+            </details>
           </div>
-        </div>
+        </details>
+
+        <details class="sub-group" style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>测速筛选</span><span class="small" style="font-weight:400;">初筛测速 · 入池后测速 · 免测高级 · 黑名单重测</span></summary>
+          <div style="margin-top:10px;">
+            <div class="form-block" style="margin-top:0;">
+              <div class="form-block-title">TCP 初筛后测速</div>
+              <div class="grid-3">
+                <div class="field"><label>启用下载测速</label><select id="rn-sp-en" data-rf="speed_test_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>测速模式</label><select id="rn-sp-mode" data-rf="speed_mode"><option value="http">HTTP 流式下载</option><option value="ws">WebSocket 吞吐</option></select></div>
+                <div class="field"><label>并发流数 (1–4)</label><input id="rn-sp-streams" data-rf="speed_streams" type="number" min="1" max="4"></div>
+                <div class="field"><label>下载测速最低 (MB/s)</label><input id="rn-sp-min" data-rf="speed_min_mbps" type="number" step="0.1" min="0"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-sp-timeout" type="number" min="1" max="60"></div>
+                <div class="field"><label>跳过慢启动预热 (秒)</label><input id="rn-sp-warmup" data-rf="speed_warmup_ms" type="number" step="0.5" min="0" max="10"></div>
+                <div class="field"><label>每批最大候选数</label><input id="rn-sp-maxcand" type="number" min="1"></div>
+                <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" type="number" min="1"></div>
+                <div class="field"><label>双向早停省流</label><select id="rn-sp-early" data-rf="speed_early_stop"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              </div>
+              <div class="grid-2" style="margin-top:10px;">
+                <div class="field"><label>测速地址 URL</label><input id="rn-sp-url" data-rf="speed_url"></div>
+                <div class="field">
+                  <div class="field-top"><label>SPEED_TOKEN</label><label class="mini-check"><input type="checkbox" id="rn-sp-token-clear" data-rf="speed_token"> 清空</label></div>
+                  <input id="rn-sp-token" data-rf="speed_token" type="password" placeholder="留空不修改">
+                </div>
+              </div>
+            </div>
+
+            <div class="form-block">
+              <div class="form-block-title">入池后逐个测速</div>
+              <div class="grid-3">
+                <div class="field"><label>启用入池后测速</label><select id="rn-pp-en" data-rf="post_pool_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>入池最低速度 (MB/s)</label><input id="rn-pp-min" data-rf="post_pool_min_mbps" type="number" step="0.1" min="0"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-pp-timeout" data-v2="1" type="number" min="1" max="60"></div>
+                <div class="field"><label>低速自动拉黑</label><select id="rn-auto-bl" data-rf="auto_blacklist"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>连续低速拉黑次数 (1–5)</label><input id="rn-fail-thr" data-rf="blacklist_fail_threshold" type="number" min="1" max="5"></div>
+                <div class="field"><label>低速计数窗口 (小时, 0=不清空)</label><input id="rn-fail-win" data-rf="blacklist_fail_window_hours" type="number" min="0" max="720"></div>
+              </div>
+            </div>
+
+            <div class="form-block">
+              <div class="form-block-title">免测高级策略</div>
+              <div class="grid-3">
+                <div class="field"><label>免测机制开关</label><select id="rn-ex-en" data-rf="exempt_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>精确 IP 直接入池</label><select id="rn-ex-direct" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>入池前先做延迟筛选</label><select id="rn-ex-lat-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>免测入池最大延迟 (ms)</label><input id="rn-ex-lat" data-rf="exempt_max_latency_ms" type="number" min="20"></div>
+                <div class="field"><label>免测延迟检测方式</label><select id="rn-ex-probe" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+                <div class="field"><label>免测延迟筛选并发</label><input id="rn-ex-conc" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>长期冷却自动移出</label><select id="rn-ex-evict" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>冷却统计窗口 (小时)</label><input id="rn-ex-win" data-v2="1" type="number" min="1" max="720"></div>
+                <div class="field"><label>冷却占比门槛 (0–1)</label><input id="rn-ex-ratio" data-v2="1" type="number" step="0.05" min="0" max="1"></div>
+                <div class="field"><label>最小观察样本</label><input id="rn-ex-samples" data-v2="1" type="number" min="1"></div>
+              </div>
+            </div>
+
+            <div class="form-block" style="margin-bottom:0;">
+              <div class="form-block-title">黑名单 IP 定时测速</div>
+              <div class="grid-4">
+                <div class="field"><label>启用定时重测</label><select id="rn-blr-en" data-rf="blacklist_retest_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>测速周期 (小时)</label><input id="rn-blr-h" data-rf="blacklist_retest_interval_hours" type="number" min="1" max="720"></div>
+                <div class="field"><label>并发测速数量</label><input id="rn-blr-conc" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-blr-timeout" data-v2="1" type="number" min="1" max="60"></div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="sub-group" style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>三表名单（黑名单 / 免测 / 不免测）</span><span id="rn-lists-badge" class="badge"></span></summary>
+          <div style="margin-top:10px;">
+            <div id="rn-lists-synced-note" class="small" style="display:none;padding:9px 12px;background:#eef4ff;color:#1e3a8a;border:1px solid #bfdbfe;border-radius:8px;">该节点已启用「地区三表协同」，名单由管理端「三表名单」统一去重与下发，请前往「三表名单」标签页增删或一键清空。</div>
+            <div id="rn-lists-edit" style="display:none;">
+              <div class="grid-3">
+                <div class="field"><label>IP 黑名单（每行一个）</label><textarea id="rn-list-bl" style="min-height:110px;font-family:monospace;font-size:12px;"></textarea></div>
+                <div class="field"><label>入池免测速名单（每行一个）</label><textarea id="rn-list-ex" style="min-height:110px;font-family:monospace;font-size:12px;"></textarea></div>
+                <div class="field"><label>入池不免测速名单（每行一个）</label><textarea id="rn-list-ft" style="min-height:110px;font-family:monospace;font-size:12px;"></textarea></div>
+              </div>
+              <div class="field-hint" style="margin-top:6px;">独立节点（未开启地区三表协同）可在此直接维护三表；保存时自动处理三表互斥并刷新转发池。</div>
+            </div>
+          </div>
+        </details>
+
+        <details id="rn-raw-details" class="sub-group" style="margin-top:8px;" ontoggle="if(this.open && !_rnRawLoaded) loadRNRawConfig()">
+          <summary><span><span class="group-caret"></span>配置文件修改（原始 <code>/etc/cfnat/config.json</code>）</span><span class="badge warn">高级</span></summary>
+          <div style="margin-top:10px;">
+            <div class="field-hint" style="margin-bottom:8px;">保存前将验证 JSON 与配置合法性；<code>node_hub</code> 对接段已强制锁定保护，且显示为 <code>__REDACTED_KEEP__</code> 的密钥字段保留原值不会覆盖。</div>
+            <textarea id="rn-raw-json" style="width:100%;min-height:280px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;"></textarea>
+            <div class="actions" style="margin-top:8px;">
+              <button type="button" class="ghost sm" onclick="loadRNRawConfig()">重新读取</button>
+              <button type="button" class="danger sm" id="rn-raw-save-btn" onclick="if(confirm('确认验证并覆盖节点原始 config.json？node_hub 段会自动保留。')) saveRNRawConfig()">验证并保存配置文件</button>
+            </div>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -417,9 +507,19 @@ function openClearListsModal(scope, regionKey, displayLabel) {
 // Remote node config & ops modal (Option 2A).
 let _rnNodeID = '';
 let _rnManaged = new Set();
+let _rnSchemaVer = 2;
+let _rnStandaloneLists = false;
+let _rnRawLoaded = false;
 function openRemoteNodeModal(nodeID, deviceName) {
   _rnNodeID = nodeID;
   _rnManaged = new Set();
+  _rnSchemaVer = 2;
+  _rnStandaloneLists = false;
+  _rnRawLoaded = false;
+  const rawDet = document.getElementById('rn-raw-details');
+  if (rawDet) rawDet.open = false;
+  const rawTA = document.getElementById('rn-raw-json');
+  if (rawTA) rawTA.value = '';
   const dlg = document.getElementById('remote-node-modal');
   document.getElementById('rn-title').textContent = '远程管理节点：' + deviceName;
   document.getElementById('rn-sub').textContent = '节点 ID：' + nodeID;
@@ -502,6 +602,7 @@ async function adminNodeRPC(wsPayload, httpUrl, httpOpts) {
 
 async function loadRNConfig() {
   document.getElementById('rn-cfg-loading').style.display = '';
+  document.getElementById('rn-cfg-loading').textContent = '正在通过 WebSocket 读取节点配置...';
   document.getElementById('rn-cfg-form').style.display = 'none';
   document.getElementById('rn-save-btn').disabled = true;
   try {
@@ -518,49 +619,127 @@ async function loadRNConfig() {
     }
     if (!d.ok) { showRNBanner('err', '读取节点配置失败：' + (d.error || '未知错误')); document.getElementById('rn-cfg-loading').textContent = '无法加载配置。'; return; }
     const c = d.config || {};
+    _rnSchemaVer = c.schema_version || 1;
     _rnManaged = new Set(d.managed_fields || []);
+    const avail = d.available_profiles || [];
+    const selSet = new Set(c.selected_profiles || []);
+    const isSynced = !!(c.hub_sync_lists && c.region_set);
+    _rnStandaloneLists = _rnSchemaVer >= 2 && !isSynced;
+
     document.getElementById('rn-sub').textContent = '地区：' + (d.region_label || '未设置') + ' · ID：' + d.node_id + (_rnManaged.size ? ' · ' + _rnManaged.size + ' 项字段已由地区统一托管' : '');
-    if (_rnManaged.size) showRNBanner('warn', '带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
+    const notices = [];
+    if (_rnSchemaVer < 2) notices.push('当前节点为旧版（v1.5.x），新增字段与原始 config.json 编辑需升级节点至 v1.6.0 后解锁。');
+    if (_rnManaged.size) notices.push('带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
+    if (notices.length) showRNBanner('warn', notices.join(' '));
+    else showRNBanner('', '');
+
     document.getElementById('rn-listen').value = c.listen || '';
     document.getElementById('rn-target-port').value = c.target_port || 443;
     document.getElementById('rn-dns').value = c.dns_enabled ? (c.dns_record_name || '已启用') : '未启用';
     document.getElementById('rn-ip-sources').value = (c.ip_sources || []).join('\n');
+
+    const profBox = document.getElementById('rn-hub-profiles');
+    profBox.innerHTML = '';
+    if (_rnSchemaVer < 2) {
+      profBox.innerHTML = '<span class="small">需节点升级至 v1.6.0</span>';
+    } else if (!avail.length) {
+      profBox.innerHTML = '<span class="small">暂无开启「节点共享」的 Shodan 配置</span>';
+    } else {
+      avail.forEach(name => {
+        const lbl = document.createElement('label');
+        lbl.className = 'mini-check';
+        lbl.style.fontSize = '13px';
+        lbl.style.padding = '3px 8px';
+        lbl.style.border = '1px solid var(--line)';
+        lbl.style.borderRadius = '6px';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'rn-prof-cb';
+        cb.value = name;
+        cb.checked = selSet.has(name);
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(' ' + name));
+        profBox.appendChild(lbl);
+      });
+    }
+
     document.getElementById('rn-max-latency').value = c.max_latency_ms ?? '';
-    document.getElementById('rn-probe-mode').value = c.probe_mode || 'http';
-    document.getElementById('rn-concurrency').value = c.concurrency ?? '';
-    document.getElementById('rn-check-url').value = c.check_url || '';
-    document.getElementById('rn-pool-size').value = c.pool_size ?? '';
+    document.getElementById('rn-scan-probe').value = c.scan_probe_mode || c.probe_mode || 'http';
+    document.getElementById('rn-health-probe').value = c.health_probe_mode || c.probe_mode || 'http';
+    document.getElementById('rn-rec-probe').value = c.recovery_probe_mode || c.probe_mode || 'http';
+    document.getElementById('rn-scan-conc').value = c.scan_probe_concurrency ?? 20;
+    document.getElementById('rn-health-conc-en').value = c.health_concurrency_enabled ? '1' : '0';
+    document.getElementById('rn-health-conc').value = c.health_concurrency ?? 20;
+    document.getElementById('rn-rec-conc-en').value = c.recovery_concurrency_enabled ? '1' : '0';
+    document.getElementById('rn-rec-conc').value = c.recovery_concurrency ?? 10;
     document.getElementById('rn-min-healthy').value = c.min_healthy_count ?? '';
-    document.getElementById('rn-scan-interval').value = c.scan_interval || '';
-    document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
+    document.getElementById('rn-lat-interval').value = c.latency_monitor_interval_secs ?? 2;
+    document.getElementById('rn-max-cand').value = c.max_candidates ?? 2000;
+    document.getElementById('rn-avail-en').value = (c.availability_check_enabled !== false) ? '1' : '0';
+    document.getElementById('rn-check-url').value = c.check_url || '';
+    document.getElementById('rn-expected-status').value = c.expected_status ?? 200;
+
+    document.getElementById('rn-pool-size').value = c.pool_size ?? '';
+    document.getElementById('rn-valid-cnt').value = c.valid_ip_count ?? 20;
+    document.getElementById('rn-concurrency').value = c.concurrency ?? '';
     document.getElementById('rn-dial-timeout').value = c.dial_timeout_ms ?? '';
+    document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
+    document.getElementById('rn-scan-interval').value = c.scan_interval || '';
 
     document.getElementById('rn-sp-en').value = c.speed_test_enabled ? '1' : '0';
     document.getElementById('rn-sp-mode').value = c.speed_mode || 'http';
-    document.getElementById('rn-sp-min').value = c.speed_min_mbps ?? 0;
     document.getElementById('rn-sp-streams').value = c.speed_streams || 1;
-    document.getElementById('rn-sp-warmup').value = c.speed_warmup_ms ?? 0;
-    document.getElementById('rn-sp-early').value = c.speed_early_stop ? '1' : '0';
-    document.getElementById('rn-sp-conc').value = c.speed_concurrency ?? '';
+    document.getElementById('rn-sp-min').value = c.speed_min_mbps ?? 0;
+    document.getElementById('rn-sp-timeout').value = c.speed_timeout_secs ?? (c.speed_timeout_ms ? Math.round(c.speed_timeout_ms / 1000) : 10);
+    document.getElementById('rn-sp-warmup').value = c.speed_warmup_secs ?? (c.speed_warmup_ms ? (c.speed_warmup_ms / 1000) : 0);
     document.getElementById('rn-sp-maxcand').value = c.speed_max_candidates ?? '';
-    document.getElementById('rn-sp-timeout').value = c.speed_timeout_ms ?? '';
+    document.getElementById('rn-sp-conc').value = c.speed_concurrency ?? '';
+    document.getElementById('rn-sp-early').value = c.speed_early_stop ? '1' : '0';
     document.getElementById('rn-sp-url').value = c.speed_url || '';
     document.getElementById('rn-sp-token').value = '';
     document.getElementById('rn-sp-token').placeholder = c.speed_token_set ? '已设置（留空保留）' : '未设置';
+    document.getElementById('rn-sp-token-clear').checked = false;
 
     document.getElementById('rn-pp-en').value = c.post_pool_enabled ? '1' : '0';
     document.getElementById('rn-pp-min').value = c.post_pool_min_mbps ?? 0;
+    document.getElementById('rn-pp-timeout').value = c.post_pool_timeout_secs ?? (c.post_pool_timeout_ms ? Math.round(c.post_pool_timeout_ms / 1000) : 5);
     document.getElementById('rn-auto-bl').value = c.auto_blacklist ? '1' : '0';
     document.getElementById('rn-fail-thr').value = c.blacklist_fail_threshold ?? 2;
     document.getElementById('rn-fail-win').value = c.blacklist_fail_window_hours ?? 24;
+
     document.getElementById('rn-ex-en').value = c.exempt_enabled ? '1' : '0';
+    document.getElementById('rn-ex-direct').value = c.exempt_direct_pool_enabled ? '1' : '0';
+    document.getElementById('rn-ex-lat-en').value = c.exempt_latency_filter_enabled ? '1' : '0';
     document.getElementById('rn-ex-lat').value = c.exempt_max_latency_ms ?? 200;
+    document.getElementById('rn-ex-probe').value = c.exempt_probe_mode || 'tcp';
+    document.getElementById('rn-ex-conc').value = c.exempt_latency_concurrency ?? 20;
+    document.getElementById('rn-ex-evict').value = c.exempt_recovery_evict_enabled ? '1' : '0';
+    document.getElementById('rn-ex-win').value = c.exempt_recovery_window_hours ?? 24;
+    document.getElementById('rn-ex-ratio').value = c.exempt_recovery_max_ratio ?? 0.8;
+    document.getElementById('rn-ex-samples').value = c.exempt_recovery_min_samples ?? 10;
+
     document.getElementById('rn-blr-en').value = c.blacklist_retest_enabled ? '1' : '0';
     document.getElementById('rn-blr-h').value = c.blacklist_retest_interval_hours ?? 6;
+    document.getElementById('rn-blr-conc').value = c.blacklist_retest_concurrency ?? 2;
+    document.getElementById('rn-blr-timeout').value = c.blacklist_retest_timeout_secs ?? 5;
 
+    const lb = document.getElementById('rn-lists-badge');
+    if (lb) lb.textContent = _rnSchemaVer < 2 ? '需 v1.6+' : ('黑 ' + (c.blacklist_count || 0) + ' / 免 ' + (c.exempt_count || 0) + ' / 观 ' + (c.force_test_count || 0));
+    document.getElementById('rn-lists-synced-note').style.display = (_rnSchemaVer >= 2 && isSynced) ? '' : 'none';
+    document.getElementById('rn-lists-edit').style.display = _rnStandaloneLists ? '' : 'none';
+    if (_rnStandaloneLists) {
+      document.getElementById('rn-list-bl').value = (c.ip_blacklist || []).join('\n');
+      document.getElementById('rn-list-ex').value = (c.exempt_list || []).join('\n');
+      document.getElementById('rn-list-ft').value = (c.force_test_list || []).join('\n');
+    }
+
+    document.querySelectorAll('#rn-cfg-form [data-v2]').forEach(el => {
+      el.disabled = _rnSchemaVer < 2;
+    });
     document.querySelectorAll('#rn-cfg-form [data-rf]').forEach(el => {
+      const v2Blocked = el.hasAttribute('data-v2') && _rnSchemaVer < 2;
       const locked = _rnManaged.has(el.dataset.rf);
-      el.disabled = locked;
+      el.disabled = v2Blocked || locked;
       el.classList.toggle('region-locked', locked);
       const field = el.closest('.field');
       if (field) {
@@ -578,6 +757,7 @@ async function loadRNConfig() {
       }
     });
 
+    document.getElementById('rn-raw-save-btn').disabled = _rnSchemaVer < 2;
     document.getElementById('rn-cfg-loading').style.display = 'none';
     document.getElementById('rn-cfg-form').style.display = '';
     document.getElementById('rn-save-btn').disabled = false;
@@ -585,9 +765,12 @@ async function loadRNConfig() {
     showRNBanner('err', '请求失败：' + e);
   }
 }
+function splitLines(id) {
+  return document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
+}
 async function saveRNConfig() {
   const patch = {
-    ip_sources: document.getElementById('rn-ip-sources').value.split('\n').map(s => s.trim()).filter(Boolean),
+    ip_sources: splitLines('rn-ip-sources'),
     concurrency: Number(document.getElementById('rn-concurrency').value),
     pool_size: Number(document.getElementById('rn-pool-size').value),
     min_healthy_count: Number(document.getElementById('rn-min-healthy').value),
@@ -596,21 +779,28 @@ async function saveRNConfig() {
     dial_timeout_ms: Number(document.getElementById('rn-dial-timeout').value),
     speed_concurrency: Number(document.getElementById('rn-sp-conc').value),
     speed_max_candidates: Number(document.getElementById('rn-sp-maxcand').value),
-    speed_timeout_ms: Number(document.getElementById('rn-sp-timeout').value),
+    speed_timeout_secs: Number(document.getElementById('rn-sp-timeout').value),
+    speed_timeout_ms: Number(document.getElementById('rn-sp-timeout').value) * 1000,
   };
   const setIfUnlocked = (key, val) => { if (!_rnManaged.has(key)) patch[key] = val; };
   setIfUnlocked('max_latency_ms', Number(document.getElementById('rn-max-latency').value));
-  setIfUnlocked('probe_mode', document.getElementById('rn-probe-mode').value);
   setIfUnlocked('check_url', document.getElementById('rn-check-url').value.trim());
   setIfUnlocked('speed_test_enabled', document.getElementById('rn-sp-en').value === '1');
   setIfUnlocked('speed_mode', document.getElementById('rn-sp-mode').value);
   setIfUnlocked('speed_min_mbps', Number(document.getElementById('rn-sp-min').value));
   setIfUnlocked('speed_streams', Number(document.getElementById('rn-sp-streams').value));
-  setIfUnlocked('speed_warmup_ms', Number(document.getElementById('rn-sp-warmup').value));
+  const warmSecs = Number(document.getElementById('rn-sp-warmup').value);
+  setIfUnlocked('speed_warmup_secs', warmSecs);
+  setIfUnlocked('speed_warmup_ms', Math.round(warmSecs * 1000));
   setIfUnlocked('speed_early_stop', document.getElementById('rn-sp-early').value === '1');
   setIfUnlocked('speed_url', document.getElementById('rn-sp-url').value.trim());
-  const tok = document.getElementById('rn-sp-token').value.trim();
-  if (tok && !_rnManaged.has('speed_token')) patch.speed_token = tok;
+  if (!_rnManaged.has('speed_token')) {
+    if (document.getElementById('rn-sp-token-clear').checked) patch.clear_speed_token = true;
+    else {
+      const tok = document.getElementById('rn-sp-token').value.trim();
+      if (tok) patch.speed_token = tok;
+    }
+  }
   setIfUnlocked('post_pool_enabled', document.getElementById('rn-pp-en').value === '1');
   setIfUnlocked('post_pool_min_mbps', Number(document.getElementById('rn-pp-min').value));
   setIfUnlocked('auto_blacklist', document.getElementById('rn-auto-bl').value === '1');
@@ -620,6 +810,43 @@ async function saveRNConfig() {
   setIfUnlocked('exempt_max_latency_ms', Number(document.getElementById('rn-ex-lat').value));
   setIfUnlocked('blacklist_retest_enabled', document.getElementById('rn-blr-en').value === '1');
   setIfUnlocked('blacklist_retest_interval_hours', Number(document.getElementById('rn-blr-h').value));
+
+  if (_rnSchemaVer >= 2) {
+    patch.selected_profiles = Array.from(document.querySelectorAll('.rn-prof-cb:checked')).map(cb => cb.value);
+    if (!_rnManaged.has('probe_mode')) {
+      patch.scan_probe_mode = document.getElementById('rn-scan-probe').value;
+      patch.health_probe_mode = document.getElementById('rn-health-probe').value;
+      patch.recovery_probe_mode = document.getElementById('rn-rec-probe').value;
+    }
+    patch.scan_probe_concurrency = Number(document.getElementById('rn-scan-conc').value);
+    patch.health_concurrency_enabled = document.getElementById('rn-health-conc-en').value === '1';
+    patch.health_concurrency = Number(document.getElementById('rn-health-conc').value);
+    patch.recovery_concurrency_enabled = document.getElementById('rn-rec-conc-en').value === '1';
+    patch.recovery_concurrency = Number(document.getElementById('rn-rec-conc').value);
+    patch.latency_monitor_interval_secs = Number(document.getElementById('rn-lat-interval').value);
+    patch.max_candidates = Number(document.getElementById('rn-max-cand').value);
+    patch.availability_check_enabled = document.getElementById('rn-avail-en').value === '1';
+    patch.expected_status = Number(document.getElementById('rn-expected-status').value);
+    patch.valid_ip_count = Number(document.getElementById('rn-valid-cnt').value);
+    patch.post_pool_timeout_secs = Number(document.getElementById('rn-pp-timeout').value);
+    patch.exempt_direct_pool_enabled = document.getElementById('rn-ex-direct').value === '1';
+    patch.exempt_latency_filter_enabled = document.getElementById('rn-ex-lat-en').value === '1';
+    patch.exempt_probe_mode = document.getElementById('rn-ex-probe').value;
+    patch.exempt_latency_concurrency = Number(document.getElementById('rn-ex-conc').value);
+    patch.exempt_recovery_evict_enabled = document.getElementById('rn-ex-evict').value === '1';
+    patch.exempt_recovery_window_hours = Number(document.getElementById('rn-ex-win').value);
+    patch.exempt_recovery_max_ratio = Number(document.getElementById('rn-ex-ratio').value);
+    patch.exempt_recovery_min_samples = Number(document.getElementById('rn-ex-samples').value);
+    patch.blacklist_retest_concurrency = Number(document.getElementById('rn-blr-conc').value);
+    patch.blacklist_retest_timeout_secs = Number(document.getElementById('rn-blr-timeout').value);
+    if (_rnStandaloneLists) {
+      patch.ip_blacklist = splitLines('rn-list-bl');
+      patch.exempt_list = splitLines('rn-list-ex');
+      patch.force_test_list = splitLines('rn-list-ft');
+    }
+  } else if (!_rnManaged.has('probe_mode')) {
+    patch.probe_mode = document.getElementById('rn-scan-probe').value;
+  }
 
   const btn = document.getElementById('rn-save-btn');
   btn.disabled = true;
@@ -634,9 +861,57 @@ async function saveRNConfig() {
       }
     );
     if (!d.ok) showRNBanner('err', '保存失败：' + (d.error || '未知错误'));
-    else showRNBanner('ok', (d.data && d.data.message) || '配置已保存并生效');
+    else {
+      showRNBanner('ok', (d.data && d.data.message) || '配置已保存并生效');
+      _rnRawLoaded = false;
+    }
   } catch (e) {
     showRNBanner('err', '保存请求失败：' + e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+async function loadRNRawConfig() {
+  const ta = document.getElementById('rn-raw-json');
+  if (_rnSchemaVer < 2) {
+    ta.value = '需将节点升级至 v1.6.0 后支持远程编辑原始 config.json。';
+    return;
+  }
+  ta.value = '正在读取 /etc/cfnat/config.json ...';
+  try {
+    const d = await adminNodeRPC(
+      { action: 'get_config_file', node_id: _rnNodeID },
+      '/hub/node/remote_config_file?node_id=' + encodeURIComponent(_rnNodeID)
+    );
+    if (!d.ok) { showRNBanner('err', '读取原始配置失败：' + (d.error || '未知错误')); ta.value = ''; return; }
+    ta.value = (d.data && d.data.config_json) || '';
+    _rnRawLoaded = true;
+  } catch (e) {
+    showRNBanner('err', '读取原始配置失败：' + e);
+  }
+}
+async function saveRNRawConfig() {
+  const ta = document.getElementById('rn-raw-json');
+  const btn = document.getElementById('rn-raw-save-btn');
+  btn.disabled = true;
+  try {
+    const d = await adminNodeRPC(
+      { action: 'set_config_file', node_id: _rnNodeID, config_json: ta.value },
+      '/hub/node/remote_config_file',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: _rnNodeID, config_json: ta.value })
+      }
+    );
+    if (!d.ok) showRNBanner('err', '保存原始配置失败：' + (d.error || '未知错误'));
+    else {
+      if (d.data && d.data.config_json) ta.value = d.data.config_json;
+      showRNBanner('ok', (d.data && d.data.message) || '配置文件已保存生效');
+      loadRNConfig();
+    }
+  } catch (e) {
+    showRNBanner('err', '保存原始配置请求失败：' + e);
   } finally {
     btn.disabled = false;
   }
