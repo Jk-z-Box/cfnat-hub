@@ -248,9 +248,23 @@ func (s *Server) isAuthed(r *http.Request) bool {
 	return s.sessions.valid(c.Value)
 }
 
+func isJSONAPIRequest(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, "/hub/node/remote_") {
+		return true
+	}
+	if r.URL.Path == "/verify_report" || r.URL.Path == "/verify_adhoc" {
+		return true
+	}
+	return strings.Contains(r.Header.Get("Accept"), "application/json")
+}
+
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAuthed(r) {
+			if isJSONAPIRequest(r) {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "登录会话已过期，请刷新页面重新登录"})
+				return
+			}
 			s.renderLogin(w, "请先登录。", http.StatusForbidden)
 			return
 		}

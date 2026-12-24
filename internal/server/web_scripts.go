@@ -446,13 +446,76 @@ function switchRNTab(tab) {
   document.getElementById('rn-save-btn').style.display = tab === 'cfg' ? '' : 'none';
   if (tab === 'rt' || tab === 'logs') loadRNRuntime();
 }
+async function fetchJSON(url, opts = {}) {
+  const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+  const resp = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
+  const text = await resp.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    const m = text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = m ? m[1].replace(/\s+/g, ' ').trim() : '';
+    const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+    let hint = '';
+    if (resp.status === 401 || resp.status === 403) hint = '（可能会话已过期或被 CDN/WAF 拦截）';
+    return {
+      ok: false,
+      error: 'HTTP ' + resp.status + ' 非 JSON 响应' + (title ? '（' + title + '）' : '') + hint + (snippet && !title ? '：' + snippet : '')
+    };
+  }
+}
+
+let _adminWS = null;
+let _adminRPCSeq = 0;
+const _adminRPCPending = new Map();
+
+function callAdminWSRPC(payload, timeoutMs = 15000) {
+  if (!_adminWS || _adminWS.readyState !== WebSocket.OPEN) {
+    return Promise.resolve(null);
+  }
+  const reqID = 'rpc-' + (++_adminRPCSeq);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      _adminRPCPending.delete(reqID);
+      resolve({ ok: false, error: '等待管理端实时通道响应超时' });
+    }, timeoutMs);
+    _adminRPCPending.set(reqID, { resolve, reject, timer });
+    try {
+      _adminWS.send(JSON.stringify(Object.assign({ type: 'rpc_request', request_id: reqID }, payload)));
+    } catch (e) {
+      clearTimeout(timer);
+      _adminRPCPending.delete(reqID);
+      reject(e);
+    }
+  });
+}
+
+async function adminNodeRPC(wsPayload, httpUrl, httpOpts) {
+  try {
+    const wsRes = await callAdminWSRPC(wsPayload);
+    if (wsRes !== null) return wsRes;
+  } catch {
+    // WebSocket closed mid-flight: fall back to HTTP.
+  }
+  return await fetchJSON(httpUrl, httpOpts);
+}
+
 async function loadRNConfig() {
   document.getElementById('rn-cfg-loading').style.display = '';
   document.getElementById('rn-cfg-form').style.display = 'none';
   document.getElementById('rn-save-btn').disabled = true;
   try {
-    const resp = await fetch('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
-    const d = await resp.json();
+    let d;
+    try {
+      const wsRes = await callAdminWSRPC({ action: 'get_config', node_id: _rnNodeID });
+      if (wsRes !== null) {
+        d = wsRes.ok ? Object.assign({ ok: true }, wsRes.data || {}) : wsRes;
+      } else {
+        d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
+      }
+    } catch {
+      d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
+    }
     if (!d.ok) { showRNBanner('err', '读取节点配置失败：' + (d.error || '未知错误')); document.getElementById('rn-cfg-loading').textContent = '无法加载配置。'; return; }
     const c = d.config || {};
     _rnManaged = new Set(d.managed_fields || []);
@@ -561,12 +624,15 @@ async function saveRNConfig() {
   const btn = document.getElementById('rn-save-btn');
   btn.disabled = true;
   try {
-    const resp = await fetch('/hub/node/remote_config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ node_id: _rnNodeID, patch })
-    });
-    const d = await resp.json();
+    const d = await adminNodeRPC(
+      { action: 'set_config', node_id: _rnNodeID, patch },
+      '/hub/node/remote_config',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: _rnNodeID, patch })
+      }
+    );
     if (!d.ok) showRNBanner('err', '保存失败：' + (d.error || '未知错误'));
     else showRNBanner('ok', (d.data && d.data.message) || '配置已保存并生效');
   } catch (e) {
@@ -577,8 +643,10 @@ async function saveRNConfig() {
 }
 async function loadRNRuntime() {
   try {
-    const resp = await fetch('/hub/node/remote_runtime?node_id=' + encodeURIComponent(_rnNodeID));
-    const d = await resp.json();
+    const d = await adminNodeRPC(
+      { action: 'get_runtime', node_id: _rnNodeID },
+      '/hub/node/remote_runtime?node_id=' + encodeURIComponent(_rnNodeID)
+    );
     if (!d.ok) { showRNBanner('err', '读取运行状态失败：' + (d.error || '未知错误')); return; }
     const rt = d.data || {};
     document.getElementById('rn-rt-summary').innerHTML =
@@ -600,12 +668,15 @@ async function loadRNRuntime() {
 }
 async function rnAction(action) {
   try {
-    const resp = await fetch('/hub/node/remote_action', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ node_id: _rnNodeID, action })
-    });
-    const d = await resp.json();
+    const d = await adminNodeRPC(
+      { action: 'action', node_id: _rnNodeID, op: action },
+      '/hub/node/remote_action',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ node_id: _rnNodeID, action })
+      }
+    );
     if (!d.ok) showRNBanner('err', '操作失败：' + (d.error || '未知错误'));
     else {
       showRNBanner('ok', (d.data && d.data.message) || '指令已下发');
@@ -759,6 +830,7 @@ function applyAdminSnapshot(s) {
     try { ws = new WebSocket(proto + window.location.host + '/ws/admin'); } catch { schedule(); return; }
     ws.onopen = () => {
       retryDelay = 1000;
+      _adminWS = ws;
       if (pill) { pill.className = 'badge on'; pill.textContent = '● 实时已连接'; }
     };
     ws.onmessage = (ev) => {
@@ -766,9 +838,21 @@ function applyAdminSnapshot(s) {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') applyAdminSnapshot(msg.data);
         else if (msg.type === 'alert' && msg.data) showToast(msg.data.level, msg.data.message, msg.data.time);
+        else if (msg.type === 'rpc_response' && msg.request_id && _adminRPCPending.has(msg.request_id)) {
+          const entry = _adminRPCPending.get(msg.request_id);
+          _adminRPCPending.delete(msg.request_id);
+          clearTimeout(entry.timer);
+          entry.resolve({ ok: !!msg.ok, data: msg.data, error: msg.error || '' });
+        }
       } catch {}
     };
     ws.onclose = () => {
+      if (_adminWS === ws) _adminWS = null;
+      _adminRPCPending.forEach((entry) => {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('ws_closed'));
+      });
+      _adminRPCPending.clear();
       if (pill) { pill.className = 'badge warn'; pill.textContent = '○ 重连中'; }
       schedule();
     };

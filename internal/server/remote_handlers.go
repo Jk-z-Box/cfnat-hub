@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -242,6 +244,85 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (s *Server) execNodeRemoteGetConfig(ctx context.Context, nodeID string) (map[string]any, int, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	node, ok := s.hub.store.getNode(nodeID)
+	if !ok {
+		return nil, http.StatusNotFound, errors.New("节点不存在")
+	}
+	resp, err := s.hub.CallNodeRPC(ctx, nodeID, "get_config", nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	var managed []string
+	if node.RegionConfigAllowed() && node.Region.IsSet() {
+		managed = s.hub.store.regionManagedFields(node.Region.Key())
+	}
+	return map[string]any{
+		"node_id":             node.NodeID,
+		"device_name":         node.DeviceName,
+		"region_label":        node.Region.DisplayLabel(),
+		"allow_region_config": node.RegionConfigAllowed(),
+		"managed_fields":      managed,
+		"config":              json.RawMessage(resp.Data),
+	}, http.StatusOK, nil
+}
+
+func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, patch map[string]any) (json.RawMessage, int, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	node, ok := s.hub.store.getNode(nodeID)
+	if !ok {
+		return nil, http.StatusNotFound, errors.New("节点不存在")
+	}
+	// Enforce region-managed field locking when node follows region policy.
+	if patch == nil {
+		patch = map[string]any{}
+	}
+	if node.RegionConfigAllowed() && node.Region.IsSet() {
+		for _, f := range s.hub.store.regionManagedFields(node.Region.Key()) {
+			delete(patch, f)
+			if f == "speed_token" {
+				delete(patch, "clear_speed_token")
+			}
+		}
+	}
+	resp, err := s.hub.CallNodeRPC(ctx, nodeID, "set_config", patch)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	s.notifyAdminState()
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
+func (s *Server) execNodeRemoteGetRuntime(ctx context.Context, nodeID string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "get_runtime", nil)
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
+func (s *Server) execNodeRemoteAction(ctx context.Context, nodeID, action string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "action", map[string]string{"action": strings.TrimSpace(action)})
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	s.notifyAdminState()
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
 func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
 	if r.Method == http.MethodPost {
@@ -256,80 +337,33 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 		if reqBody.NodeID != "" {
 			nodeID = strings.TrimSpace(reqBody.NodeID)
 		}
-		node, ok := s.hub.store.getNode(nodeID)
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
-			return
-		}
-		// Enforce region-managed field locking when node follows region policy.
-		patch := reqBody.Patch
-		if patch == nil {
-			patch = map[string]any{}
-		}
-		if node.RegionConfigAllowed() && node.Region.IsSet() {
-			for _, f := range s.hub.store.regionManagedFields(node.Region.Key()) {
-				delete(patch, f)
-				if f == "speed_token" {
-					delete(patch, "clear_speed_token")
-				}
-			}
-		}
-		resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "set_config", patch)
+		data, code, err := s.execNodeRemoteSetConfig(r.Context(), nodeID, reqBody.Patch)
 		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		if !resp.OK {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
-			return
-		}
-		s.notifyAdminState()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})
 		return
 	}
 
 	// GET: fetch current sanitized config + region managed field lock list.
-	node, ok := s.hub.store.getNode(nodeID)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
-		return
-	}
-	resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "get_config", nil)
+	out, code, err := s.execNodeRemoteGetConfig(r.Context(), nodeID)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if !resp.OK {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
-		return
-	}
-	var managed []string
-	if node.RegionConfigAllowed() && node.Region.IsSet() {
-		managed = s.hub.store.regionManagedFields(node.Region.Key())
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                  true,
-		"node_id":             node.NodeID,
-		"device_name":         node.DeviceName,
-		"region_label":        node.Region.DisplayLabel(),
-		"allow_region_config": node.RegionConfigAllowed(),
-		"managed_fields":      managed,
-		"config":              json.RawMessage(resp.Data),
-	})
+	out["ok"] = true
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleHubNodeRemoteRuntime(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	resp, err := s.hub.CallNodeRPC(r.Context(), nodeID, "get_runtime", nil)
+	data, code, err := s.execNodeRemoteGetRuntime(r.Context(), nodeID)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if !resp.OK {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})
 }
 
 func (s *Server) handleHubNodeRemoteAction(w http.ResponseWriter, r *http.Request) {
@@ -341,15 +375,10 @@ func (s *Server) handleHubNodeRemoteAction(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
 		return
 	}
-	resp, err := s.hub.CallNodeRPC(r.Context(), strings.TrimSpace(body.NodeID), "action", map[string]string{"action": strings.TrimSpace(body.Action)})
+	data, code, err := s.execNodeRemoteAction(r.Context(), body.NodeID, body.Action)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if !resp.OK {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": resp.Error})
-		return
-	}
-	s.notifyAdminState()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": json.RawMessage(resp.Data)})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": data})
 }

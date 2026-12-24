@@ -310,3 +310,209 @@ func TestNodeNameSpecialCharsDoNotBreakInlineJS(t *testing.T) {
 		t.Fatalf("found unsafe inline-quoted openRemoteNodeModal call in rendered HTML")
 	}
 }
+
+func TestAdminWSNodeRPCEndToEndAndJSONAuth(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.5.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 1. Unauthenticated /hub/node/remote_config returns 401 JSON (not HTML).
+	rrUnauth := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrUnauth, httptest.NewRequest(http.MethodGet, "/hub/node/remote_config?node_id=abc", nil))
+	if rrUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", rrUnauth.Code)
+	}
+	if ct := rrUnauth.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("expected application/json, got %q", ct)
+	}
+	var unauthBody map[string]any
+	if err := json.Unmarshal(rrUnauth.Body.Bytes(), &unauthBody); err != nil || unauthBody["ok"] != false {
+		t.Fatalf("expected ok:false JSON body, got %s", rrUnauth.Body.String())
+	}
+
+	// Set fixed passcode so our mock node can pair cleanly.
+	if err := srv.hub.store.saveFixedPasscode(true, "pair-pass-123"); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := region.Region{Province: "广东省", City: "揭阳市", District: "榕城区", ISP: "电信"}
+	lat := 200
+	if _, err := srv.hub.store.setRegionPolicy(reg.Key(), hubproto.RegionNodePolicy{
+		Enabled:      true,
+		MaxLatencyMS: &lat,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	baseWS := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// 2. Connect mock node over /ws/node.
+	nodeConn, _, err := websocket.DefaultDialer.Dial(baseWS+hubproto.DefaultWSPath, nil)
+	if err != nil {
+		t.Fatalf("mock node dial failed: %v", err)
+	}
+	defer nodeConn.Close()
+
+	_, chRaw, err := nodeConn.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chEnv hubproto.Envelope
+	if err := json.Unmarshal(chRaw, &chEnv); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := hubproto.DecodePayload[hubproto.ChallengePayload](chEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := "mock-node-1"
+	authMsg, _ := hubproto.Encode(hubproto.TypeAuth, hubproto.AuthPayload{
+		Mode:         "pair",
+		NodeID:       nodeID,
+		DeviceName:   "Jason's Mock",
+		Region:       reg,
+		ConnMode:     "port",
+		Version:      "v1.5.0",
+		Capabilities: []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig},
+		AuthHMAC:     hubproto.ComputeAuthHMAC("pair-pass-123", ch.Nonce, nodeID),
+	})
+	if err := nodeConn.WriteMessage(websocket.TextMessage, authMsg); err != nil {
+		t.Fatal(err)
+	}
+	// Read auth_ok.
+	if _, okRaw, err := nodeConn.ReadMessage(); err != nil || !strings.Contains(string(okRaw), hubproto.TypeAuthOK) {
+		t.Fatalf("expected auth_ok, got %s err=%v", string(okRaw), err)
+	}
+
+	// Capture patch sent to set_config.
+	gotSetPatch := make(chan map[string]any, 1)
+	go func() {
+		for {
+			_, raw, err := nodeConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var env hubproto.Envelope
+			if err := json.Unmarshal(raw, &env); err != nil || env.Type != hubproto.TypeNodeRPCRequest {
+				continue
+			}
+			req, err := hubproto.DecodePayload[hubproto.NodeRPCRequestPayload](env)
+			if err != nil {
+				continue
+			}
+			var resp hubproto.NodeRPCResponsePayload
+			resp.RequestID = req.RequestID
+			resp.OK = true
+			switch req.Method {
+			case "get_config":
+				resp.Data = json.RawMessage(`{"listen":"127.0.0.1:1234","pool_size":10,"max_latency_ms":200}`)
+			case "set_config":
+				var p map[string]any
+				_ = json.Unmarshal(req.Params, &p)
+				gotSetPatch <- p
+				resp.Data = json.RawMessage(`{"message":"配置已保存并生效"}`)
+			case "get_runtime":
+				resp.Data = json.RawMessage(`{"status":"running","targets":[],"logs":["line1"]}`)
+			case "action":
+				resp.Data = json.RawMessage(`{"message":"已触发节点重新扫描"}`)
+			}
+			out, _ := hubproto.Encode(hubproto.TypeNodeRPCResponse, resp)
+			_ = nodeConn.WriteMessage(websocket.TextMessage, out)
+		}
+	}()
+
+	// Wait briefly until server registers the mock node.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !srv.hub.isOnline(nodeID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !srv.hub.isOnline(nodeID) {
+		t.Fatal("mock node did not come online")
+	}
+
+	// 3. Connect authenticated admin WS client.
+	sid := srv.sessions.create("admin")
+	hdr := http.Header{}
+	hdr.Set("Cookie", sessionCookieName+"="+sid)
+	hdr.Set("Origin", ts.URL)
+	adminConn, _, err := websocket.DefaultDialer.Dial(baseWS+"/ws/admin", hdr)
+	if err != nil {
+		t.Fatalf("admin ws dial failed: %v", err)
+	}
+	defer adminConn.Close()
+
+	// Helper to send rpc_request and await matching rpc_response.
+	sendRPC := func(req map[string]any) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(req)
+		if err := adminConn.WriteMessage(websocket.TextMessage, b); err != nil {
+			t.Fatalf("admin write failed: %v", err)
+		}
+		_ = adminConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			_, raw, err := adminConn.ReadMessage()
+			if err != nil {
+				t.Fatalf("admin read failed: %v", err)
+			}
+			var msg map[string]any
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				continue
+			}
+			if msg["type"] == "rpc_response" && msg["request_id"] == req["request_id"] {
+				return msg
+			}
+		}
+	}
+
+	// get_config
+	r1 := sendRPC(map[string]any{"type": "rpc_request", "request_id": "r1", "action": "get_config", "node_id": nodeID})
+	if r1["ok"] != true {
+		t.Fatalf("expected get_config ok, got %+v", r1)
+	}
+	data1 := r1["data"].(map[string]any)
+	rawMF, _ := json.Marshal(data1["managed_fields"])
+	if !strings.Contains(string(rawMF), "max_latency_ms") {
+		t.Fatalf("expected max_latency_ms in managed_fields, got %s", string(rawMF))
+	}
+
+	// set_config strips region-locked max_latency_ms while keeping pool_size.
+	r2 := sendRPC(map[string]any{
+		"type": "rpc_request", "request_id": "r2", "action": "set_config", "node_id": nodeID,
+		"patch": map[string]any{"pool_size": 16, "max_latency_ms": 999},
+	})
+	if r2["ok"] != true {
+		t.Fatalf("expected set_config ok, got %+v", r2)
+	}
+	select {
+	case p := <-gotSetPatch:
+		if _, locked := p["max_latency_ms"]; locked {
+			t.Fatalf("expected max_latency_ms stripped, got %+v", p)
+		}
+		if p["pool_size"] != float64(16) {
+			t.Fatalf("expected pool_size=16, got %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("mock node did not receive set_config")
+	}
+
+	// get_runtime & action
+	r3 := sendRPC(map[string]any{"type": "rpc_request", "request_id": "r3", "action": "get_runtime", "node_id": nodeID})
+	if r3["ok"] != true {
+		t.Fatalf("expected get_runtime ok, got %+v", r3)
+	}
+	r4 := sendRPC(map[string]any{"type": "rpc_request", "request_id": "r4", "action": "action", "node_id": nodeID, "op": "scan"})
+	if r4["ok"] != true {
+		t.Fatalf("expected action ok, got %+v", r4)
+	}
+
+	// Session expiry must be rejected on subsequent rpc_request.
+	srv.sessions.delete(sid)
+	r5 := sendRPC(map[string]any{"type": "rpc_request", "request_id": "r5", "action": "get_runtime", "node_id": nodeID})
+	if r5["ok"] != false || !strings.Contains(r5["error"].(string), "过期") {
+		t.Fatalf("expected expired session error, got %+v", r5)
+	}
+}

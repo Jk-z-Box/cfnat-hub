@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -22,9 +23,19 @@ const (
 type adminWSClient struct {
 	hub  *adminWSHub
 	conn *websocket.Conn
+	sid  string
 	send chan []byte
 	done chan struct{}
 	once sync.Once
+}
+
+type adminWSRequest struct {
+	Type      string         `json:"type"`
+	RequestID string         `json:"request_id"`
+	Action    string         `json:"action"` // "get_config" | "set_config" | "get_runtime" | "action"
+	NodeID    string         `json:"node_id"`
+	Patch     map[string]any `json:"patch,omitempty"`
+	Op        string         `json:"op,omitempty"`
 }
 
 func (c *adminWSClient) enqueue(data []byte) bool {
@@ -402,13 +413,19 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
+	sid := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		sid = c.Value
+	}
 	conn, err := adminWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(512 * 1024)
 	client := &adminWSClient{
 		hub:  s.adminWS,
 		conn: conn,
+		sid:  sid,
 		send: make(chan []byte, 32),
 		done: make(chan struct{}),
 	}
@@ -435,10 +452,83 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for {
-		if _, _, err := conn.ReadMessage(); err != nil {
+		msgType, raw, err := conn.ReadMessage()
+		if err != nil {
 			return
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(adminWSPongWait))
+		if msgType != websocket.TextMessage || len(raw) == 0 {
+			continue
+		}
+		var req adminWSRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			continue
+		}
+		if req.Type == "rpc_request" && strings.TrimSpace(req.RequestID) != "" {
+			go s.handleAdminWSRPC(client, req)
+		}
+	}
+}
+
+func (s *Server) sendAdminWSRPCResponse(c *adminWSClient, reqID string, ok bool, data any, errMsg string) {
+	payload := map[string]any{
+		"type":       "rpc_response",
+		"request_id": reqID,
+		"ok":         ok,
+	}
+	if ok {
+		payload["data"] = data
+	} else {
+		payload["error"] = errMsg
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	c.enqueue(raw)
+}
+
+func (s *Server) handleAdminWSRPC(c *adminWSClient, req adminWSRequest) {
+	reqID := strings.TrimSpace(req.RequestID)
+	if !s.sessions.valid(c.sid) {
+		s.sendAdminWSRPCResponse(c, reqID, false, nil, "登录会话已过期，请刷新页面重新登录")
+		time.AfterFunc(100*time.Millisecond, c.close)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	switch strings.TrimSpace(req.Action) {
+	case "get_config":
+		out, _, err := s.execNodeRemoteGetConfig(ctx, req.NodeID)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, out, "")
+	case "set_config":
+		data, _, err := s.execNodeRemoteSetConfig(ctx, req.NodeID, req.Patch)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	case "get_runtime":
+		data, _, err := s.execNodeRemoteGetRuntime(ctx, req.NodeID)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	case "action":
+		data, _, err := s.execNodeRemoteAction(ctx, req.NodeID, req.Op)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	default:
+		s.sendAdminWSRPCResponse(c, reqID, false, nil, "未知操作")
 	}
 }
 
