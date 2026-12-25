@@ -324,16 +324,30 @@ func TestProbeHealthHTTPKeepAliveReuseAndMaxUses(t *testing.T) {
 
 	ip := netip.MustParseAddr("127.0.0.1")
 	for i := 1; i <= healthKeepAliveMaxUses; i++ {
-		if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		res, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond)
+		if err != nil {
 			t.Fatalf("probe %d failed: %v", i, err)
+		}
+		if i == 1 {
+			if res.Reused {
+				t.Fatalf("probe 1 should be a fresh connection (Reused=false)")
+			}
+		} else {
+			if !res.Reused || res.HandshakeMS != 0 {
+				t.Fatalf("probe %d should be reused with HandshakeMS=0, got reused=%v hs=%d", i, res.Reused, res.HandshakeMS)
+			}
 		}
 	}
 	if got := conns.Load(); got != 1 {
 		t.Fatalf("expected 1 TCP conn reused for %d probes, got %d", healthKeepAliveMaxUses, got)
 	}
 	// The (maxUses+1)-th probe must open a fresh TCP connection.
-	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+	resNext, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond)
+	if err != nil {
 		t.Fatalf("probe %d failed: %v", healthKeepAliveMaxUses+1, err)
+	}
+	if resNext.Reused {
+		t.Fatalf("probe %d should open a fresh connection (Reused=false)", healthKeepAliveMaxUses+1)
 	}
 	if got := conns.Load(); got != 2 {
 		t.Fatalf("expected 2 TCP conns after reaching max uses, got %d", got)

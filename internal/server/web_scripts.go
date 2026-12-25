@@ -1086,7 +1086,14 @@ function renderRNRuntime(rt) {
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i];
     const sp = t.speed_mbps ? Number(t.speed_mbps).toFixed(2) + ' MB/s' : '-';
-    rtRows += '<tr><td style="white-space:nowrap;">' + ipCopyHTML(t.ip) + '</td><td>' + escHTML(t.status || '-') + '</td><td>' + escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-') + '</td><td>' + escHTML(sp) + '</td><td>' + escHTML(t.colo || '-') + '</td></tr>';
+    let latHTML = escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-');
+    if (t.latency_ms && (t.handshake_ms || t.score_ms)) {
+      const extras = [];
+      if (t.handshake_ms) extras.push('握手 ' + t.handshake_ms + 'ms');
+      if (t.score_ms) extras.push('评分 ' + t.score_ms);
+      latHTML += ' <span class="small" style="color:var(--muted);white-space:nowrap;">(' + escHTML(extras.join(' · ')) + ')</span>';
+    }
+    rtRows += '<tr><td style="white-space:nowrap;">' + ipCopyHTML(t.ip) + '</td><td>' + escHTML(t.status || '-') + '</td><td>' + latHTML + '</td><td>' + escHTML(sp) + '</td><td>' + escHTML(t.colo || '-') + '</td></tr>';
   }
   tb.innerHTML = rtRows || '<tr><td colspan="5" class="small">暂无健康目标</td></tr>';
   if (rtWrap) rtWrap.scrollTop = prevRTScroll;

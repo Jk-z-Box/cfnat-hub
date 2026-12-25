@@ -444,3 +444,110 @@ func TestCheckAndPrunePoolFastRetryAndHardError(t *testing.T) {
 		t.Fatal("expected plain error to be treated as transient")
 	}
 }
+
+func TestCompositeScoreAndJitterPenalty(t *testing.T) {
+	// 1. Steady low-handshake IP beats lossy high-handshake IP despite slightly higher 1-RTT.
+	good := compositeScore(48, 184, 0)
+	lossy := compositeScore(46, 1953, 0)
+	if good >= 80 || lossy <= 1000 {
+		t.Fatalf("unexpected scores: good=%.2f lossy=%.2f", good, lossy)
+	}
+	if good >= lossy {
+		t.Fatalf("expected good (%.2f) < lossy (%.2f)", good, lossy)
+	}
+
+	// 2. TCP/ICMP mode (handshakeMS == 0) degrades cleanly to rtt + jitter.
+	if got := compositeScore(50, 0, 120); got != 170 {
+		t.Fatalf("expected 170, got %.2f", got)
+	}
+
+	// 3. sortResults ranks low-handshake above lossy high-handshake.
+	items := []scanner.Result{
+		{IP: netip.MustParseAddr("192.0.2.1"), LatencyMS: 46, HandshakeMS: 1953},
+		{IP: netip.MustParseAddr("192.0.2.2"), LatencyMS: 48, HandshakeMS: 184},
+	}
+	sortResults(items)
+	if items[0].IP.String() != "192.0.2.2" {
+		t.Fatalf("expected 192.0.2.2 ranked first, got %s", items[0].IP)
+	}
+
+	// 4. Fast retry adds +120ms jitter penalty and steady rounds decay by 0.75 while keeping HandshakeMS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var n atomic.Int64
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if n.Add(1) == 1 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})}
+	defer srv.Close()
+	go srv.Serve(ln)
+	_, pStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(pStr)
+
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.CheckURL = "http://example.com/"
+	cfg.ProbeMode = "http"
+	cfg.HealthProbeMode = "http"
+	cfg.MaxLatency = config.Duration(80 * time.Millisecond)
+	cfg.HealthLatencyMultiplier = 1.0
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	cfg.HealthConcurrencyEnabled = true
+	cfg.HealthConcurrency = 1
+	cfg.HealthFailures = 3
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.10.0", filepath.Join(dir, "config.json"))
+	defer a.scanner.CloseHealthPool()
+
+	ip := netip.MustParseAddr("127.0.0.1")
+	pool := []scanner.Result{
+		{IP: ip, LatencyMS: 10, HandshakeMS: 200},
+		{IP: ip, LatencyMS: 11, HandshakeMS: 200},
+		{IP: ip, LatencyMS: 12, HandshakeMS: 200},
+	}
+	a.mu.Lock()
+	a.pool = pool
+	a.ewmaHandshake[ip] = 200
+	a.state.Targets = targetStatesFromResults(pool, "healthy")
+	a.mu.Unlock()
+
+	// Round 1: req #1 fails latency -> saved by fast retry -> jitterPenalty applied (>0).
+	st1 := a.checkAndPrunePool(context.Background())
+	if !st1.allHealthy {
+		t.Fatalf("expected round 1 healthy via fast retry, got %+v", st1)
+	}
+	a.mu.Lock()
+	hs1 := a.state.Targets[0].HandshakeMS
+	sc1 := a.state.Targets[0].ScoreMS
+	a.mu.Unlock()
+	if hs1 != 200 || sc1 <= 0 {
+		t.Fatalf("expected preserved HandshakeMS=200 and ScoreMS>0, got hs=%d score=%d", hs1, sc1)
+	}
+	a.mu.Lock()
+	pen1 := a.jitterPenalty[ip]
+	a.mu.Unlock()
+	if pen1 < 120 {
+		t.Fatalf("expected jitterPenalty >= 120 after fast retry, got %.2f", pen1)
+	}
+	// Round 2: all probes steady (no retries) -> jitterPenalty decays by 0.75 per probe.
+	st2 := a.checkAndPrunePool(context.Background())
+	if !st2.allHealthy {
+		t.Fatalf("expected round 2 healthy, got %+v", st2)
+	}
+	a.mu.Lock()
+	pen2 := a.jitterPenalty[ip]
+	a.mu.Unlock()
+	if pen2 >= pen1 {
+		t.Fatalf("expected jitterPenalty to decay on steady round: pen1=%.2f pen2=%.2f", pen1, pen2)
+	}
+}

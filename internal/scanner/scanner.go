@@ -31,11 +31,13 @@ import (
 )
 
 type Result struct {
-	IP        netip.Addr `json:"ip"`
-	LatencyMS int64      `json:"latency_ms"`
-	SpeedMBps float64    `json:"speed_mbps,omitempty"`
-	Colo      string     `json:"colo,omitempty"`
-	CheckedAt time.Time  `json:"checked_at"`
+	IP          netip.Addr `json:"ip"`
+	LatencyMS   int64      `json:"latency_ms"`
+	HandshakeMS int64      `json:"handshake_ms,omitempty"`
+	Reused      bool       `json:"-"`
+	SpeedMBps   float64    `json:"speed_mbps,omitempty"`
+	Colo        string     `json:"colo,omitempty"`
+	CheckedAt   time.Time  `json:"checked_at"`
 }
 
 type rankedIP struct {
@@ -975,7 +977,7 @@ func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.
 			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
 		}
 	}
-	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
+	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), HandshakeMS: handshakeDur.Milliseconds(), Reused: false, Colo: colo, CheckedAt: time.Now().UTC()}, nil
 }
 
 func (s *Scanner) dialHealthConn(ctx context.Context, ip netip.Addr) (*healthConn, time.Duration, error) {
@@ -1134,7 +1136,11 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 	} else {
 		dropConn()
 	}
-	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
+	hsMS := int64(0)
+	if !reused {
+		hsMS = handshakeDur.Milliseconds()
+	}
+	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), HandshakeMS: hsMS, Reused: reused, Colo: colo, CheckedAt: time.Now().UTC()}, nil
 }
 
 func (s *Scanner) probeTCP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
