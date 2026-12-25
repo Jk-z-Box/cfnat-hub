@@ -6,7 +6,6 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
-	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 )
 
 func (a *App) ensureNodeIdentity() {
@@ -85,7 +84,7 @@ func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.Region
 	cfg.PostPoolSpeedTest.ForceTestList = newFT
 	cfg.PostPoolSpeedTest.ExemptList = newEX
 	a.cfg = cfg
-	a.scanner = scanner.New(cfg, a.logger)
+	a.replaceScannerLocked(cfg)
 	a.mu.Unlock()
 
 	if a.hubClient != nil {

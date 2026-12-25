@@ -3,12 +3,17 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -327,5 +332,115 @@ func TestHealthCircuitBreakerAndEWMASmoothing(t *testing.T) {
 	}
 	if a.cfg.HealthLatencyMultiplier != 2.0 {
 		t.Fatalf("expected 2.0, got %v", a.cfg.HealthLatencyMultiplier)
+	}
+}
+
+func TestCheckAndPrunePoolFastRetryAndHardError(t *testing.T) {
+	// 1. Transient first failure recovered on 300ms fast retry stays healthy.
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+	var reqCount atomic.Int64
+	srv1 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := reqCount.Add(1)
+		if n == 1 {
+			// Exceed 80ms latency limit on first attempt only (transient).
+			time.Sleep(150 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})}
+	defer srv1.Close()
+	go srv1.Serve(ln1)
+	_, port1Str, _ := net.SplitHostPort(ln1.Addr().String())
+	port1, _ := strconv.Atoi(port1Str)
+
+	// We need >= 3 targets so 1 failure is < 50% (passes anti-amplification guardrail).
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	var status2Req atomic.Int64
+	var req2 atomic.Int64
+	srv2 := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := req2.Add(1)
+		if n == 1 && status2Req.Load() == http.StatusForbidden {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		_, _ = io.WriteString(w, "ok")
+	})}
+	defer srv2.Close()
+	go srv2.Serve(ln2)
+	_, port2Str, _ := net.SplitHostPort(ln2.Addr().String())
+	port2, _ := strconv.Atoi(port2Str)
+
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	cfg.TargetPort = port1
+	cfg.TLS = false
+	cfg.CheckURL = "http://example.com/"
+	cfg.AvailabilityCheckEnabled = true
+	cfg.ExpectedStatus = http.StatusOK
+	cfg.ProbeMode = "http"
+	cfg.HealthProbeMode = "http"
+	cfg.MaxLatency = config.Duration(80 * time.Millisecond)
+	cfg.HealthLatencyMultiplier = 1.0
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	cfg.HealthConcurrencyEnabled = true
+	cfg.HealthConcurrency = 1 // sequential so request 1 is deterministic
+	cfg.HealthFailures = 3
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.9.0", filepath.Join(dir, "config.json"))
+	defer a.scanner.CloseHealthPool()
+
+	// Use 127.0.0.1 for all 3 pool entries (macOS loopback only enables 127.0.0.1 by default).
+	ip1 := netip.MustParseAddr("127.0.0.1")
+	pool := []scanner.Result{
+		{IP: ip1, LatencyMS: 10},
+		{IP: ip1, LatencyMS: 11},
+		{IP: ip1, LatencyMS: 12},
+	}
+	a.mu.Lock()
+	a.pool = pool
+	a.state.Targets = targetStatesFromResults(pool, "healthy")
+	a.mu.Unlock()
+
+	st := a.checkAndPrunePool(context.Background())
+	if !st.allHealthy || st.healthyCount != 3 || st.removed != 0 {
+		t.Fatalf("expected transient failure to recover on fast retry, got %+v", st)
+	}
+	if reqCount.Load() != 4 {
+		t.Fatalf("expected 3 initial probes + 1 fast retry = 4 requests, got %d", reqCount.Load())
+	}
+
+	// 2. Hard 403 error (1/3 failed -> passes 50% guardrail) must NOT trigger fast retry.
+	status2Req.Store(http.StatusForbidden)
+	cfg2 := cfg
+	cfg2.TargetPort = port2
+	a.mu.Lock()
+	a.replaceScannerLocked(cfg2)
+	a.cfg = cfg2
+	a.failures = make(map[netip.Addr]int)
+	a.pool = pool
+	a.state.Targets = targetStatesFromResults(pool, "healthy")
+	a.mu.Unlock()
+
+	req2.Store(0)
+	stHard := a.checkAndPrunePool(context.Background())
+	if stHard.allHealthy {
+		t.Fatal("expected 403 hard error to fail health check")
+	}
+	if got := req2.Load(); got != 3 {
+		t.Fatalf("expected no retry on 403 hard error (3 requests), got %d", got)
+	}
+	if isTransientHealthError(errors.New("plain error")) != true {
+		t.Fatal("expected plain error to be treated as transient")
 	}
 }

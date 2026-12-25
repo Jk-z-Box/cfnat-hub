@@ -13,7 +13,6 @@ import (
 	"github.com/Jk-z-Box/cfnat-hub/internal/cloudflare"
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
-	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 )
 
 const redactedSecretPlaceholder = "__REDACTED_KEEP__"
@@ -371,7 +370,7 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	next.PostPoolSpeedTest.ForceTestList = a.cfg.PostPoolSpeedTest.ForceTestList
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = next
-	a.scanner = scanner.New(next, a.logger)
+	a.replaceScannerLocked(next)
 	a.mu.Unlock()
 	a.broadcastState()
 	a.logger.Info("已应用管理端地区统一节点配置", "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
@@ -643,7 +642,7 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 	}
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = next
-	a.scanner = scanner.New(next, a.logger)
+	a.replaceScannerLocked(next)
 	a.mu.Unlock()
 	if a.hubClient != nil {
 		if selectedChanged {
@@ -721,7 +720,7 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	a.mu.Lock()
 	parsed.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = parsed
-	a.scanner = scanner.New(parsed, a.logger)
+	a.replaceScannerLocked(parsed)
 	a.dns = cloudflare.New(parsed.DNS)
 	a.mu.Unlock()
 

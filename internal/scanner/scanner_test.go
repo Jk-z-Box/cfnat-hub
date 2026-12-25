@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -283,5 +284,165 @@ func TestDownloadSpeed(t *testing.T) {
 	}
 	if speed <= 0 {
 		t.Fatalf("speed = %f", speed)
+	}
+}
+
+func TestProbeHealthHTTPKeepAliveReuseAndMaxUses(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var conns atomic.Int64
+	server := &http.Server{
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				conns.Add(1)
+			}
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "fl=test\ncolo=HKG\n")
+		}),
+	}
+	defer server.Close()
+	go server.Serve(listener)
+
+	_, portText, _ := net.SplitHostPort(listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.AvailabilityCheckEnabled = true
+	cfg.ExpectedStatus = http.StatusOK
+	cfg.CheckURL = "http://example.com/cdn-cgi/trace"
+	cfg.MaxLatency = config.Duration(500 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer s.CloseHealthPool()
+
+	ip := netip.MustParseAddr("127.0.0.1")
+	for i := 1; i <= healthKeepAliveMaxUses; i++ {
+		if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+			t.Fatalf("probe %d failed: %v", i, err)
+		}
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("expected 1 TCP conn reused for %d probes, got %d", healthKeepAliveMaxUses, got)
+	}
+	// The (maxUses+1)-th probe must open a fresh TCP connection.
+	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		t.Fatalf("probe %d failed: %v", healthKeepAliveMaxUses+1, err)
+	}
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("expected 2 TCP conns after reaching max uses, got %d", got)
+	}
+}
+
+func TestProbeHealthHTTPEOFRetryTransparent(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var accepted atomic.Int64
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			n := accepted.Add(1)
+			go func(c net.Conn, connNum int64) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				for reqNum := 1; ; reqNum++ {
+					_, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					if connNum == 1 && reqNum == 2 {
+						// Simulate peer dropping idle keep-alive connection before answering.
+						return
+					}
+					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+				}
+			}(conn, n)
+		}
+	}()
+
+	_, portText, _ := net.SplitHostPort(listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.AvailabilityCheckEnabled = true
+	cfg.ExpectedStatus = http.StatusOK
+	cfg.CheckURL = "http://example.com/"
+	cfg.MaxLatency = config.Duration(500 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer s.CloseHealthPool()
+
+	ip := netip.MustParseAddr("127.0.0.1")
+	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		t.Fatalf("first probe failed: %v", err)
+	}
+	// Second probe hits dropped idle conn on conn #1, must transparently retry on conn #2 and succeed.
+	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		t.Fatalf("second probe should transparently retry EOF, got %v", err)
+	}
+	if got := accepted.Load(); got != 2 {
+		t.Fatalf("expected 2 accepted connections, got %d", got)
+	}
+}
+
+func TestHealthPoolPruneAndClose(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	})}
+	defer server.Close()
+	go server.Serve(listener)
+
+	_, portText, _ := net.SplitHostPort(listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.CheckURL = "http://example.com/"
+	cfg.MaxLatency = config.Duration(500 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	ip := netip.MustParseAddr("127.0.0.1")
+	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	s.PruneHealthPool(map[netip.Addr]struct{}{})
+	s.healthMu.Lock()
+	remaining := len(s.healthConns)
+	s.healthMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pruned health pool to be empty, got %d", remaining)
+	}
+
+	if _, err := s.ProbeHealthWithModeAndMaxLatency(context.Background(), ip, "http", 500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	s.CloseHealthPool()
+	s.healthMu.Lock()
+	closed := s.healthClosed
+	afterClose := len(s.healthConns)
+	s.healthMu.Unlock()
+	if !closed || afterClose != 0 {
+		t.Fatalf("expected closed=true and empty pool, got closed=%v len=%d", closed, afterClose)
 	}
 }

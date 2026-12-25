@@ -22,7 +22,6 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
-	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 	"github.com/Jk-z-Box/cfnat-hub/internal/shodan"
 )
 
@@ -507,7 +506,7 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 	if cfg, err := config.Load(w.app.configPath); err == nil {
 		w.app.mu.Lock()
 		w.app.cfg = cfg
-		w.app.scanner = scanner.New(cfg, w.app.logger)
+		w.app.replaceScannerLocked(cfg)
 		w.app.mu.Unlock()
 		if w.app.hubClient != nil {
 			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {
@@ -641,7 +640,7 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 	if cfg, err := config.Load(w.app.configPath); err == nil {
 		w.app.mu.Lock()
 		w.app.cfg = cfg
-		w.app.scanner = scanner.New(cfg, w.app.logger)
+		w.app.replaceScannerLocked(cfg)
 		w.app.mu.Unlock()
 		if w.app.hubClient != nil {
 			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {

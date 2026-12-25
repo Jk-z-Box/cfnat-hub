@@ -43,10 +43,26 @@ type rankedIP struct {
 	Latency time.Duration
 }
 
+const (
+	healthKeepAliveMaxUses      = 5
+	healthKeepAliveMaxAge       = 60 * time.Second
+	healthKeepAliveMaxBodyBytes = 64 << 10
+)
+
+type healthConn struct {
+	conn      net.Conn
+	reader    *bufio.Reader
+	createdAt time.Time
+	uses      int
+}
+
 type Scanner struct {
-	cfg    config.Config
-	logger *slog.Logger
-	client *http.Client
+	cfg          config.Config
+	logger       *slog.Logger
+	client       *http.Client
+	healthMu     sync.Mutex
+	healthConns  map[netip.Addr]*healthConn
+	healthClosed bool
 }
 
 type ProgressFunc func([]Result)
@@ -61,7 +77,92 @@ func (e *ProbeError) Unwrap() error           { return e.Err }
 func probeError(kind string, err error) error { return &ProbeError{Kind: kind, Err: err} }
 
 func New(cfg config.Config, logger *slog.Logger) *Scanner {
-	return &Scanner{cfg: cfg, logger: logger, client: &http.Client{Timeout: 20 * time.Second}}
+	return &Scanner{
+		cfg:         cfg,
+		logger:      logger,
+		client:      &http.Client{Timeout: 20 * time.Second},
+		healthConns: make(map[netip.Addr]*healthConn),
+	}
+}
+
+// CloseHealthPool closes all idle keep-alive health-probe connections and prevents new ones from being pooled.
+func (s *Scanner) CloseHealthPool() {
+	s.healthMu.Lock()
+	s.healthClosed = true
+	conns := s.healthConns
+	s.healthConns = nil
+	s.healthMu.Unlock()
+	for _, hc := range conns {
+		if hc != nil && hc.conn != nil {
+			_ = hc.conn.Close()
+		}
+	}
+}
+
+// PruneHealthPool closes idle keep-alive health-probe connections not in keep or older than healthKeepAliveMaxAge.
+func (s *Scanner) PruneHealthPool(keep map[netip.Addr]struct{}) {
+	now := time.Now()
+	var toClose []*healthConn
+	s.healthMu.Lock()
+	for ip, hc := range s.healthConns {
+		_, ok := keep[ip]
+		if !ok || hc == nil || now.Sub(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= healthKeepAliveMaxUses {
+			toClose = append(toClose, hc)
+			delete(s.healthConns, ip)
+		}
+	}
+	s.healthMu.Unlock()
+	for _, hc := range toClose {
+		if hc != nil && hc.conn != nil {
+			_ = hc.conn.Close()
+		}
+	}
+}
+
+func (s *Scanner) checkoutHealthConn(ip netip.Addr) *healthConn {
+	s.healthMu.Lock()
+	hc, ok := s.healthConns[ip]
+	if ok {
+		delete(s.healthConns, ip)
+	}
+	closed := s.healthClosed
+	s.healthMu.Unlock()
+	if !ok || hc == nil {
+		return nil
+	}
+	if closed || time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= healthKeepAliveMaxUses {
+		_ = hc.conn.Close()
+		return nil
+	}
+	return hc
+}
+
+func (s *Scanner) returnHealthConn(ip netip.Addr, hc *healthConn) {
+	if hc == nil || hc.conn == nil {
+		return
+	}
+	if time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= healthKeepAliveMaxUses {
+		_ = hc.conn.Close()
+		return
+	}
+	var replaced *healthConn
+	s.healthMu.Lock()
+	if s.healthClosed {
+		s.healthMu.Unlock()
+		_ = hc.conn.Close()
+		return
+	}
+	if s.healthConns == nil {
+		s.healthConns = make(map[netip.Addr]*healthConn)
+	}
+	if old, ok := s.healthConns[ip]; ok {
+		replaced = old
+	}
+	s.healthConns[ip] = hc
+	s.healthMu.Unlock()
+	if replaced != nil && replaced.conn != nil {
+		_ = replaced.conn.Close()
+	}
 }
 
 func (s *Scanner) Scan(ctx context.Context) ([]Result, error) {
@@ -821,6 +922,29 @@ func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) error {
 	return nil
 }
 
+// ProbeHealthWithModeAndMaxLatency probes an in-pool IP for periodic health monitoring.
+// For HTTP mode, it uses a bounded keep-alive connection pool (max 5 uses / 60s age)
+// with transparent single retry on stale-connection failures. TCP/ICMP delegate directly.
+func (s *Scanner) ProbeHealthWithModeAndMaxLatency(ctx context.Context, ip netip.Addr, mode string, maxLatency time.Duration) (Result, error) {
+	if maxLatency <= 0 {
+		maxLatency = s.cfg.MaxLatency.Value()
+	}
+	switch mode {
+	case "tcp", "icmp":
+		return s.ProbeWithModeAndMaxLatency(ctx, ip, mode, maxLatency)
+	default:
+		return s.probeHTTPKeepAlive(ctx, ip, maxLatency)
+	}
+}
+
+func (s *Scanner) httpHandshakeLimit(maxLatency time.Duration) time.Duration {
+	handshakeLimit := max(maxLatency*8, 2500*time.Millisecond)
+	if dt := s.cfg.DialTimeout.Value(); dt > 0 && handshakeLimit > dt {
+		handshakeLimit = dt
+	}
+	return handshakeLimit
+}
+
 func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
 	needBody := len(s.cfg.Colos) > 0 && u.Path == "/cdn-cgi/trace"
@@ -831,10 +955,7 @@ func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.
 	if s.cfg.AvailabilityCheckEnabled && status != s.cfg.ExpectedStatus {
 		return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
 	}
-	handshakeLimit := max(maxLatency*4, 1500*time.Millisecond)
-	if dt := s.cfg.DialTimeout.Value(); dt > 0 && handshakeLimit > dt {
-		handshakeLimit = dt
-	}
+	handshakeLimit := s.httpHandshakeLimit(maxLatency)
 	if handshakeDur > handshakeLimit {
 		return Result{}, probeError("handshake_latency", fmt.Errorf("握手耗时 %s 超过上限 %s", handshakeDur, handshakeLimit))
 	}
@@ -853,6 +974,165 @@ func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.
 		if !contains(s.cfg.Colos, strings.ToUpper(colo)) {
 			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
 		}
+	}
+	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
+}
+
+func (s *Scanner) dialHealthConn(ctx context.Context, ip netip.Addr) (*healthConn, time.Duration, error) {
+	u, _ := url.Parse(s.cfg.CheckURL)
+	host := u.Hostname()
+	serverName := s.cfg.TLSServerName
+	if serverName == "" {
+		serverName = host
+	}
+	dialer := &net.Dialer{Timeout: s.cfg.DialTimeout.Value()}
+	address := net.JoinHostPort(ip.String(), fmt.Sprint(s.cfg.TargetPort))
+	hsStart := time.Now()
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		kind := "connect"
+		if errors.Is(err, context.Canceled) {
+			kind = "canceled"
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			kind = "timeout"
+		}
+		return nil, 0, probeError(kind, err)
+	}
+	if dt := s.cfg.DialTimeout.Value(); dt > 0 {
+		_ = conn.SetDeadline(time.Now().Add(dt))
+	}
+	if s.cfg.TLS {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: s.cfg.InsecureSkipVerify}) // #nosec G402: explicit opt-in configuration
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, time.Since(hsStart), probeError("tls", err)
+		}
+		conn = tlsConn
+	}
+	return &healthConn{
+		conn:      conn,
+		reader:    bufio.NewReader(conn),
+		createdAt: time.Now(),
+	}, time.Since(hsStart), nil
+}
+
+func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
+	u, _ := url.Parse(s.cfg.CheckURL)
+	path := u.RequestURI()
+	if path == "" {
+		path = "/"
+	}
+	needBody := len(s.cfg.Colos) > 0 && u.Path == "/cdn-cgi/trace"
+	reqBytes := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", path, u.Host)
+
+	var (
+		hc           *healthConn
+		reused       bool
+		handshakeDur time.Duration
+		status       int
+		body         string
+		ttfb         time.Duration
+		reusable     bool
+	)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 0 {
+			hc = s.checkoutHealthConn(ip)
+			reused = hc != nil
+		} else {
+			hc = nil
+			reused = false
+		}
+		if hc == nil {
+			var err error
+			hc, handshakeDur, err = s.dialHealthConn(ctx, ip)
+			if err != nil {
+				return Result{}, err
+			}
+		} else if dt := s.cfg.DialTimeout.Value(); dt > 0 {
+			_ = hc.conn.SetDeadline(time.Now().Add(dt))
+		}
+
+		hc.uses++
+		reqStart := time.Now()
+		if _, err := io.WriteString(hc.conn, reqBytes); err != nil {
+			_ = hc.conn.Close()
+			if reused && ctx.Err() == nil && attempt == 0 {
+				continue
+			}
+			return Result{}, probeError("http", err)
+		}
+		resp, err := http.ReadResponse(hc.reader, &http.Request{Method: http.MethodGet})
+		ttfb = time.Since(reqStart)
+		if err != nil {
+			_ = hc.conn.Close()
+			if reused && ctx.Err() == nil && attempt == 0 {
+				continue
+			}
+			return Result{}, probeError("http", err)
+		}
+
+		// Always drain response body (bounded to 64KiB) before considering connection reuse.
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, healthKeepAliveMaxBodyBytes+1))
+		closeErr := resp.Body.Close()
+		drainedFully := readErr == nil && closeErr == nil && len(data) <= healthKeepAliveMaxBodyBytes
+		if needBody {
+			if len(data) > 32<<10 {
+				body = string(data[:32<<10])
+			} else {
+				body = string(data)
+			}
+		}
+		status = resp.StatusCode
+		reusable = !resp.Close && resp.ProtoAtLeast(1, 1) && drainedFully && ctx.Err() == nil
+		break
+	}
+
+	if reusable {
+		_ = hc.conn.SetDeadline(time.Time{})
+	}
+	dropConn := func() {
+		if hc != nil && hc.conn != nil {
+			_ = hc.conn.Close()
+			hc = nil
+		}
+	}
+
+	if s.cfg.AvailabilityCheckEnabled && status != s.cfg.ExpectedStatus {
+		dropConn()
+		return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+	}
+	if !reused {
+		handshakeLimit := s.httpHandshakeLimit(maxLatency)
+		if handshakeDur > handshakeLimit {
+			dropConn()
+			return Result{}, probeError("handshake_latency", fmt.Errorf("握手耗时 %s 超过上限 %s", handshakeDur, handshakeLimit))
+		}
+	}
+	if ttfb > maxLatency {
+		dropConn()
+		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", ttfb, maxLatency))
+	}
+	colo := ""
+	if len(s.cfg.Colos) > 0 {
+		if !needBody {
+			var err error
+			_, body, err = s.request(ctx, ip, "/cdn-cgi/trace", true)
+			if err != nil {
+				dropConn()
+				return Result{}, probeError("trace", fmt.Errorf("读取 colo: %w", err))
+			}
+		}
+		colo = traceValue(body, "colo")
+		if !contains(s.cfg.Colos, strings.ToUpper(colo)) {
+			dropConn()
+			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
+		}
+	}
+	if reusable && hc != nil {
+		s.returnHealthConn(ip, hc)
+	} else {
+		dropConn()
 	}
 	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), Colo: colo, CheckedAt: time.Now().UTC()}, nil
 }

@@ -1063,7 +1063,7 @@ func (a *App) clearManagedIPLists(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	a.cfg = cfg
-	a.scanner = scanner.New(cfg, a.logger)
+	a.replaceScannerLocked(cfg)
 	a.pinnedEligible = make(map[netip.Addr]scanner.Result)
 	a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
 	a.mu.Unlock()
@@ -1279,7 +1279,7 @@ func (a *App) addPostPoolSpeedExemptIPs(ips []netip.Addr) bool {
 	if cfg, err := config.Load(a.configPath); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
-		a.scanner = scanner.New(cfg, a.logger)
+		a.replaceScannerLocked(cfg)
 		a.mu.Unlock()
 	}
 	for _, ip := range added {
@@ -1521,7 +1521,7 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 		} else if cfg, err := config.Load(a.configPath); err == nil {
 			a.mu.Lock()
 			a.cfg = cfg
-			a.scanner = scanner.New(cfg, a.logger)
+			a.replaceScannerLocked(cfg)
 			a.mu.Unlock()
 			a.logger.Warn("入池后测速低速 IP 已实时加入黑名单", "ip", ip.String())
 			if a.hubClient != nil {
@@ -1539,7 +1539,7 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 		} else if cfg, err := config.Load(a.configPath); err == nil {
 			a.mu.Lock()
 			a.cfg = cfg
-			a.scanner = scanner.New(cfg, a.logger)
+			a.replaceScannerLocked(cfg)
 			a.mu.Unlock()
 			a.logger.Warn("入池不免测速 IP 不达标，已迁移到黑名单", "ip", ip.String())
 		}
@@ -1761,8 +1761,33 @@ type healthStatus struct {
 	reordered    bool
 }
 
+func (a *App) replaceScannerLocked(cfg config.Config) {
+	if a.scanner != nil {
+		a.scanner.CloseHealthPool()
+	}
+	a.scanner = scanner.New(cfg, a.logger)
+}
+
+func isTransientHealthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var pe *scanner.ProbeError
+	if errors.As(err, &pe) {
+		switch pe.Kind {
+		case "availability_status", "status", "colo", "canceled":
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	a.mu.Lock()
+	sc := a.scanner
 	pool := append([]scanner.Result(nil), a.pool...)
 	healthProbeMode := a.cfg.HealthProbeMode
 	mult := a.cfg.HealthLatencyMultiplier
@@ -1771,7 +1796,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	}
 	healthMaxLat := time.Duration(float64(a.cfg.MaxLatency.Value()) * mult)
 	a.mu.Unlock()
-	if len(pool) == 0 {
+	if len(pool) == 0 || sc == nil {
 		return healthStatus{allHealthy: false, healthyCount: 0}
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, a.cfg.DialTimeout.Value()*time.Duration(len(pool)+1))
@@ -1793,7 +1818,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		go func() {
 			defer wg.Done()
 			for result := range jobs {
-				checked, err := a.scanner.ProbeWithModeAndMaxLatency(checkCtx, result.IP, healthProbeMode, healthMaxLat)
+				checked, err := sc.ProbeHealthWithModeAndMaxLatency(checkCtx, result.IP, healthProbeMode, healthMaxLat)
 				probeResults <- probeItem{base: result, checked: checked, err: err}
 			}
 		}()
@@ -1819,6 +1844,59 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		items = append(items, item)
 		if item.err != nil {
 			failedCount++
+		}
+	}
+
+	// Fast confirmation retry (300ms delay, fresh connection) for isolated transient failures.
+	// Guardrail: skip retries when >= 50% of the pool already failed to avoid amplifying jitter.
+	if failedCount > 0 && failedCount*2 < len(pool) {
+		var retryIdxs []int
+		for i := range items {
+			if items[i].err != nil && isTransientHealthError(items[i].err) {
+				retryIdxs = append(retryIdxs, i)
+			}
+		}
+		if len(retryIdxs) > 0 {
+			timer := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-checkCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+				retryWorkers := min(4, min(workers, len(retryIdxs)))
+				retryJobs := make(chan int, len(retryIdxs))
+				for _, idx := range retryIdxs {
+					retryJobs <- idx
+				}
+				close(retryJobs)
+				type retryResult struct {
+					idx     int
+					checked scanner.Result
+					err     error
+				}
+				retryOut := make(chan retryResult, len(retryIdxs))
+				var rwg sync.WaitGroup
+				for i := 0; i < retryWorkers; i++ {
+					rwg.Add(1)
+					go func() {
+						defer rwg.Done()
+						for idx := range retryJobs {
+							checked, err := sc.ProbeWithModeAndMaxLatency(checkCtx, items[idx].base.IP, healthProbeMode, healthMaxLat)
+							retryOut <- retryResult{idx: idx, checked: checked, err: err}
+						}
+					}()
+				}
+				rwg.Wait()
+				close(retryOut)
+				for rr := range retryOut {
+					if rr.err == nil {
+						items[rr.idx].checked = rr.checked
+						items[rr.idx].err = nil
+						failedCount--
+					} else {
+						items[rr.idx].err = rr.err
+					}
+				}
+			}
 		}
 	}
 
@@ -1982,7 +2060,12 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	dnsImmediate := syncedIPRemoved(oldSyncedIPs, removed)
 	pool = append([]scanner.Result(nil), a.pool...)
 	healthyCount = len(a.pool)
+	keepSet := make(map[netip.Addr]struct{}, len(pool))
+	for _, r := range pool {
+		keepSet[r.IP] = struct{}{}
+	}
 	a.mu.Unlock()
+	sc.PruneHealthPool(keepSet)
 
 	if len(removed) > 0 || reordered || len(evictedPinned) > 0 {
 		a.proxy.Update(pool)
@@ -2142,7 +2225,7 @@ func (a *App) persistPostPoolExemptList() {
 	if cfg, err := config.Load(a.configPath); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
-		a.scanner = scanner.New(cfg, a.logger)
+		a.replaceScannerLocked(cfg)
 		a.mu.Unlock()
 	}
 }
