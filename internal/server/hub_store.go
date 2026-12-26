@@ -1400,6 +1400,15 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	if p.HealthLatencyMultiplier != nil && (*p.HealthLatencyMultiplier < 1.0 || *p.HealthLatencyMultiplier > 3.0) {
 		return errors.New("健康延迟宽出倍率必须在 1.0–3.0 之间。")
 	}
+	if p.ProxyHedgeDelayMS != nil && *p.ProxyHedgeDelayMS != 0 && (*p.ProxyHedgeDelayMS < 50 || *p.ProxyHedgeDelayMS > 1000) {
+		return errors.New("抢跑触发延迟必须为 0（自适应）或在 50–1000 ms 之间。")
+	}
+	if p.ProxyHedgeWidth != nil && (*p.ProxyHedgeWidth < 2 || *p.ProxyHedgeWidth > 4) {
+		return errors.New("最大抢跑并发路数必须在 2–4 之间。")
+	}
+	if p.ProxyJitterPenaltyWeight != nil && (*p.ProxyJitterPenaltyWeight < 0 || *p.ProxyJitterPenaltyWeight > 3.0) {
+		return errors.New("抖动评分惩罚权重必须在 0.0–3.0 之间。")
+	}
 	return nil
 }
 

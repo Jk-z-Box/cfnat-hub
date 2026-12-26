@@ -460,3 +460,56 @@ func TestHealthPoolPruneAndClose(t *testing.T) {
 		t.Fatalf("expected closed=true and empty pool, got closed=%v len=%d", closed, afterClose)
 	}
 }
+
+func TestProbeHealthCustomMaxUsesRotation(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	var conns atomic.Int64
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				conns.Add(1)
+			}
+		},
+	}
+	defer server.Close()
+	go server.Serve(listener)
+
+	_, portText, _ := net.SplitHostPort(listener.Addr().String())
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.TLS = false
+	cfg.AvailabilityCheckEnabled = true
+	cfg.ExpectedStatus = http.StatusOK
+	cfg.CheckURL = "http://example.com/"
+	cfg.MaxLatency = config.Duration(500 * time.Millisecond)
+	cfg.DialTimeout = config.Duration(2 * time.Second)
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer s.CloseHealthPool()
+
+	ip := netip.MustParseAddr("127.0.0.1")
+	r1, err := s.ProbeHealthWithModeAndMaxLatencyAndMaxUses(context.Background(), ip, "http", 500*time.Millisecond, 2)
+	if err != nil || r1.Reused {
+		t.Fatalf("probe 1 expected fresh, got reused=%v err=%v", r1.Reused, err)
+	}
+	r2, err := s.ProbeHealthWithModeAndMaxLatencyAndMaxUses(context.Background(), ip, "http", 500*time.Millisecond, 2)
+	if err != nil || !r2.Reused {
+		t.Fatalf("probe 2 expected reused, got reused=%v err=%v", r2.Reused, err)
+	}
+	r3, err := s.ProbeHealthWithModeAndMaxLatencyAndMaxUses(context.Background(), ip, "http", 500*time.Millisecond, 2)
+	if err != nil || r3.Reused {
+		t.Fatalf("probe 3 expected fresh after maxUses=2, got reused=%v err=%v", r3.Reused, err)
+	}
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("expected 2 connections with maxUses=2 across 3 probes, got %d", got)
+	}
+}

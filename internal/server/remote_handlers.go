@@ -238,6 +238,20 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	p.ProxyHedgeEnabled = parseBoolPtr("m_proxy_hedge_enabled", "proxy_hedge_enabled")
+	if p.ProxyHedgeDelayMS, err = parseIntPtr("m_proxy_hedge_delay_ms", "proxy_hedge_delay_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ProxyHedgeWidth, err = parseIntPtr("m_proxy_hedge_width", "proxy_hedge_width"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ProxyJitterPenaltyWeight, err = parseFloatPtr("m_proxy_jitter_penalty_weight", "proxy_jitter_penalty_weight"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
 	saved, err := s.hub.store.setRegionPolicy(regionKey, p, clearToken)
 	if err != nil {
 		s.flashTabRedirect(w, r, "保存地区统一配置失败："+err.Error(), "lists", regionKey)

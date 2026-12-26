@@ -19,6 +19,7 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/proxy"
 	"github.com/Jk-z-Box/cfnat-hub/internal/scanner"
 )
 
@@ -127,8 +128,8 @@ func TestRemoteConfigV2AndRawConfigFileGuardrails(t *testing.T) {
 	if err := json.Unmarshal(getResp.Data, &view); err != nil {
 		t.Fatal(err)
 	}
-	if view.SchemaVersion != 3 {
-		t.Fatalf("expected schema_version 3, got %d", view.SchemaVersion)
+	if view.SchemaVersion != 4 {
+		t.Fatalf("expected schema_version 4, got %d", view.SchemaVersion)
 	}
 
 	// 2. set_config updates v2 fields cleanly.
@@ -549,5 +550,69 @@ func TestCompositeScoreAndJitterPenalty(t *testing.T) {
 	a.mu.Unlock()
 	if pen2 >= pen1 {
 		t.Fatalf("expected jitterPenalty to decay on steady round: pen1=%.2f pen2=%.2f", pen1, pen2)
+	}
+}
+
+func TestJitterVarianceAndDialPenaltyFeedback(t *testing.T) {
+	// 1. Verify compositeScoreDetailed weighs ewmaJitter with configured weight.
+	stable := compositeScoreDetailed(45, 100, 3, 1.5, 0)
+	jittery := compositeScoreDetailed(45, 100, 35, 1.5, 0)
+	if jittery-stable < 45 {
+		t.Fatalf("expected jittery score to be >= 45 higher than stable: stable=%.2f jittery=%.2f", stable, jittery)
+	}
+	// Weight 0 disables jitter penalty completely.
+	zeroW := compositeScoreDetailed(45, 100, 35, 0, 0)
+	if zeroW != compositeScoreDetailed(45, 100, 0, 0, 0) {
+		t.Fatalf("expected weight=0 to ignore ewmaJitter, got %.2f", zeroW)
+	}
+
+	// 2. Verify hedge_lost rate-limiting (once per 2s) and dial_failed penalty accumulation.
+	dir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.11.0", filepath.Join(dir, "config.json"))
+	ip := netip.MustParseAddr("198.51.100.10")
+
+	a.onProxyDialEvent(proxy.DialEvent{IP: ip, Kind: "hedge_lost", DurationMS: 130})
+	a.onProxyDialEvent(proxy.DialEvent{IP: ip, Kind: "hedge_lost", DurationMS: 135})
+	a.mu.Lock()
+	p1 := a.dialPenalty[ip]
+	a.mu.Unlock()
+	if p1 != 40.0 {
+		t.Fatalf("expected rate-limited single +40 hedge_lost penalty, got %.2f", p1)
+	}
+	a.onProxyDialEvent(proxy.DialEvent{IP: ip, Kind: "dial_failed", DurationMS: 200})
+	a.mu.Lock()
+	p2 := a.dialPenalty[ip]
+	a.mu.Unlock()
+	if p2 != 160.0 {
+		t.Fatalf("expected +120 dial_failed penalty (total 160), got %.2f", p2)
+	}
+
+	// 3. Verify RemoteConfigView SchemaVersion=4 and proxy config patch hot-update.
+	view := buildRemoteConfigView(a.cfg)
+	if view.SchemaVersion != 4 || !view.ProxyHedgeEnabled || view.ProxyHedgeWidth != 3 || view.ProxyJitterPenaltyWeight != 1.5 {
+		t.Fatalf("unexpected v4 RemoteConfigView: %+v", view)
+	}
+	en := false
+	delay := 200
+	width := 4
+	jw := 2.0
+	if err := a.applyRemoteConfigPatch(context.Background(), RemoteConfigPatch{
+		ProxyHedgeEnabled:        &en,
+		ProxyHedgeDelayMS:        &delay,
+		ProxyHedgeWidth:          &width,
+		ProxyJitterPenaltyWeight: &jw,
+	}); err != nil {
+		t.Fatalf("applyRemoteConfigPatch failed: %v", err)
+	}
+	if a.cfg.Proxy.HedgeEnabled || a.cfg.Proxy.HedgeDelayMS != 200 || a.cfg.Proxy.HedgeWidth != 4 || a.cfg.Proxy.JitterPenaltyWeight != 2.0 {
+		t.Fatalf("unexpected updated proxy config: %+v", a.cfg.Proxy)
+	}
+	snap := a.buildRuntimeSnapshot(context.Background(), false)
+	if _, ok := snap["proxy_stats"]; !ok {
+		t.Fatalf("expected proxy_stats in runtime snapshot")
 	}
 }

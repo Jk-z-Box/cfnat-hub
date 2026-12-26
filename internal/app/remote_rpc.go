@@ -90,6 +90,11 @@ type RemoteConfigView struct {
 	BlacklistRetestConcurrency   int  `json:"blacklist_retest_concurrency"`
 	BlacklistRetestTimeoutSecs   int  `json:"blacklist_retest_timeout_secs"`
 
+	ProxyHedgeEnabled        bool    `json:"proxy_hedge_enabled"`
+	ProxyHedgeDelayMS        int     `json:"proxy_hedge_delay_ms"`
+	ProxyHedgeWidth          int     `json:"proxy_hedge_width"`
+	ProxyJitterPenaltyWeight float64 `json:"proxy_jitter_penalty_weight"`
+
 	BlacklistCount int      `json:"blacklist_count"`
 	ForceTestCount int      `json:"force_test_count"`
 	ExemptCount    int      `json:"exempt_count"`
@@ -169,6 +174,11 @@ type RemoteConfigPatch struct {
 	BlacklistRetestConcurrency   *int  `json:"blacklist_retest_concurrency,omitempty"`
 	BlacklistRetestTimeoutSecs   *int  `json:"blacklist_retest_timeout_secs,omitempty"`
 
+	ProxyHedgeEnabled        *bool    `json:"proxy_hedge_enabled,omitempty"`
+	ProxyHedgeDelayMS        *int     `json:"proxy_hedge_delay_ms,omitempty"`
+	ProxyHedgeWidth          *int     `json:"proxy_hedge_width,omitempty"`
+	ProxyJitterPenaltyWeight *float64 `json:"proxy_jitter_penalty_weight,omitempty"`
+
 	IPBlacklist   *[]string `json:"ip_blacklist,omitempty"`
 	ForceTestList *[]string `json:"force_test_list,omitempty"`
 	ExemptList    *[]string `json:"exempt_list,omitempty"`
@@ -178,7 +188,7 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 	regionSet := cfg.NodeHub.Region.IsSet()
 	syncLists := cfg.NodeHub.SyncLists
 	view := RemoteConfigView{
-		SchemaVersion:    3,
+		SchemaVersion:    4,
 		Listen:           cfg.Listen,
 		TargetPort:       cfg.TargetPort,
 		IPSources:        append([]string(nil), cfg.IPSources...),
@@ -246,6 +256,11 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		BlacklistRetestIntervalHours: int(cfg.BlacklistSpeedTest.Interval.Value() / time.Hour),
 		BlacklistRetestConcurrency:   cfg.BlacklistSpeedTest.Concurrency,
 		BlacklistRetestTimeoutSecs:   int(cfg.BlacklistSpeedTest.Timeout.Value() / time.Second),
+
+		ProxyHedgeEnabled:        cfg.Proxy.HedgeEnabled,
+		ProxyHedgeDelayMS:        cfg.Proxy.HedgeDelayMS,
+		ProxyHedgeWidth:          cfg.Proxy.HedgeWidth,
+		ProxyJitterPenaltyWeight: cfg.Proxy.JitterPenaltyWeight,
 
 		BlacklistCount: len(cfg.IPBlacklist),
 		ForceTestCount: len(cfg.PostPoolSpeedTest.ForceTestList),
@@ -353,6 +368,18 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	if p.BlacklistRetestIntervalHours != nil {
 		next.BlacklistSpeedTest.Interval = config.Duration(time.Duration(*p.BlacklistRetestIntervalHours) * time.Hour)
 	}
+	if p.ProxyHedgeEnabled != nil {
+		next.Proxy.HedgeEnabled = *p.ProxyHedgeEnabled
+	}
+	if p.ProxyHedgeDelayMS != nil {
+		next.Proxy.HedgeDelayMS = *p.ProxyHedgeDelayMS
+	}
+	if p.ProxyHedgeWidth != nil {
+		next.Proxy.HedgeWidth = *p.ProxyHedgeWidth
+	}
+	if p.ProxyJitterPenaltyWeight != nil {
+		next.Proxy.JitterPenaltyWeight = *p.ProxyJitterPenaltyWeight
+	}
 	a.mu.Unlock()
 
 	if err := next.Validate(); err != nil {
@@ -371,6 +398,9 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = next
 	a.replaceScannerLocked(next)
+	if a.proxy != nil {
+		a.proxy.UpdateOptions(proxyOptionsFromConfig(next))
+	}
 	a.mu.Unlock()
 	a.broadcastState()
 	a.logger.Info("已应用管理端地区统一节点配置", "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
@@ -588,6 +618,18 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 	if patch.BlacklistRetestTimeoutSecs != nil {
 		next.BlacklistSpeedTest.Timeout = config.Duration(time.Duration(*patch.BlacklistRetestTimeoutSecs) * time.Second)
 	}
+	if patch.ProxyHedgeEnabled != nil {
+		next.Proxy.HedgeEnabled = *patch.ProxyHedgeEnabled
+	}
+	if patch.ProxyHedgeDelayMS != nil {
+		next.Proxy.HedgeDelayMS = *patch.ProxyHedgeDelayMS
+	}
+	if patch.ProxyHedgeWidth != nil {
+		next.Proxy.HedgeWidth = *patch.ProxyHedgeWidth
+	}
+	if patch.ProxyJitterPenaltyWeight != nil {
+		next.Proxy.JitterPenaltyWeight = *patch.ProxyJitterPenaltyWeight
+	}
 
 	// Only edit 3-lists directly on standalone nodes (not synced with a region group).
 	listsEdited := false
@@ -643,6 +685,9 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = next
 	a.replaceScannerLocked(next)
+	if a.proxy != nil {
+		a.proxy.UpdateOptions(proxyOptionsFromConfig(next))
+	}
 	a.mu.Unlock()
 	if a.hubClient != nil {
 		if selectedChanged {
@@ -721,6 +766,9 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	parsed.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
 	a.cfg = parsed
 	a.replaceScannerLocked(parsed)
+	if a.proxy != nil {
+		a.proxy.UpdateOptions(proxyOptionsFromConfig(parsed))
+	}
 	a.dns = cloudflare.New(parsed.DNS)
 	a.mu.Unlock()
 
@@ -890,25 +938,27 @@ func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[st
 	paused := a.scanPaused
 	a.mu.Unlock()
 	proxyEnabled := true
-	if a.proxy != nil {
-		proxyEnabled = a.proxy.Enabled()
-	}
 	snap := map[string]any{
-		"status":          st.Status,
-		"primary_ip":      st.PrimaryIP,
-		"listen":          st.Listen,
-		"max_latency":     st.MaxLatency,
-		"scan_paused":     paused,
-		"proxy_enabled":   proxyEnabled,
-		"targets_total":   len(targets),
-		"targets":         targets,
-		"recovery_count":  len(recovery),
-		"recovery":        recovery,
-		"scan":            st.Scan,
-		"post_pool_speed": st.PostPoolSpeed,
-		"pinned_pool":     st.PinnedPool,
-		"dns":             st.DNS,
-		"updated_at":      st.UpdatedAt,
+		"status":              st.Status,
+		"primary_ip":          st.PrimaryIP,
+		"listen":              st.Listen,
+		"max_latency":         st.MaxLatency,
+		"scan_paused":         paused,
+		"proxy_enabled":       proxyEnabled,
+		"proxy_hedge_enabled": a.cfg.Proxy.HedgeEnabled,
+		"targets_total":       len(targets),
+		"targets":             targets,
+		"recovery_count":      len(recovery),
+		"recovery":            recovery,
+		"scan":                st.Scan,
+		"post_pool_speed":     st.PostPoolSpeed,
+		"pinned_pool":         st.PinnedPool,
+		"dns":                 st.DNS,
+		"updated_at":          st.UpdatedAt,
+	}
+	if a.proxy != nil {
+		snap["proxy_enabled"] = a.proxy.Enabled()
+		snap["proxy_stats"] = a.proxy.Stats()
 	}
 	if includeLogs {
 		snap["logs"] = readRecentNodeLogs(ctx, 100)

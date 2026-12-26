@@ -431,7 +431,7 @@ func TestMigrateBlacklistSpeedIntervalToHours(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ConfigVersion != 29 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
+	if got.ConfigVersion != 30 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
 		t.Fatalf("version=%d blacklist interval=%s", got.ConfigVersion, got.BlacklistSpeedTest.Interval.Value())
 	}
 }
@@ -610,8 +610,8 @@ func TestMigrateV26ToV27NodeHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after migration failed: %v", err)
 	}
-	if cfg.ConfigVersion != 29 {
-		t.Fatalf("expected config_version 29, got %d", cfg.ConfigVersion)
+	if cfg.ConfigVersion != 30 {
+		t.Fatalf("expected config_version 30, got %d", cfg.ConfigVersion)
 	}
 	if cfg.Update.Repository != "Jk-z-Box/cfnat-hub" {
 		t.Fatalf("expected repository migrated to Jk-z-Box/cfnat-hub, got %q", cfg.Update.Repository)
@@ -800,5 +800,71 @@ func TestWriteFallbackInReadOnlyDir(t *testing.T) {
 	}
 	if final.MaxCandidates != 1500 || final.SpeedTest.MaxCandidates != 75 || final.PoolSize != 8 {
 		t.Fatalf("unexpected config after fallback writes: max=%d speed_max=%d pool=%d", final.MaxCandidates, final.SpeedTest.MaxCandidates, final.PoolSize)
+	}
+}
+
+func TestProxyConfigDefaultsMigrateAndValidation(t *testing.T) {
+	cfg := Defaults()
+	if cfg.ConfigVersion != 30 {
+		t.Fatalf("expected default ConfigVersion 30, got %d", cfg.ConfigVersion)
+	}
+	if !cfg.Proxy.HedgeEnabled || cfg.Proxy.HedgeDelayMS != 0 || cfg.Proxy.HedgeWidth != 3 || cfg.Proxy.JitterPenaltyWeight != 1.5 {
+		t.Fatalf("unexpected default proxy config: %+v", cfg.Proxy)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	legacy := `{
+  "config_version": 29,
+  "listen": "0.0.0.0:1234",
+  "ip_version": 4,
+  "ip_sources": ["https://www.cloudflare.com/ips-v4"]
+}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := Migrate(path)
+	if err != nil || !changed {
+		t.Fatalf("expected migration changed=true, got changed=%v err=%v", changed, err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ConfigVersion != 30 || !got.Proxy.HedgeEnabled || got.Proxy.HedgeDelayMS != 0 || got.Proxy.HedgeWidth != 3 || got.Proxy.JitterPenaltyWeight != 1.5 {
+		t.Fatalf("unexpected migrated proxy config: ver=%d proxy=%+v", got.ConfigVersion, got.Proxy)
+	}
+
+	if err := Set(path, "proxy_hedge_enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "proxy_hedge_delay_ms", "180"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "proxy_hedge_width", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "proxy_jitter_penalty_weight", "2.2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Proxy.HedgeEnabled || got.Proxy.HedgeDelayMS != 180 || got.Proxy.HedgeWidth != 4 || got.Proxy.JitterPenaltyWeight != 2.2 {
+		t.Fatalf("unexpected proxy config after Set: %+v", got.Proxy)
+	}
+
+	for _, bad := range []KeyValue{
+		{Key: "proxy_hedge_delay_ms", Value: "20"},
+		{Key: "proxy_hedge_delay_ms", Value: "1500"},
+		{Key: "proxy_hedge_width", Value: "1"},
+		{Key: "proxy_hedge_width", Value: "5"},
+		{Key: "proxy_jitter_penalty_weight", Value: "-0.1"},
+		{Key: "proxy_jitter_penalty_weight", Value: "3.5"},
+		{Key: "proxy_hedge_enabled", Value: "maybe"},
+	} {
+		if err := Set(path, bad.Key, bad.Value); err == nil {
+			t.Fatalf("expected validation error for %s=%s", bad.Key, bad.Value)
+		}
 	}
 }

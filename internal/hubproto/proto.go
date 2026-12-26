@@ -244,6 +244,11 @@ type RegionNodePolicy struct {
 
 	BlacklistRetestEnabled       *bool `json:"blacklist_retest_enabled,omitempty"`
 	BlacklistRetestIntervalHours *int  `json:"blacklist_retest_interval_hours,omitempty"`
+
+	ProxyHedgeEnabled        *bool    `json:"proxy_hedge_enabled,omitempty"`
+	ProxyHedgeDelayMS        *int     `json:"proxy_hedge_delay_ms,omitempty"`
+	ProxyHedgeWidth          *int     `json:"proxy_hedge_width,omitempty"`
+	ProxyJitterPenaltyWeight *float64 `json:"proxy_jitter_penalty_weight,omitempty"`
 }
 
 // ManagedFieldNames returns the list of JSON keys actively managed by this policy.
@@ -314,6 +319,18 @@ func (p *RegionNodePolicy) ManagedFieldNames() []string {
 	}
 	if p.BlacklistRetestIntervalHours != nil {
 		out = append(out, "blacklist_retest_interval_hours")
+	}
+	if p.ProxyHedgeEnabled != nil {
+		out = append(out, "proxy_hedge_enabled")
+	}
+	if p.ProxyHedgeDelayMS != nil {
+		out = append(out, "proxy_hedge_delay_ms")
+	}
+	if p.ProxyHedgeWidth != nil {
+		out = append(out, "proxy_hedge_width")
+	}
+	if p.ProxyJitterPenaltyWeight != nil {
+		out = append(out, "proxy_jitter_penalty_weight")
 	}
 	return out
 }

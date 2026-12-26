@@ -122,6 +122,13 @@ type ShodanConfig struct {
 	DataDir string `json:"data_dir"`
 }
 
+type ProxyConfig struct {
+	HedgeEnabled        bool    `json:"hedge_enabled"`
+	HedgeDelayMS        int     `json:"hedge_delay_ms"`
+	HedgeWidth          int     `json:"hedge_width"`
+	JitterPenaltyWeight float64 `json:"jitter_penalty_weight"`
+}
+
 type NodeHubConfig struct {
 	Enabled          bool          `json:"enabled"`
 	NodeID           string        `json:"node_id"`
@@ -202,11 +209,12 @@ type Config struct {
 	Web                        WebConfig                `json:"web"`
 	Shodan                     ShodanConfig             `json:"shodan"`
 	NodeHub                    NodeHubConfig            `json:"node_hub"`
+	Proxy                      ProxyConfig              `json:"proxy"`
 }
 
 func Defaults() Config {
 	return Config{
-		ConfigVersion:              29,
+		ConfigVersion:              30,
 		Listen:                     "0.0.0.0:1234",
 		IPVersion:                  4,
 		IPSources:                  []string{"https://www.cloudflare.com/ips-v4"},
@@ -281,6 +289,12 @@ func Defaults() Config {
 			SyncBlacklist:    true,
 			SyncExempt:       true,
 			SelectedProfiles: []string{},
+		},
+		Proxy: ProxyConfig{
+			HedgeEnabled:        true,
+			HedgeDelayMS:        0,
+			HedgeWidth:          3,
+			JitterPenaltyWeight: 1.5,
 		},
 	}
 }
@@ -669,8 +683,34 @@ func Migrate(path string) (bool, error) {
 			changed = true
 		}
 	}
-	if version, _ := raw["config_version"].(float64); int(version) < 29 {
-		raw["config_version"] = 29
+	if _, ok := raw["proxy"]; !ok {
+		raw["proxy"] = map[string]any{
+			"hedge_enabled":         true,
+			"hedge_delay_ms":        0,
+			"hedge_width":           3,
+			"jitter_penalty_weight": 1.5,
+		}
+		changed = true
+	} else if px, ok := raw["proxy"].(map[string]any); ok {
+		if _, ok := px["hedge_enabled"]; !ok {
+			px["hedge_enabled"] = true
+			changed = true
+		}
+		if _, ok := px["hedge_delay_ms"]; !ok {
+			px["hedge_delay_ms"] = 0
+			changed = true
+		}
+		if _, ok := px["hedge_width"]; !ok {
+			px["hedge_width"] = 3
+			changed = true
+		}
+		if _, ok := px["jitter_penalty_weight"]; !ok {
+			px["jitter_penalty_weight"] = 1.5
+			changed = true
+		}
+	}
+	if version, _ := raw["config_version"].(float64); int(version) < 30 {
+		raw["config_version"] = 30
 		changed = true
 	}
 	if normalizeRawExclusiveLists(raw) {
@@ -1063,6 +1103,30 @@ func applyKey(cfg *Config, key, value string) error {
 			return errors.New("blacklist_speed_test.concurrency 必须是整数")
 		}
 		cfg.BlacklistSpeedTest.Concurrency = parsed
+	case "proxy_hedge_enabled":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("proxy_hedge_enabled 只能是 true 或 false")
+		}
+		cfg.Proxy.HedgeEnabled = parsed
+	case "proxy_hedge_delay_ms":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("proxy_hedge_delay_ms 必须是整数")
+		}
+		cfg.Proxy.HedgeDelayMS = parsed
+	case "proxy_hedge_width":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("proxy_hedge_width 必须是整数")
+		}
+		cfg.Proxy.HedgeWidth = parsed
+	case "proxy_jitter_penalty_weight":
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return errors.New("proxy_jitter_penalty_weight 必须是数字")
+		}
+		cfg.Proxy.JitterPenaltyWeight = parsed
 	default:
 		return fmt.Errorf("不允许修改的配置项: %s", key)
 	}
@@ -1396,6 +1460,18 @@ func (c *Config) Validate() error {
 	}
 	if c.HealthLatencyMultiplier < 1.0 || c.HealthLatencyMultiplier > 3.0 {
 		return errors.New("health_latency_multiplier 必须在 1.0 到 3.0 之间")
+	}
+	if c.Proxy.HedgeWidth == 0 {
+		c.Proxy.HedgeWidth = 3
+	}
+	if c.Proxy.HedgeDelayMS != 0 && (c.Proxy.HedgeDelayMS < 50 || c.Proxy.HedgeDelayMS > 1000) {
+		return errors.New("proxy.hedge_delay_ms 必须为 0（自适应）或在 50 到 1000 之间")
+	}
+	if c.Proxy.HedgeWidth < 2 || c.Proxy.HedgeWidth > 4 {
+		return errors.New("proxy.hedge_width 必须在 2 到 4 之间")
+	}
+	if c.Proxy.JitterPenaltyWeight < 0 || c.Proxy.JitterPenaltyWeight > 3.0 {
+		return errors.New("proxy.jitter_penalty_weight 必须在 0.0 到 3.0 之间")
 	}
 	if c.PoolSize > c.ValidIPCount {
 		return errors.New("pool_size 不能大于 valid_ip_count")

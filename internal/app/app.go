@@ -43,6 +43,7 @@ type TargetState struct {
 	IP          netip.Addr `json:"ip"`
 	LatencyMS   int64      `json:"latency_ms"`
 	HandshakeMS int64      `json:"handshake_ms,omitempty"`
+	JitterMS    int64      `json:"jitter_ms,omitempty"`
 	ScoreMS     int64      `json:"score_ms,omitempty"`
 	SpeedMBps   float64    `json:"speed_mbps,omitempty"`
 	Colo        string     `json:"colo,omitempty"`
@@ -127,6 +128,7 @@ type RuntimeState struct {
 	Recovery      []TargetState                `json:"recovery,omitempty"`
 	DNS           DNSState                     `json:"dns"`
 	Update        UpdateState                  `json:"update"`
+	ProxyStats    *proxy.StatsSnapshot         `json:"proxy_stats,omitempty"`
 }
 
 type lowSpeedStrike struct {
@@ -159,7 +161,10 @@ type App struct {
 	failures               map[netip.Addr]int
 	ewmaLatency            map[netip.Addr]float64
 	ewmaHandshake          map[netip.Addr]float64
+	ewmaJitter             map[netip.Addr]float64
 	jitterPenalty          map[netip.Addr]float64
+	dialPenalty            map[netip.Addr]float64
+	lastHedgePenaltyAt     map[netip.Addr]time.Time
 	consecutiveBreakers    int
 	lowSpeedStrikes        map[netip.Addr]lowSpeedStrike
 	pinnedEligible         map[netip.Addr]scanner.Result
@@ -204,13 +209,18 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		recoveryAt:      make(map[netip.Addr]time.Time),
 		recoveryOK:      make(map[netip.Addr]int),
 		failures:        make(map[netip.Addr]int),
-		ewmaLatency:     make(map[netip.Addr]float64),
-		ewmaHandshake:   make(map[netip.Addr]float64),
-		jitterPenalty:   make(map[netip.Addr]float64),
-		lowSpeedStrikes: make(map[netip.Addr]lowSpeedStrike),
-		pinnedEligible:  make(map[netip.Addr]scanner.Result),
-		state:           state,
+		ewmaLatency:        make(map[netip.Addr]float64),
+		ewmaHandshake:      make(map[netip.Addr]float64),
+		ewmaJitter:         make(map[netip.Addr]float64),
+		jitterPenalty:      make(map[netip.Addr]float64),
+		dialPenalty:        make(map[netip.Addr]float64),
+		lastHedgePenaltyAt: make(map[netip.Addr]time.Time),
+		lowSpeedStrikes:    make(map[netip.Addr]lowSpeedStrike),
+		pinnedEligible:     make(map[netip.Addr]scanner.Result),
+		state:              state,
 	}
+	app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
+	app.proxy.SetDialObserver(app.onProxyDialEvent)
 	app.eventCond = sync.NewCond(&app.eventMu)
 	app.hubClient = hubclient.New(logger, version, hubclient.Callbacks{
 		GetConfig: func() config.Config {
@@ -1047,7 +1057,10 @@ func (a *App) applyBlacklistNow() (int, bool) {
 		if hs, ok := a.ewmaHandshake[t.IP]; ok && hs > 0 {
 			t.HandshakeMS = int64(math.Round(hs))
 		}
-		if t.Status == "healthy" && (t.LatencyMS > 0 || t.HandshakeMS > 0 || a.jitterPenalty[t.IP] > 0) {
+		if j, ok := a.ewmaJitter[t.IP]; ok && j > 0 {
+			t.JitterMS = int64(math.Round(j))
+		}
+		if t.Status == "healthy" && (t.LatencyMS > 0 || t.HandshakeMS > 0 || a.ewmaJitter[t.IP] > 0 || a.jitterPenalty[t.IP] > 0 || a.dialPenalty[t.IP] > 0) {
 			rtt := float64(t.LatencyMS)
 			if e, ok := a.ewmaLatency[t.IP]; ok && e > 0 {
 				rtt = e
@@ -1056,7 +1069,7 @@ func (a *App) applyBlacklistNow() (int, bool) {
 			if e, ok := a.ewmaHandshake[t.IP]; ok && e > 0 {
 				hs = e
 			}
-			t.ScoreMS = int64(math.Round(compositeScore(rtt, hs, a.jitterPenalty[t.IP])))
+			t.ScoreMS = int64(math.Round(compositeScoreDetailed(rtt, hs, a.ewmaJitter[t.IP], a.cfg.Proxy.JitterPenaltyWeight, a.jitterPenalty[t.IP]+a.dialPenalty[t.IP])))
 		}
 	}
 	a.state.Recovery = targetStatesFromResults(a.recovery, "recovering")
@@ -1728,7 +1741,43 @@ func uniqueResults(results []scanner.Result) []scanner.Result {
 	return unique
 }
 
-func compositeScore(rttMS, handshakeMS, jitterMS float64) float64 {
+func proxyOptionsFromConfig(cfg config.Config) proxy.Options {
+	width := cfg.Proxy.HedgeWidth
+	if width < 2 || width > 4 {
+		width = 3
+	}
+	return proxy.Options{
+		Timeout:      cfg.DialTimeout.Value(),
+		HedgeEnabled: cfg.Proxy.HedgeEnabled,
+		HedgeDelayMS: cfg.Proxy.HedgeDelayMS,
+		HedgeWidth:   width,
+	}
+}
+
+func (a *App) onProxyDialEvent(ev proxy.DialEvent) {
+	if !ev.IP.IsValid() {
+		return
+	}
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch ev.Kind {
+	case "hedge_lost":
+		if last, ok := a.lastHedgePenaltyAt[ev.IP]; ok && now.Sub(last) < 2*time.Second {
+			return
+		}
+		a.lastHedgePenaltyAt[ev.IP] = now
+		a.dialPenalty[ev.IP] = min(300.0, a.dialPenalty[ev.IP]+40.0)
+	case "dial_failed":
+		a.dialPenalty[ev.IP] = min(600.0, a.dialPenalty[ev.IP]+120.0)
+	}
+}
+
+func compositeScoreDetailed(rttMS, handshakeMS, ewmaJitterMS, jitterWeight, extraPenaltyMS float64) float64 {
+	if jitterWeight < 0 {
+		jitterWeight = 0
+	}
+	jitterTerm := jitterWeight * max(0.0, ewmaJitterMS)
 	if handshakeMS > 0 {
 		base := 0.65*rttMS + 0.35*(handshakeMS/2.5)
 		expectedHS := max(3.5*rttMS, 350.0)
@@ -1737,9 +1786,13 @@ func compositeScore(rttMS, handshakeMS, jitterMS float64) float64 {
 		if handshakeMS >= 900.0 {
 			excessWeight = 0.85
 		}
-		return base + excessWeight*excess + jitterMS
+		return base + excessWeight*excess + jitterTerm + extraPenaltyMS
 	}
-	return rttMS + jitterMS
+	return rttMS + jitterTerm + extraPenaltyMS
+}
+
+func compositeScore(rttMS, handshakeMS, jitterMS float64) float64 {
+	return compositeScoreDetailed(rttMS, handshakeMS, 0, 0, jitterMS)
 }
 
 func sortResults(results []scanner.Result) {
@@ -1854,6 +1907,10 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		checked scanner.Result
 		err     error
 	}
+	top5 := make(map[netip.Addr]struct{}, min(5, len(pool)))
+	for i := 0; i < min(5, len(pool)); i++ {
+		top5[pool[i].IP] = struct{}{}
+	}
 	jobs := make(chan scanner.Result)
 	probeResults := make(chan probeItem, len(pool))
 	workers := configuredConcurrency(a.cfg.HealthConcurrencyEnabled, a.cfg.HealthConcurrency, len(pool))
@@ -1863,7 +1920,11 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		go func() {
 			defer wg.Done()
 			for result := range jobs {
-				checked, err := sc.ProbeHealthWithModeAndMaxLatency(checkCtx, result.IP, healthProbeMode, healthMaxLat)
+				maxUses := 5
+				if _, isTop := top5[result.IP]; isTop {
+					maxUses = 2
+				}
+				checked, err := sc.ProbeHealthWithModeAndMaxLatencyAndMaxUses(checkCtx, result.IP, healthProbeMode, healthMaxLat, maxUses)
 				probeResults <- probeItem{base: result, checked: checked, err: err}
 			}
 		}()
@@ -1988,10 +2049,21 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		} else {
 			a.failures[result.IP] = 0
 			checkedByIP[result.IP] = item.checked
+			newLat := float64(item.checked.LatencyMS)
 			if oldEWMA, ok := a.ewmaLatency[result.IP]; ok && oldEWMA > 0 {
-				a.ewmaLatency[result.IP] = 0.65*oldEWMA + 0.35*float64(item.checked.LatencyMS)
+				delta := math.Abs(newLat - oldEWMA)
+				if oldJ, hasJ := a.ewmaJitter[result.IP]; hasJ {
+					if delta > oldJ {
+						a.ewmaJitter[result.IP] = 0.50*oldJ + 0.50*delta
+					} else {
+						a.ewmaJitter[result.IP] = 0.80*oldJ + 0.20*delta
+					}
+				} else {
+					a.ewmaJitter[result.IP] = delta
+				}
+				a.ewmaLatency[result.IP] = 0.65*oldEWMA + 0.35*newLat
 			} else {
-				a.ewmaLatency[result.IP] = float64(item.checked.LatencyMS)
+				a.ewmaLatency[result.IP] = newLat
 			}
 			// Asymmetric EWMA for cold-start TCP+TLS handshake (only updated on fresh connections).
 			if !item.checked.Reused && item.checked.HandshakeMS > 0 {
@@ -2015,6 +2087,15 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 					delete(a.jitterPenalty, result.IP)
 				} else {
 					a.jitterPenalty[result.IP] = nextPen
+				}
+			}
+			// Decay real-traffic dial penalty steadily across healthy probe rounds.
+			if dpen := a.dialPenalty[result.IP]; dpen > 0 {
+				nextDPen := dpen * 0.75
+				if nextDPen < 5.0 {
+					delete(a.dialPenalty, result.IP)
+				} else {
+					a.dialPenalty[result.IP] = nextDPen
 				}
 			}
 			if targetIndex >= 0 {
@@ -2041,7 +2122,10 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 			delete(a.failures, result.IP)
 			delete(a.ewmaLatency, result.IP)
 			delete(a.ewmaHandshake, result.IP)
+			delete(a.ewmaJitter, result.IP)
 			delete(a.jitterPenalty, result.IP)
+			delete(a.dialPenalty, result.IP)
+			delete(a.lastHedgePenaltyAt, result.IP)
 			a.addRecoveryLocked(result)
 			continue
 		}
@@ -2069,7 +2153,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		if e, ok := a.ewmaHandshake[r.IP]; ok && e > 0 {
 			hs = e
 		}
-		return compositeScore(rtt, hs, a.jitterPenalty[r.IP])
+		return compositeScoreDetailed(rtt, hs, a.ewmaJitter[r.IP], a.cfg.Proxy.JitterPenaltyWeight, a.jitterPenalty[r.IP]+a.dialPenalty[r.IP])
 	}
 	sort.SliceStable(newPool, func(i, j int) bool {
 		si, sj := scoreOf(newPool[i]), scoreOf(newPool[j])
@@ -2133,7 +2217,10 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		if hs, ok := a.ewmaHandshake[t.IP]; ok && hs > 0 {
 			t.HandshakeMS = int64(math.Round(hs))
 		}
-		if t.Status == "healthy" && (t.LatencyMS > 0 || t.HandshakeMS > 0 || a.jitterPenalty[t.IP] > 0) {
+		if j, ok := a.ewmaJitter[t.IP]; ok && j > 0 {
+			t.JitterMS = int64(math.Round(j))
+		}
+		if t.Status == "healthy" && (t.LatencyMS > 0 || t.HandshakeMS > 0 || a.ewmaJitter[t.IP] > 0 || a.jitterPenalty[t.IP] > 0 || a.dialPenalty[t.IP] > 0) {
 			rtt := float64(t.LatencyMS)
 			if e, ok := a.ewmaLatency[t.IP]; ok && e > 0 {
 				rtt = e
@@ -2142,7 +2229,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 			if e, ok := a.ewmaHandshake[t.IP]; ok && e > 0 {
 				hs = e
 			}
-			t.ScoreMS = int64(math.Round(compositeScore(rtt, hs, a.jitterPenalty[t.IP])))
+			t.ScoreMS = int64(math.Round(compositeScoreDetailed(rtt, hs, a.ewmaJitter[t.IP], a.cfg.Proxy.JitterPenaltyWeight, a.jitterPenalty[t.IP]+a.dialPenalty[t.IP])))
 		}
 	}
 	a.state.Recovery = targetStatesFromResults(a.recovery, "recovering")
@@ -2215,6 +2302,7 @@ func mergeTargetStates(results []scanner.Result, existing []TargetState) []Targe
 				} else {
 					target.HandshakeMS = old.HandshakeMS
 				}
+				target.JitterMS = old.JitterMS
 				target.ScoreMS = old.ScoreMS
 				target.SpeedMBps = result.SpeedMBps
 				target.Colo = result.Colo
@@ -2660,6 +2748,10 @@ func (a *App) saveState() {
 	}
 	a.mu.Lock()
 	a.state.UpdatedAt = time.Now().UTC()
+	if a.proxy != nil {
+		st := a.proxy.Stats()
+		a.state.ProxyStats = &st
+	}
 	data, err := json.MarshalIndent(a.state, "", "  ")
 	a.mu.Unlock()
 	if err != nil {
@@ -2839,6 +2931,20 @@ func PrintStatus(w io.Writer, cfg config.Config) {
 	if cfg.PostPoolSpeedTest.Enabled {
 		fmt.Fprintf(w, "测速状态        : %s\n", postPoolSpeedStatusText(state.PostPoolSpeed))
 	}
+	if cfg.Proxy.HedgeEnabled {
+		delayDesc := "自适应"
+		if cfg.Proxy.HedgeDelayMS > 0 {
+			delayDesc = fmt.Sprintf("%dms", cfg.Proxy.HedgeDelayMS)
+		}
+		if state.ProxyStats != nil {
+			fmt.Fprintf(w, "转发抢跑统计    : 已启用（延迟 %s · 并发 %d · 总拨号 %d · 触发抢跑 %d · 抢跑胜出 %d）\n",
+				delayDesc, cfg.Proxy.HedgeWidth, state.ProxyStats.TotalDials, state.ProxyStats.HedgeStarted, state.ProxyStats.HedgeWins)
+		} else {
+			fmt.Fprintf(w, "转发抢跑统计    : 已启用（延迟 %s · 并发 %d）\n", delayDesc, cfg.Proxy.HedgeWidth)
+		}
+	} else {
+		fmt.Fprintln(w, "转发抢跑统计    : 已关闭")
+	}
 	fmt.Fprintf(w, "当前最优 IP     : %s\n", valueOr(state.PrimaryIP, "暂无"))
 	if len(state.Targets) == 0 {
 		fmt.Fprintln(w, "优选 IP 状态    : 暂无")
@@ -2846,10 +2952,13 @@ func PrintStatus(w io.Writer, cfg config.Config) {
 		fmt.Fprintln(w, "优选 IP 状态    :")
 		for i, target := range state.Targets {
 			extra := ""
-			if target.Status == "healthy" && (target.HandshakeMS > 0 || target.ScoreMS > 0) {
-				parts := make([]string, 0, 2)
+			if target.Status == "healthy" && (target.HandshakeMS > 0 || target.JitterMS > 0 || target.ScoreMS > 0) {
+				parts := make([]string, 0, 3)
 				if target.HandshakeMS > 0 {
 					parts = append(parts, fmt.Sprintf("握手 %dms", target.HandshakeMS))
+				}
+				if target.JitterMS > 0 {
+					parts = append(parts, fmt.Sprintf("抖动 %dms", target.JitterMS))
 				}
 				if target.ScoreMS > 0 {
 					parts = append(parts, fmt.Sprintf("评分 %d", target.ScoreMS))

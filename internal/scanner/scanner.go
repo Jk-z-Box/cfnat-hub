@@ -121,7 +121,10 @@ func (s *Scanner) PruneHealthPool(keep map[netip.Addr]struct{}) {
 	}
 }
 
-func (s *Scanner) checkoutHealthConn(ip netip.Addr) *healthConn {
+func (s *Scanner) checkoutHealthConn(ip netip.Addr, maxUses int) *healthConn {
+	if maxUses <= 0 {
+		maxUses = healthKeepAliveMaxUses
+	}
 	s.healthMu.Lock()
 	hc, ok := s.healthConns[ip]
 	if ok {
@@ -132,18 +135,21 @@ func (s *Scanner) checkoutHealthConn(ip netip.Addr) *healthConn {
 	if !ok || hc == nil {
 		return nil
 	}
-	if closed || time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= healthKeepAliveMaxUses {
+	if closed || time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= maxUses {
 		_ = hc.conn.Close()
 		return nil
 	}
 	return hc
 }
 
-func (s *Scanner) returnHealthConn(ip netip.Addr, hc *healthConn) {
+func (s *Scanner) returnHealthConn(ip netip.Addr, hc *healthConn, maxUses int) {
 	if hc == nil || hc.conn == nil {
 		return
 	}
-	if time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= healthKeepAliveMaxUses {
+	if maxUses <= 0 {
+		maxUses = healthKeepAliveMaxUses
+	}
+	if time.Since(hc.createdAt) >= healthKeepAliveMaxAge || hc.uses >= maxUses {
 		_ = hc.conn.Close()
 		return
 	}
@@ -928,14 +934,23 @@ func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) error {
 // For HTTP mode, it uses a bounded keep-alive connection pool (max 5 uses / 60s age)
 // with transparent single retry on stale-connection failures. TCP/ICMP delegate directly.
 func (s *Scanner) ProbeHealthWithModeAndMaxLatency(ctx context.Context, ip netip.Addr, mode string, maxLatency time.Duration) (Result, error) {
+	return s.ProbeHealthWithModeAndMaxLatencyAndMaxUses(ctx, ip, mode, maxLatency, healthKeepAliveMaxUses)
+}
+
+// ProbeHealthWithModeAndMaxLatencyAndMaxUses is like ProbeHealthWithModeAndMaxLatency
+// with a caller-specified keep-alive reuse limit (e.g. 2 for Top-5 pool IPs).
+func (s *Scanner) ProbeHealthWithModeAndMaxLatencyAndMaxUses(ctx context.Context, ip netip.Addr, mode string, maxLatency time.Duration, maxUses int) (Result, error) {
 	if maxLatency <= 0 {
 		maxLatency = s.cfg.MaxLatency.Value()
+	}
+	if maxUses <= 0 {
+		maxUses = healthKeepAliveMaxUses
 	}
 	switch mode {
 	case "tcp", "icmp":
 		return s.ProbeWithModeAndMaxLatency(ctx, ip, mode, maxLatency)
 	default:
-		return s.probeHTTPKeepAlive(ctx, ip, maxLatency)
+		return s.probeHTTPKeepAlive(ctx, ip, maxLatency, maxUses)
 	}
 }
 
@@ -1018,7 +1033,10 @@ func (s *Scanner) dialHealthConn(ctx context.Context, ip netip.Addr) (*healthCon
 	}, time.Since(hsStart), nil
 }
 
-func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
+func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLatency time.Duration, maxUses int) (Result, error) {
+	if maxUses <= 0 {
+		maxUses = healthKeepAliveMaxUses
+	}
 	u, _ := url.Parse(s.cfg.CheckURL)
 	path := u.RequestURI()
 	if path == "" {
@@ -1039,7 +1057,7 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt == 0 {
-			hc = s.checkoutHealthConn(ip)
+			hc = s.checkoutHealthConn(ip, maxUses)
 			reused = hc != nil
 		} else {
 			hc = nil
@@ -1132,7 +1150,7 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		}
 	}
 	if reusable && hc != nil {
-		s.returnHealthConn(ip, hc)
+		s.returnHealthConn(ip, hc, maxUses)
 	} else {
 		dropConn()
 	}

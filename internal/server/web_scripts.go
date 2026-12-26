@@ -67,6 +67,10 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	mExLat := p != nil && p.ExemptMaxLatencyMS != nil
 	mBLRetEn := p != nil && p.BlacklistRetestEnabled != nil
 	mBLRetH := p != nil && p.BlacklistRetestIntervalHours != nil
+	mPxHedgeEn := p != nil && p.ProxyHedgeEnabled != nil
+	mPxHedgeDelay := p != nil && p.ProxyHedgeDelayMS != nil
+	mPxHedgeWidth := p != nil && p.ProxyHedgeWidth != nil
+	mPxJitterW := p != nil && p.ProxyJitterPenaltyWeight != nil
 
 	var tokPh string
 	if p != nil && p.SpeedTokenSet {
@@ -190,6 +194,29 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
         <div class="field">
           <div class="field-top"><label>重测间隔 (小时)</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_interval_hours" value="1"` + chk(mBLRetH) + `>托管</label></div>
           <input name="blacklist_retest_interval_hours" type="number" min="1" max="720" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistRetestIntervalHours }), 6)) + `">
+        </div>
+      </div>
+    </div>
+
+    <div class="form-block">
+      <div class="form-block-title">TCP 转发与防抖评分</div>
+      <div class="grid-4">
+        <div class="field">
+          <div class="field-top"><label>并发抢跑建连</label><label class="mini-check"><input type="checkbox" name="m_proxy_hedge_enabled" value="1"` + chk(mPxHedgeEn) + `>托管</label></div>
+          <select name="proxy_hedge_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ProxyHedgeEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ProxyHedgeEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>抢跑触发延迟 (ms)</label><label class="mini-check"><input type="checkbox" name="m_proxy_hedge_delay_ms" value="1"` + chk(mPxHedgeDelay) + `>托管</label></div>
+          <input name="proxy_hedge_delay_ms" type="number" min="0" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ProxyHedgeDelayMS }), 0)) + `">
+          <div class="field-hint">0=自适应 (120–350ms)</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>抢跑并发路数 (2–4)</label><label class="mini-check"><input type="checkbox" name="m_proxy_hedge_width" value="1"` + chk(mPxHedgeWidth) + `>托管</label></div>
+          <input name="proxy_hedge_width" type="number" min="2" max="4" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ProxyHedgeWidth }), 3)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>抖动惩罚权重 (0–3)</label><label class="mini-check"><input type="checkbox" name="m_proxy_jitter_penalty_weight" value="1"` + chk(mPxJitterW) + `>托管</label></div>
+          <input name="proxy_jitter_penalty_weight" type="number" step="0.1" min="0" max="3" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.ProxyJitterPenaltyWeight }), 1.5)) + `">
         </div>
       </div>
     </div>
@@ -380,6 +407,19 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-blr-timeout" data-v2="1" type="number" min="1" max="60"></div>
               </div>
             </div>
+          </div>
+        </details>
+
+        <details class="sub-group" style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>TCP 转发与防抖评分</span><span class="small" style="font-weight:400;">并发抢跑建连 · 抖动惩罚权重</span></summary>
+          <div style="margin-top:10px;">
+            <div class="grid-4">
+              <div class="field"><label>并发抢跑建连</label><select id="rn-proxy-hedge-en" data-rf="proxy_hedge_enabled" data-v4="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>抢跑触发延迟 (ms, 0=自适应)</label><input id="rn-proxy-hedge-delay" data-rf="proxy_hedge_delay_ms" data-v4="1" type="number" min="0" max="1000"></div>
+              <div class="field"><label>最大抢跑并发路数 (2–4)</label><input id="rn-proxy-hedge-width" data-rf="proxy_hedge_width" data-v4="1" type="number" min="2" max="4"></div>
+              <div class="field"><label>抖动评分惩罚权重 (0.0–3.0)</label><input id="rn-proxy-jitter-weight" data-rf="proxy_jitter_penalty_weight" data-v4="1" type="number" step="0.1" min="0" max="3"></div>
+            </div>
+            <div class="field-hint" style="margin-top:6px;">仅在 TCP SYN 建连阶段触发抢跑；0 表示按主用 IP 延迟 × 2.2 自适应（限幅 120–350ms）。需节点升级至 v1.11.0+。</div>
           </div>
         </details>
 
@@ -834,6 +874,11 @@ async function loadRNConfig() {
     document.getElementById('rn-blr-conc').value = c.blacklist_retest_concurrency ?? 2;
     document.getElementById('rn-blr-timeout').value = c.blacklist_retest_timeout_secs ?? 5;
 
+    document.getElementById('rn-proxy-hedge-en').value = (c.proxy_hedge_enabled !== false) ? '1' : '0';
+    document.getElementById('rn-proxy-hedge-delay').value = c.proxy_hedge_delay_ms ?? 0;
+    document.getElementById('rn-proxy-hedge-width').value = c.proxy_hedge_width ?? 3;
+    document.getElementById('rn-proxy-jitter-weight').value = c.proxy_jitter_penalty_weight ?? 1.5;
+
     const lb = document.getElementById('rn-lists-badge');
     if (lb) lb.textContent = _rnSchemaVer < 2 ? '需 v1.6+' : ('黑 ' + (c.blacklist_count || 0) + ' / 免 ' + (c.exempt_count || 0) + ' / 观 ' + (c.force_test_count || 0));
     document.getElementById('rn-lists-synced-note').style.display = (_rnSchemaVer >= 2 && isSynced) ? '' : 'none';
@@ -850,11 +895,15 @@ async function loadRNConfig() {
     document.querySelectorAll('#rn-cfg-form [data-v3]').forEach(el => {
       el.disabled = _rnSchemaVer < 3;
     });
+    document.querySelectorAll('#rn-cfg-form [data-v4]').forEach(el => {
+      el.disabled = _rnSchemaVer < 4;
+    });
     document.querySelectorAll('#rn-cfg-form [data-rf]').forEach(el => {
       const v2Blocked = el.hasAttribute('data-v2') && _rnSchemaVer < 2;
       const v3Blocked = el.hasAttribute('data-v3') && _rnSchemaVer < 3;
+      const v4Blocked = el.hasAttribute('data-v4') && _rnSchemaVer < 4;
       const locked = _rnManaged.has(el.dataset.rf);
-      el.disabled = v2Blocked || v3Blocked || locked;
+      el.disabled = v2Blocked || v3Blocked || v4Blocked || locked;
       el.classList.toggle('region-locked', locked);
       const field = el.closest('.field');
       if (field) {
@@ -965,6 +1014,12 @@ async function saveRNConfig() {
   if (_rnSchemaVer >= 3 && !_rnManaged.has('health_latency_multiplier')) {
     patch.health_latency_multiplier = Number(document.getElementById('rn-health-lat-mult').value);
   }
+  if (_rnSchemaVer >= 4) {
+    setIfUnlocked('proxy_hedge_enabled', document.getElementById('rn-proxy-hedge-en').value === '1');
+    setIfUnlocked('proxy_hedge_delay_ms', Number(document.getElementById('rn-proxy-hedge-delay').value));
+    setIfUnlocked('proxy_hedge_width', Number(document.getElementById('rn-proxy-hedge-width').value));
+    setIfUnlocked('proxy_jitter_penalty_weight', Number(document.getElementById('rn-proxy-jitter-weight').value));
+  }
 
   const btn = document.getElementById('rn-save-btn');
   btn.disabled = true;
@@ -1051,10 +1106,14 @@ function renderRNRuntime(rt) {
   const targetsTotal = rt.targets_total != null ? rt.targets_total : targets.length;
   const recTotal = rt.recovery_count != null ? rt.recovery_count : recovery.length;
 
+  const ps = rt.proxy_stats || null;
+  const hedgeSub = ps
+    ? ('抢跑胜出 ' + (ps.hedge_wins || 0) + ' / 触发 ' + (ps.hedge_started || 0) + ' / 总拨号 ' + (ps.total_dials || 0))
+    : ('最大延迟：' + escHTML(rt.max_latency || '-'));
   document.getElementById('rn-rt-summary').innerHTML =
     '<div class="card"><div class="k">节点状态</div><div class="v">' + escHTML(rt.status || '-') + '</div><div class="s">' + (rt.proxy_enabled ? '转发中' : '转发暂停') + ' · ' + (rt.scan_paused ? '扫描暂停' : '扫描正常') + '</div></div>' +
     '<div class="card"><div class="k">主用 IP</div><div class="v" style="font-size:15px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' + primHTML + '</div><div class="s">监听：' + escHTML(rt.listen || '-') + '</div></div>' +
-    '<div class="card"><div class="k">健康目标 / 冷却</div><div class="v">' + escHTML(targetsTotal) + ' / ' + escHTML(recTotal) + '</div><div class="s">最大延迟：' + escHTML(rt.max_latency || '-') + '</div></div>';
+    '<div class="card"><div class="k">健康目标 / 冷却</div><div class="v">' + escHTML(targetsTotal) + ' / ' + escHTML(recTotal) + '</div><div class="s">' + hedgeSub + '</div></div>';
 
   const progBox = document.getElementById('rn-rt-progress');
   if (progBox) {
@@ -1087,9 +1146,10 @@ function renderRNRuntime(rt) {
     const t = targets[i];
     const sp = t.speed_mbps ? Number(t.speed_mbps).toFixed(2) + ' MB/s' : '-';
     let latHTML = escHTML(t.latency_ms ? t.latency_ms + ' ms' : '-');
-    if (t.latency_ms && (t.handshake_ms || t.score_ms)) {
+    if (t.latency_ms && (t.handshake_ms || t.jitter_ms || t.score_ms)) {
       const extras = [];
       if (t.handshake_ms) extras.push('握手 ' + t.handshake_ms + 'ms');
+      if (t.jitter_ms) extras.push('抖动 ' + t.jitter_ms + 'ms');
       if (t.score_ms) extras.push('评分 ' + t.score_ms);
       latHTML += ' <span class="small" style="color:var(--muted);white-space:nowrap;">(' + escHTML(extras.join(' · ')) + ')</span>';
     }
