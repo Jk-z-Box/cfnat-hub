@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 )
 
 const (
@@ -36,6 +38,8 @@ type Config struct {
 
 type Profile struct {
 	Name               string `json:"name"`
+	Provider           string `json:"provider,omitempty"`    // "cloudflare" (default) | "cloudfront" | "gcore"
+	SourceType         string `json:"source_type,omitempty"` // "shodan" (default) | "official_cdn"
 	APIKey             string `json:"api_key"`
 	Ports              string `json:"ports"`
 	Countries          string `json:"countries"`
@@ -70,6 +74,7 @@ type Profile struct {
 	VerifyL3ExpectStatus        string `json:"verify_l3_expect_status,omitempty"`
 	VerifyIdentityFilter        string `json:"verify_identity_filter,omitempty"`
 	VerifyColoFilter            string `json:"verify_colo_filter,omitempty"`
+	VerifyExcludeColos          string `json:"verify_exclude_colos,omitempty"`
 	VerifyConcurrency           int    `json:"verify_concurrency,omitempty"`
 	VerifyTimeoutSec            int    `json:"verify_timeout_sec,omitempty"`
 	VerifyScheduleEnabled       bool   `json:"verify_schedule_enabled,omitempty"`
@@ -196,12 +201,26 @@ func normalizeProfile(name string, p *Profile) *Profile {
 	if out.ScheduleMonthday == "" {
 		out.ScheduleMonthday = "1"
 	}
+	out.Provider = hubproto.NormalizeProvider(out.Provider)
+	switch strings.ToLower(strings.TrimSpace(out.SourceType)) {
+	case "official_cdn":
+		out.SourceType = "official_cdn"
+	default:
+		out.SourceType = "shodan"
+	}
 	if out.VerifyPort < 0 || out.VerifyPort > 65535 {
 		out.VerifyPort = 0
 	}
 	out.VerifyL2Host = strings.TrimSpace(out.VerifyL2Host)
 	if out.VerifyL2Host == "" {
-		out.VerifyL2Host = "speed.cloudflare.com"
+		switch out.Provider {
+		case hubproto.ProviderCloudFront:
+			out.VerifyL2Host = "awscli.amazonaws.com"
+		case hubproto.ProviderGcore:
+			out.VerifyL2Host = "assets.gcore.pro"
+		default:
+			out.VerifyL2Host = "speed.cloudflare.com"
+		}
 	}
 	out.VerifyL3Host = strings.TrimSpace(out.VerifyL3Host)
 	out.VerifyL3Path = strings.TrimSpace(out.VerifyL3Path)
@@ -211,7 +230,8 @@ func normalizeProfile(name string, p *Profile) *Profile {
 	default:
 		out.VerifyIdentityFilter = "all"
 	}
-	out.VerifyColoFilter = normalizeColoList(out.VerifyColoFilter)
+	out.VerifyColoFilter = normalizeColoListForProvider(out.Provider, out.VerifyColoFilter)
+	out.VerifyExcludeColos = normalizeColoListForProvider(out.Provider, out.VerifyExcludeColos)
 	if out.VerifyConcurrency <= 0 {
 		out.VerifyConcurrency = 15
 	} else if out.VerifyConcurrency > 50 {
@@ -231,29 +251,60 @@ func normalizeProfile(name string, p *Profile) *Profile {
 }
 
 func normalizeColoList(raw string) string {
+	return normalizeColoListForProvider(hubproto.ProviderCloudflare, raw)
+}
+
+func normalizeColoListForProvider(provider, raw string) string {
+	p := hubproto.NormalizeProvider(provider)
 	seen := map[string]bool{}
 	var out []string
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ';'
 	}) {
 		c := strings.ToUpper(strings.TrimSpace(part))
-		if len(c) != 3 {
+		if !isValidColoForProvider(p, c) {
 			continue
 		}
-		valid := true
-		for i := 0; i < 3; i++ {
-			if c[i] < 'A' || c[i] > 'Z' {
-				valid = false
-				break
-			}
-		}
-		if !valid || seen[c] {
+		if seen[c] {
 			continue
 		}
 		seen[c] = true
 		out = append(out, c)
 	}
 	return strings.Join(out, ",")
+}
+
+func isValidColoForProvider(provider, c string) bool {
+	if hubproto.NormalizeProvider(provider) == hubproto.ProviderGcore {
+		if len(c) < 2 || len(c) > 6 {
+			return false
+		}
+		alpha := 0
+		digitStarted := false
+		for i := 0; i < len(c); i++ {
+			ch := c[i]
+			if ch >= 'A' && ch <= 'Z' {
+				if digitStarted {
+					return false
+				}
+				alpha++
+			} else if ch >= '0' && ch <= '9' {
+				digitStarted = true
+			} else {
+				return false
+			}
+		}
+		return alpha >= 2 && alpha <= 4
+	}
+	if len(c) != 3 {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if c[i] < 'A' || c[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // EffectiveVerifyPort returns the explicit VerifyPort if set, else the first valid port from Ports, else 443.

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 )
 
 var (
@@ -330,6 +332,85 @@ func (s *Server) setStatus(fn func(*Status)) {
 	_ = writeJSONAtomic(s.statusPath(), st)
 }
 
+func fetchOfficialCDNIPs(provider string) (string, []string, error) {
+	p := hubproto.NormalizeProvider(provider)
+	client := &http.Client{Timeout: 20 * time.Second}
+	var endpoint string
+	switch p {
+	case hubproto.ProviderCloudFront:
+		endpoint = "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips"
+	case hubproto.ProviderGcore:
+		endpoint = "https://api.gcore.com/cdn/public-ip-list"
+	default:
+		endpoint = "https://www.cloudflare.com/ips-v4"
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("User-Agent", "cfnat-hub-server/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("官方 CDN IP 源返回 HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return "", nil, err
+	}
+
+	var items []string
+	switch p {
+	case hubproto.ProviderCloudFront:
+		var parsed struct {
+			Global []string `json:"CLOUDFRONT_GLOBAL_IP_LIST"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", nil, fmt.Errorf("解析 CloudFront JSON 失败: %w", err)
+		}
+		items = parsed.Global
+	case hubproto.ProviderGcore:
+		var parsed struct {
+			Addresses []string `json:"addresses"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", nil, fmt.Errorf("解析 Gcore JSON 失败: %w", err)
+		}
+		for _, raw := range parsed.Addresses {
+			raw = strings.TrimSpace(raw)
+			if strings.HasSuffix(raw, "/32") {
+				raw = strings.TrimSuffix(raw, "/32")
+			}
+			if raw != "" {
+				items = append(items, raw)
+			}
+		}
+	default:
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") {
+				items = append(items, line)
+			}
+		}
+	}
+	if len(items) == 0 {
+		return "", nil, fmt.Errorf("官方 %s IP 源返回空列表", hubproto.ProviderDisplayName(p))
+	}
+	seen := map[string]struct{}{}
+	unique := make([]string, 0, len(items))
+	for _, it := range items {
+		if _, ok := seen[it]; ok {
+			continue
+		}
+		seen[it] = struct{}{}
+		unique = append(unique, it)
+	}
+	return "official_cdn:" + p, unique, nil
+}
+
 func (s *Server) runFetch(profileName string, scheduled bool) {
 	if !s.fetchMu.TryLock() {
 		s.setStatus(func(st *Status) { st.LastError = "A fetch task is already running." })
@@ -349,25 +430,30 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 		})
 		return
 	}
+	isOfficialCDN := strings.EqualFold(prof.SourceType, "official_cdn")
 	query := BuildQuery(prof)
 	apiKey := strings.TrimSpace(prof.APIKey)
 	count := prof.FetchCount
 	if count <= 0 {
 		count = 200
 	}
-	if apiKey == "" {
-		s.setStatus(func(st *Status) {
-			st.State = "error"
-			st.LastError = "Shodan API key is empty for profile: " + profileName
-		})
-		return
-	}
-	if query == "" {
-		s.setStatus(func(st *Status) {
-			st.State = "error"
-			st.LastError = "Query is empty. Fill in at least one filter or raw query."
-		})
-		return
+	if isOfficialCDN {
+		query = "official_cdn:" + hubproto.NormalizeProvider(prof.Provider)
+	} else {
+		if apiKey == "" {
+			s.setStatus(func(st *Status) {
+				st.State = "error"
+				st.LastError = "Shodan API key is empty for profile: " + profileName
+			})
+			return
+		}
+		if query == "" {
+			s.setStatus(func(st *Status) {
+				st.State = "error"
+				st.LastError = "Query is empty. Fill in at least one filter or raw query."
+			})
+			return
+		}
 	}
 
 	s.setStatus(func(st *Status) {
@@ -382,13 +468,28 @@ func (s *Server) runFetch(profileName string, scheduled bool) {
 	})
 	s.notifyAdminState()
 
-	total, rawIPs, uniqueIPs, err := s.shodanSearch(apiKey, query, count)
+	var (
+		total     *int
+		rawIPs    []string
+		uniqueIPs []string
+		err       error
+	)
+	if isOfficialCDN {
+		query, uniqueIPs, err = fetchOfficialCDNIPs(prof.Provider)
+		if err == nil {
+			n := len(uniqueIPs)
+			total = &n
+			rawIPs = uniqueIPs
+		}
+	} else {
+		total, rawIPs, uniqueIPs, err = s.shodanSearch(apiKey, query, count)
+	}
 	if err != nil {
 		s.setStatus(func(st *Status) {
 			st.State = "error"
 			st.LastError = err.Error()
 		})
-		s.emitAdminAlert("error", fmt.Sprintf("配置 %s 获取 Shodan 数据失败：%s", profileName, err.Error()))
+		s.emitAdminAlert("error", fmt.Sprintf("配置 %s 获取 IP 数据失败：%s", profileName, err.Error()))
 		s.notifyAdminState()
 		return
 	}

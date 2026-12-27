@@ -35,11 +35,13 @@ type adminWSClient struct {
 type adminWSRequest struct {
 	Type       string         `json:"type"`
 	RequestID  string         `json:"request_id"`
-	Action     string         `json:"action"` // "get_config" | "set_config" | "get_config_file" | "set_config_file" | "get_runtime" | "action"
+	Action     string         `json:"action"` // "get_config" | "set_config" | "get_config_file" | "set_config_file" | "get_runtime" | "action" | "test_speed_url"
 	NodeID     string         `json:"node_id"`
+	Channel    string         `json:"channel,omitempty"`
 	Patch      map[string]any `json:"patch,omitempty"`
 	ConfigJSON string         `json:"config_json,omitempty"`
 	Op         string         `json:"op,omitempty"`
+	URL        string         `json:"url,omitempty"`
 	Runtime    bool           `json:"runtime,omitempty"`
 	Logs       bool           `json:"logs,omitempty"`
 }
@@ -738,14 +740,14 @@ func (s *Server) handleAdminWSRPC(c *adminWSClient, req adminWSRequest) {
 
 	switch strings.TrimSpace(req.Action) {
 	case "get_config":
-		out, _, err := s.execNodeRemoteGetConfig(ctx, req.NodeID)
+		out, _, err := s.execNodeRemoteGetConfigChannel(ctx, req.NodeID, req.Channel)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return
 		}
 		s.sendAdminWSRPCResponse(c, reqID, true, out, "")
 	case "set_config":
-		data, _, err := s.execNodeRemoteSetConfig(ctx, req.NodeID, req.Patch)
+		data, _, err := s.execNodeRemoteSetConfigChannel(ctx, req.NodeID, req.Channel, req.Patch)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return
@@ -766,14 +768,21 @@ func (s *Server) handleAdminWSRPC(c *adminWSClient, req adminWSRequest) {
 		}
 		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
 	case "get_runtime":
-		data, _, err := s.execNodeRemoteGetRuntime(ctx, req.NodeID)
+		data, _, err := s.execNodeRemoteGetRuntimeChannel(ctx, req.NodeID, req.Channel)
+		if err != nil {
+			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
+			return
+		}
+		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
+	case "test_speed_url":
+		data, _, err := s.execNodeRemoteTestSpeedURL(ctx, req.NodeID, req.Channel, req.URL)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return
 		}
 		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
 	case "action":
-		data, _, err := s.execNodeRemoteAction(ctx, req.NodeID, req.Op)
+		data, _, err := s.execNodeRemoteActionChannel(ctx, req.NodeID, req.Channel, req.Op)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return

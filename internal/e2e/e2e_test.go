@@ -64,7 +64,7 @@ func newFakeNode(t *testing.T, nodeID, name string, reg region.Region, host stri
 			fn.mu.Unlock()
 			return nil
 		},
-		GetLocalLists: func() ([]string, []string, []string) {
+		GetLocalLists: func(channel string) ([]string, []string, []string) {
 			fn.mu.Lock()
 			defer fn.mu.Unlock()
 			return append([]string(nil), fn.bl...), append([]string(nil), fn.ft...), append([]string(nil), fn.ex...)

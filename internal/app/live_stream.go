@@ -21,6 +21,7 @@ const (
 
 type nodeLiveWatch struct {
 	mu            sync.Mutex
+	watchChannel  string
 	runtimeCancel context.CancelFunc
 	logsCancel    context.CancelFunc
 	leaseTimer    *time.Timer
@@ -76,6 +77,12 @@ func (a *App) handleHubWatchControl(ctrl hubproto.NodeWatchControlPayload) {
 		baseCtx = context.Background()
 	}
 
+	if ctrl.Channel != "" {
+		w.watchChannel = hubproto.NormalizeProvider(ctrl.Channel)
+	} else if w.watchChannel == "" {
+		w.watchChannel = hubproto.ProviderCloudflare
+	}
+
 	if ctrl.Runtime {
 		if w.runtimeCancel == nil {
 			rctx, cancel := context.WithCancel(baseCtx)
@@ -103,12 +110,21 @@ func (a *App) pushLiveRuntimeNow(ctx context.Context) bool {
 	if a.hubClient == nil {
 		return false
 	}
-	snap := a.buildRuntimeSnapshot(ctx, false)
+	ch := hubproto.ProviderCloudflare
+	if a.liveWatch != nil {
+		a.liveWatch.mu.Lock()
+		if a.liveWatch.watchChannel != "" {
+			ch = a.liveWatch.watchChannel
+		}
+		a.liveWatch.mu.Unlock()
+	}
+	target := a.channel(ch)
+	snap := target.buildRuntimeSnapshot(ctx, false)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return false
 	}
-	return a.hubClient.SendLiveRuntime(raw)
+	return a.hubClient.SendLiveRuntimeMulti(ch, raw, a.channelsSummaryJSONMap())
 }
 
 func (a *App) runLiveRuntimeStream(ctx context.Context) {

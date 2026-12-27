@@ -194,6 +194,10 @@ func (h *wsHub) sendWatchControl(nodeID string, ctrl hubproto.NodeWatchControlPa
 }
 
 func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params any) (hubproto.NodeRPCResponsePayload, error) {
+	return h.CallNodeRPCChannel(ctx, nodeID, "", method, params)
+}
+
+func (h *wsHub) CallNodeRPCChannel(ctx context.Context, nodeID, channel, method string, params any) (hubproto.NodeRPCResponsePayload, error) {
 	h.mu.RLock()
 	c := h.clients[nodeID]
 	h.mu.RUnlock()
@@ -207,6 +211,10 @@ func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params a
 	if !node.HasCapability(hubproto.CapRemoteConfig) {
 		return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本较旧，请先升级节点至 v1.5.0")
 	}
+	ch := hubproto.NormalizeProvider(channel)
+	if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+		return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本不支持多 CDN 通道，请先升级节点")
+	}
 	reqID, err := hubproto.RandomHex(8)
 	if err != nil {
 		return hubproto.NodeRPCResponsePayload{}, err
@@ -218,9 +226,9 @@ func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params a
 			return hubproto.NodeRPCResponsePayload{}, err
 		}
 	}
-	ch := make(chan hubproto.NodeRPCResponsePayload, 1)
+	chMap := make(chan hubproto.NodeRPCResponsePayload, 1)
 	h.rpcMu.Lock()
-	h.rpcPending[reqID] = ch
+	h.rpcPending[reqID] = chMap
 	h.rpcMu.Unlock()
 	defer func() {
 		h.rpcMu.Lock()
@@ -228,8 +236,13 @@ func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params a
 		h.rpcMu.Unlock()
 	}()
 
+	rpcCh := ""
+	if ch != hubproto.ProviderCloudflare {
+		rpcCh = ch
+	}
 	if !c.sendJSON(hubproto.TypeNodeRPCRequest, hubproto.NodeRPCRequestPayload{
 		RequestID: reqID,
+		Channel:   rpcCh,
 		Method:    method,
 		Params:    rawParams,
 	}) {
@@ -243,7 +256,7 @@ func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params a
 		defer cancel()
 	}
 	select {
-	case resp := <-ch:
+	case resp := <-chMap:
 		return resp, nil
 	case <-waitCtx.Done():
 		return hubproto.NodeRPCResponsePayload{}, errors.New("等待节点响应超时")
@@ -266,6 +279,7 @@ func (h *wsHub) deliverRPCResponse(resp hubproto.NodeRPCResponsePayload) {
 }
 
 func (h *wsHub) BroadcastRegionConfig(regionKey string) int {
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
 	cfgPayload := h.store.exportRegionConfig(regionKey)
 	if cfgPayload == nil {
 		return 0
@@ -283,10 +297,13 @@ func (h *wsHub) BroadcastRegionConfig(regionKey string) int {
 	sent := 0
 	for _, c := range clients {
 		node, ok := h.store.getNode(c.nodeID)
-		if !ok || !node.Enabled || !node.Region.IsSet() || node.Region.Key() != regionKey {
+		if !ok || !node.Enabled || !node.Region.IsSet() || node.Region.Key() != baseKey {
 			continue
 		}
 		if !node.RegionConfigAllowed() || !node.HasCapability(hubproto.CapRegionConfig) {
+			continue
+		}
+		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
 			continue
 		}
 		if c.enqueue(data) {
@@ -326,6 +343,7 @@ func (h *wsHub) sharedProfilesCatalog() []hubproto.ProfileSummary {
 		out = append(out, hubproto.ProfileSummary{
 			Name:             name,
 			Slug:             ProfileSlug(name),
+			Provider:         hubproto.NormalizeProvider(p.Provider),
 			UniqueIPsWritten: p.UniqueIPsWritten,
 			LastSuccessAt:    p.LastSuccessAt,
 			Query:            BuildQuery(p),
@@ -416,6 +434,7 @@ func (h *wsHub) BroadcastRegionLists(regionKey string) {
 	if regionKey == "" {
 		return
 	}
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
 	syncPayload := h.store.exportRegionLists(regionKey)
 	msg, err := hubproto.Encode(hubproto.TypeRegionListsSync, syncPayload)
 	if err != nil {
@@ -432,7 +451,10 @@ func (h *wsHub) BroadcastRegionLists(regionKey string) {
 		if !ok || !node.Enabled || !node.AllowDownload {
 			continue
 		}
-		if !node.Region.IsSet() || node.Region.Key() != regionKey {
+		if !node.Region.IsSet() || node.Region.Key() != baseKey {
+			continue
+		}
+		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
 			continue
 		}
 		c.enqueue(msg)
@@ -695,6 +717,24 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	client.sendJSON(hubproto.TypeAuthOK, okPayload)
+
+	// Push secondary CDN channel lists & enabled policies ONLY to multi_cdn-capable nodes.
+	if node.Region.IsSet() && node.HasCapability(hubproto.CapMultiCDN) {
+		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+			rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
+			if node.AllowDownload {
+				if h.store.hasRegionKey(rk) {
+					lists := h.store.exportRegionLists(rk)
+					client.sendJSON(hubproto.TypeRegionListsSync, lists)
+				}
+			}
+			if node.RegionConfigAllowed() && node.HasCapability(hubproto.CapRegionConfig) {
+				if rc := h.store.exportRegionConfig(rk); rc != nil && rc.Policy != nil && rc.Policy.Enabled {
+					client.sendJSON(hubproto.TypeRegionConfigSync, rc)
+				}
+			}
+		}
+	}
 
 	// Push subscribed IP source files immediately on connect if allowed.
 	if node.AllowIPSources && len(node.SubscribedProfiles) > 0 {

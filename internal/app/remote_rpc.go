@@ -20,7 +20,9 @@ const redactedSecretPlaceholder = "__REDACTED_KEEP__"
 // RemoteConfigView is the sanitized, editable subset of node configuration exposed over hub WS-RPC.
 // Strictly excludes Web/Management/Shodan/DNS credentials and node_hub tokens.
 type RemoteConfigView struct {
-	SchemaVersion int `json:"schema_version"`
+	SchemaVersion int    `json:"schema_version"`
+	Channel       string `json:"channel"`
+	Enabled       bool   `json:"enabled"`
 
 	Listen           string   `json:"listen"`
 	TargetPort       int      `json:"target_port"`
@@ -28,6 +30,8 @@ type RemoteConfigView struct {
 	SelectedProfiles []string `json:"selected_profiles"`
 	HubSyncLists     bool     `json:"hub_sync_lists"`
 	RegionSet        bool     `json:"region_set"`
+	Colos            []string `json:"colos"`
+	ExcludeColos     []string `json:"exclude_colos"`
 
 	MaxLatencyMS               int     `json:"max_latency_ms"`
 	HealthLatencyMultiplier    float64 `json:"health_latency_multiplier"`
@@ -57,6 +61,7 @@ type RemoteConfigView struct {
 	SpeedMode        string  `json:"speed_mode"`
 	SpeedURL         string  `json:"speed_url"`
 	SpeedTokenSet    bool    `json:"speed_token_set"`
+	SpeedMaxBytes    int64   `json:"speed_max_bytes"`
 	SpeedStreams     int     `json:"speed_streams"`
 	SpeedWarmupMS    int     `json:"speed_warmup_ms"`
 	SpeedWarmupSecs  float64 `json:"speed_warmup_secs"`
@@ -102,15 +107,31 @@ type RemoteConfigView struct {
 	ForceTestList  []string `json:"force_test_list,omitempty"`
 	ExemptList     []string `json:"exempt_list,omitempty"`
 
-	DNSEnabled    bool   `json:"dns_enabled"`
-	DNSRecordName string `json:"dns_record_name"`
+	DNSEnabled             bool     `json:"dns_enabled"`
+	DNSZoneID              string   `json:"dns_zone_id"`
+	DNSRecordName          string   `json:"dns_record_name"`
+	DNSRecordType          string   `json:"dns_record_type"`
+	DNSSyncCount           int      `json:"dns_sync_count"`
+	DNSTTL                 int      `json:"dns_ttl"`
+	DNSTokenEnv            string   `json:"dns_token_env"`
+	DNSMarker              string   `json:"dns_marker"`
+	DNSLatencySyncEnabled  bool     `json:"dns_latency_sync_enabled"`
+	DNSLatencySyncInterval string   `json:"dns_latency_sync_interval"`
+	DNSSynced              bool     `json:"dns_synced"`
+	DNSSyncedIPs           []string `json:"dns_synced_ips,omitempty"`
+	DNSLastError           string   `json:"dns_last_error,omitempty"`
 }
 
 // RemoteConfigPatch holds editable fields accepted from the management server via WS-RPC.
 // Strictly excludes node_hub credentials/region, web, management, shodan, and cloudflare_dns.
 type RemoteConfigPatch struct {
+	Enabled          *bool     `json:"enabled,omitempty"`
+	Listen           *string   `json:"listen,omitempty"`
+	TargetPort       *int      `json:"target_port,omitempty"`
 	IPSources        *[]string `json:"ip_sources,omitempty"`
 	SelectedProfiles *[]string `json:"selected_profiles,omitempty"`
+	Colos            *[]string `json:"colos,omitempty"`
+	ExcludeColos     *[]string `json:"exclude_colos,omitempty"`
 
 	MaxLatencyMS               *int     `json:"max_latency_ms,omitempty"`
 	HealthLatencyMultiplier    *float64 `json:"health_latency_multiplier,omitempty"`
@@ -141,6 +162,7 @@ type RemoteConfigPatch struct {
 	SpeedURL         *string  `json:"speed_url,omitempty"`
 	SpeedToken       *string  `json:"speed_token,omitempty"`
 	ClearSpeedToken  bool     `json:"clear_speed_token,omitempty"`
+	SpeedMaxBytes    *int64   `json:"speed_max_bytes,omitempty"`
 	SpeedStreams     *int     `json:"speed_streams,omitempty"`
 	SpeedWarmupMS    *int     `json:"speed_warmup_ms,omitempty"`
 	SpeedWarmupSecs  *float64 `json:"speed_warmup_secs,omitempty"`
@@ -182,19 +204,35 @@ type RemoteConfigPatch struct {
 	IPBlacklist   *[]string `json:"ip_blacklist,omitempty"`
 	ForceTestList *[]string `json:"force_test_list,omitempty"`
 	ExemptList    *[]string `json:"exempt_list,omitempty"`
+
+	DNSEnabled             *bool   `json:"dns_enabled,omitempty"`
+	DNSZoneID              *string `json:"dns_zone_id,omitempty"`
+	DNSRecordName          *string `json:"dns_record_name,omitempty"`
+	DNSRecordType          *string `json:"dns_record_type,omitempty"`
+	DNSSyncCount           *int    `json:"dns_sync_count,omitempty"`
+	DNSTTL                 *int    `json:"dns_ttl,omitempty"`
+	DNSTokenEnv            *string `json:"dns_token_env,omitempty"`
+	DNSMarker              *string `json:"dns_marker,omitempty"`
+	DNSLatencySyncEnabled  *bool   `json:"dns_latency_sync_enabled,omitempty"`
+	DNSLatencySyncInterval *string `json:"dns_latency_sync_interval,omitempty"`
 }
 
 func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
+	ch := hubproto.NormalizeProvider(cfg.Provider)
 	regionSet := cfg.NodeHub.Region.IsSet()
 	syncLists := cfg.NodeHub.SyncLists
 	view := RemoteConfigView{
-		SchemaVersion:    4,
+		SchemaVersion:    5,
+		Channel:          ch,
+		Enabled:          cfg.ChannelEnabled(ch),
 		Listen:           cfg.Listen,
 		TargetPort:       cfg.TargetPort,
 		IPSources:        append([]string(nil), cfg.IPSources...),
 		SelectedProfiles: append([]string(nil), cfg.NodeHub.SelectedProfiles...),
 		HubSyncLists:     syncLists,
 		RegionSet:        regionSet,
+		Colos:            append([]string(nil), cfg.Colos...),
+		ExcludeColos:     append([]string(nil), cfg.ExcludeColos...),
 
 		MaxLatencyMS:               int(cfg.MaxLatency.Value() / time.Millisecond),
 		HealthLatencyMultiplier:    cfg.HealthLatencyMultiplier,
@@ -224,6 +262,7 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		SpeedMode:        cfg.SpeedTest.Mode,
 		SpeedURL:         cfg.SpeedTest.URL,
 		SpeedTokenSet:    cfg.SpeedTest.Token != "",
+		SpeedMaxBytes:    cfg.SpeedTest.MaxBytes,
 		SpeedStreams:     cfg.SpeedTest.Streams,
 		SpeedWarmupMS:    int(cfg.SpeedTest.Warmup.Value() / time.Millisecond),
 		SpeedWarmupSecs:  cfg.SpeedTest.Warmup.Value().Seconds(),
@@ -266,8 +305,16 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		ForceTestCount: len(cfg.PostPoolSpeedTest.ForceTestList),
 		ExemptCount:    len(cfg.PostPoolSpeedTest.ExemptList),
 
-		DNSEnabled:    cfg.DNS.Enabled,
-		DNSRecordName: cfg.DNS.RecordName,
+		DNSEnabled:             cfg.DNS.Enabled,
+		DNSZoneID:              cfg.DNS.ZoneID,
+		DNSRecordName:          cfg.DNS.RecordName,
+		DNSRecordType:          cfg.DNS.RecordType,
+		DNSSyncCount:           cfg.DNS.SyncCount,
+		DNSTTL:                 cfg.DNS.TTL,
+		DNSTokenEnv:            cfg.DNS.TokenEnv,
+		DNSMarker:              cfg.DNS.Marker,
+		DNSLatencySyncEnabled:  cfg.DNS.LatencySyncEnabled,
+		DNSLatencySyncInterval: cfg.DNS.LatencySyncInterval.Value().String(),
 	}
 	if !syncLists || !regionSet {
 		view.IPBlacklist = append([]string(nil), cfg.IPBlacklist...)
@@ -299,8 +346,12 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	if p == nil || !p.Enabled {
 		return nil
 	}
-	a.mu.Lock()
-	next := a.cfg
+	ch := hubproto.NormalizeProvider(payload.Channel)
+	target := a.channel(ch)
+	root := a.rootApp()
+
+	target.mu.Lock()
+	next := target.cfg
 	if p.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*p.MaxLatencyMS) * time.Millisecond)
 	}
@@ -328,6 +379,12 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	}
 	if p.SpeedToken != nil {
 		next.SpeedTest.Token = *p.SpeedToken
+	}
+	if p.SpeedMaxBytes != nil {
+		next.SpeedTest.MaxBytes = *p.SpeedMaxBytes
+	}
+	if p.ExcludeColos != nil {
+		next.ExcludeColos = dedupTrimList(*p.ExcludeColos)
 	}
 	if p.SpeedStreams != nil {
 		next.SpeedTest.Streams = *p.SpeedStreams
@@ -380,30 +437,28 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	if p.ProxyJitterPenaltyWeight != nil {
 		next.Proxy.JitterPenaltyWeight = *p.ProxyJitterPenaltyWeight
 	}
-	a.mu.Unlock()
+	target.mu.Unlock()
 
 	if err := next.Validate(); err != nil {
 		return fmt.Errorf("地区统一配置校验未通过: %w", err)
 	}
-	if a.configPath != "" {
-		if err := config.Save(a.configPath, next); err != nil {
-			return fmt.Errorf("写入配置失败: %w", err)
-		}
+	if err := root.persistChannelConfigToDisk(ch, next); err != nil {
+		return fmt.Errorf("写入配置失败: %w", err)
 	}
-	a.mu.Lock()
+	target.mu.Lock()
 	// Re-preserve any concurrent token/list changes that shouldn't be clobbered.
-	next.IPBlacklist = a.cfg.IPBlacklist
-	next.PostPoolSpeedTest.ExemptList = a.cfg.PostPoolSpeedTest.ExemptList
-	next.PostPoolSpeedTest.ForceTestList = a.cfg.PostPoolSpeedTest.ForceTestList
-	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
-	a.cfg = next
-	a.replaceScannerLocked(next)
-	if a.proxy != nil {
-		a.proxy.UpdateOptions(proxyOptionsFromConfig(next))
+	next.IPBlacklist = target.cfg.IPBlacklist
+	next.PostPoolSpeedTest.ExemptList = target.cfg.PostPoolSpeedTest.ExemptList
+	next.PostPoolSpeedTest.ForceTestList = target.cfg.PostPoolSpeedTest.ForceTestList
+	next.NodeHub.NodeToken = target.cfg.NodeHub.NodeToken
+	target.cfg = next
+	target.replaceScannerLocked(next)
+	if target.proxy != nil {
+		target.proxy.UpdateOptions(proxyOptionsFromConfig(next))
 	}
-	a.mu.Unlock()
-	a.broadcastState()
-	a.logger.Info("已应用管理端地区统一节点配置", "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
+	target.mu.Unlock()
+	target.broadcastState()
+	target.logger.Info("已应用管理端地区统一节点配置", "channel", ch, "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
 	return nil
 }
 
@@ -630,6 +685,61 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 	if patch.ProxyJitterPenaltyWeight != nil {
 		next.Proxy.JitterPenaltyWeight = *patch.ProxyJitterPenaltyWeight
 	}
+	listenChanged := false
+	if patch.Listen != nil && strings.TrimSpace(*patch.Listen) != "" {
+		nl := strings.TrimSpace(*patch.Listen)
+		if nl != next.Listen {
+			next.Listen = nl
+			listenChanged = true
+		}
+	}
+	if patch.TargetPort != nil && *patch.TargetPort != next.TargetPort {
+		next.TargetPort = *patch.TargetPort
+		listenChanged = true
+	}
+	if patch.Colos != nil {
+		next.Colos = dedupTrimList(*patch.Colos)
+	}
+	if patch.ExcludeColos != nil {
+		next.ExcludeColos = dedupTrimList(*patch.ExcludeColos)
+	}
+	if patch.SpeedMaxBytes != nil {
+		next.SpeedTest.MaxBytes = *patch.SpeedMaxBytes
+	}
+	if patch.DNSEnabled != nil {
+		next.DNS.Enabled = *patch.DNSEnabled
+	}
+	if patch.DNSZoneID != nil {
+		next.DNS.ZoneID = strings.TrimSpace(*patch.DNSZoneID)
+	}
+	if patch.DNSRecordName != nil {
+		next.DNS.RecordName = strings.TrimSpace(*patch.DNSRecordName)
+	}
+	if patch.DNSRecordType != nil {
+		next.DNS.RecordType = strings.TrimSpace(*patch.DNSRecordType)
+	}
+	if patch.DNSSyncCount != nil {
+		next.DNS.SyncCount = *patch.DNSSyncCount
+	}
+	if patch.DNSTTL != nil {
+		next.DNS.TTL = *patch.DNSTTL
+	}
+	if patch.DNSTokenEnv != nil {
+		next.DNS.TokenEnv = strings.TrimSpace(*patch.DNSTokenEnv)
+	}
+	if patch.DNSMarker != nil {
+		next.DNS.Marker = strings.TrimSpace(*patch.DNSMarker)
+	}
+	if patch.DNSLatencySyncEnabled != nil {
+		next.DNS.LatencySyncEnabled = *patch.DNSLatencySyncEnabled
+	}
+	if patch.DNSLatencySyncInterval != nil && strings.TrimSpace(*patch.DNSLatencySyncInterval) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(*patch.DNSLatencySyncInterval))
+		if err != nil {
+			return fmt.Errorf("cloudflare_dns.latency_sync_interval 格式无效: %w", err)
+		}
+		next.DNS.LatencySyncInterval = config.Duration(d)
+	}
 
 	// Only edit 3-lists directly on standalone nodes (not synced with a region group).
 	listsEdited := false
@@ -668,11 +778,16 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 		listsEdited = true
 	}
 
+	ch := a.channelIDName()
+	root := a.rootApp()
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if a.configPath != "" {
-		if err := config.Save(a.configPath, next); err != nil {
+	if err := root.persistChannelConfigToDisk(ch, next); err != nil {
+		return err
+	}
+	if patch.Enabled != nil {
+		if err := root.applyChannelEnabled(ch, *patch.Enabled); err != nil {
 			return err
 		}
 	}
@@ -683,12 +798,20 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 		next.PostPoolSpeedTest.ForceTestList = a.cfg.PostPoolSpeedTest.ForceTestList
 	}
 	next.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
+	if !a.isSecondary {
+		next.Channels = a.cfg.Channels
+		next.CloudflareEnabled = a.cfg.CloudflareEnabled
+	}
 	a.cfg = next
 	a.replaceScannerLocked(next)
+	a.replaceDNSLocked(next)
 	if a.proxy != nil {
 		a.proxy.UpdateOptions(proxyOptionsFromConfig(next))
 	}
 	a.mu.Unlock()
+	if listenChanged {
+		_ = a.restartChannelProxy()
+	}
 	if a.hubClient != nil {
 		if selectedChanged {
 			a.hubClient.PruneUnselectedCaches(newSelected)
@@ -818,27 +941,50 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		return hubproto.NodeRPCResponsePayload{OK: false, Error: err.Error()}
 	}
 
+	ch := hubproto.NormalizeProvider(req.Channel)
+	target := a.channel(ch)
+
 	switch req.Method {
 	case "get_config":
-		a.mu.Lock()
-		cfg := a.cfg
-		a.mu.Unlock()
-		return replyOK(buildRemoteConfigView(cfg))
+		target.mu.Lock()
+		cfg := target.cfg
+		st := target.state.DNS
+		target.mu.Unlock()
+		root := a.rootApp()
+		root.mu.Lock()
+		en := root.cfg.ChannelEnabled(ch)
+		root.mu.Unlock()
+		view := buildRemoteConfigView(cfg)
+		view.Enabled = en
+		view.DNSSynced = st.Synced
+		view.DNSSyncedIPs = append([]string(nil), st.SyncedIPs...)
+		view.DNSLastError = st.LastError
+		return replyOK(view)
 
 	case "set_config":
 		var patch RemoteConfigPatch
 		if err := json.Unmarshal(req.Params, &patch); err != nil {
 			return replyErr(fmt.Errorf("解析远程配置参数失败: %w", err))
 		}
-		if err := a.applyRemoteConfigPatch(ctx, patch); err != nil {
+		if err := target.applyRemoteConfigPatch(ctx, patch); err != nil {
 			return replyErr(err)
 		}
-		a.mu.Lock()
-		cfg := a.cfg
-		a.mu.Unlock()
+		target.mu.Lock()
+		cfg := target.cfg
+		st := target.state.DNS
+		target.mu.Unlock()
+		root := a.rootApp()
+		root.mu.Lock()
+		en := root.cfg.ChannelEnabled(ch)
+		root.mu.Unlock()
+		view := buildRemoteConfigView(cfg)
+		view.Enabled = en
+		view.DNSSynced = st.Synced
+		view.DNSSyncedIPs = append([]string(nil), st.SyncedIPs...)
+		view.DNSLastError = st.LastError
 		return replyOK(map[string]any{
 			"message": "配置已保存并生效",
-			"config":  buildRemoteConfigView(cfg),
+			"config":  view,
 		})
 
 	case "get_config_file":
@@ -876,7 +1022,16 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		})
 
 	case "get_runtime":
-		return replyOK(a.buildRuntimeSnapshot(ctx, true))
+		snap := target.buildRuntimeSnapshot(ctx, true)
+		snap["channels"] = a.channelsSummarySlice()
+		return replyOK(snap)
+
+	case "test_speed_url":
+		var params struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		return replyOK(target.testChannelSpeedURL(ctx, params.URL))
 
 	case "action":
 		var params struct {
@@ -890,25 +1045,30 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 			go func() {
 				sctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 				defer cancel()
-				if err := a.rescan(sctx, "remote_hub"); err != nil && !errors.Is(err, errScanInProgress) && !errors.Is(err, errScanPaused) {
-					a.logger.Warn("管理端远程触发扫描失败", "error", err)
+				if err := target.rescan(sctx, "remote_hub"); err != nil && !errors.Is(err, errScanInProgress) && !errors.Is(err, errScanPaused) {
+					target.logger.Warn("管理端远程触发扫描失败", "channel", ch, "error", err)
 				}
 			}()
-			return replyOK(map[string]string{"message": "已触发节点重新扫描"})
+			return replyOK(map[string]string{"message": fmt.Sprintf("已触发 %s 通道重新扫描", hubproto.ProviderDisplayName(ch))})
+		case "sync_dns":
+			if err := target.syncDNSNow(ctx); err != nil {
+				return replyErr(err)
+			}
+			return replyOK(map[string]any{"message": fmt.Sprintf("%s 通道 DNS 同步已完成", hubproto.ProviderDisplayName(ch)), "dns": target.state.DNS})
 		case "toggle_pause":
-			paused := a.ToggleScanPause()
-			a.broadcastState()
+			paused := target.ToggleScanPause()
+			target.broadcastState()
 			msg := "已恢复节点定时扫描"
 			if paused {
 				msg = "已暂停节点扫描（TCP 转发和健康检查继续运行）"
 			}
 			return replyOK(map[string]any{"message": msg, "scan_paused": paused})
 		case "toggle_proxy":
-			if a.proxy == nil {
+			if target.proxy == nil {
 				return replyErr(errors.New("转发服务未初始化"))
 			}
-			en := a.proxy.Toggle()
-			a.broadcastState()
+			en := target.proxy.Toggle()
+			target.broadcastState()
 			msg := "已暂停节点 TCP 转发"
 			if en {
 				msg = "已恢复节点 TCP 转发"
@@ -939,6 +1099,8 @@ func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[st
 	a.mu.Unlock()
 	proxyEnabled := true
 	snap := map[string]any{
+		"channel":             a.channelIDName(),
+		"enabled":             a.rootApp().cfg.ChannelEnabled(a.channelIDName()),
 		"status":              st.Status,
 		"primary_ip":          st.PrimaryIP,
 		"listen":              st.Listen,
@@ -955,6 +1117,7 @@ func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[st
 		"pinned_pool":         st.PinnedPool,
 		"dns":                 st.DNS,
 		"updated_at":          st.UpdatedAt,
+		"channels":            a.channelsSummarySlice(),
 	}
 	if a.proxy != nil {
 		snap["proxy_enabled"] = a.proxy.Enabled()

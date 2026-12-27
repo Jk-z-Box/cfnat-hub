@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/gorilla/websocket"
 )
 
@@ -182,7 +183,7 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := generateCandidates(prefixes, s.cfg.RandomIPs, s.cfg.MaxCandidates)
+	candidates, err := generateCandidatesSmart(prefixes, s.cfg.RandomIPs, s.cfg.MaxCandidates, s.cfg.Provider)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +724,22 @@ func (s *Scanner) runHTTPSpeedStream(ctx context.Context, targetURL *url.URL, ta
 	if tok := strings.TrimSpace(s.cfg.SpeedTest.Token); tok != "" {
 		req.Header.Set("X-Speed-Token", tok)
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(req.URL.Hostname(), httpURL.Hostname()) {
+				return fmt.Errorf("speed test cross-host redirect blocked: %s", req.URL.Hostname())
+			}
+			if len(via) >= 3 {
+				return errors.New("speed test too many redirects")
+			}
+			return nil
+		},
+	}
+	maxBytes := s.cfg.SpeedTest.MaxBytes
+	if maxBytes > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxBytes-1))
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -734,10 +750,15 @@ func (s *Scanner) runHTTPSpeedStream(ctx context.Context, targetURL *url.URL, ta
 	}
 	markStarted()
 	buf := make([]byte, 64*1024)
+	var streamBytes int64
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
+			streamBytes += int64(n)
 			totalBytes.Add(int64(n))
+			if maxBytes > 0 && streamBytes >= maxBytes {
+				return nil
+			}
 		}
 		if rErr != nil {
 			if errors.Is(rErr, io.EOF) || errors.Is(rErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -920,12 +941,16 @@ func (s *Scanner) ProbeWithModeAndMaxLatency(ctx context.Context, ip netip.Addr,
 // and expected HTTP status without mixing the HTTP round-trip into latency limits.
 func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) error {
 	u, _ := url.Parse(s.cfg.CheckURL)
-	status, _, err := s.request(ctx, ip, u.RequestURI(), false)
+	provider := hubproto.NormalizeProvider(s.cfg.Provider)
+	status, _, hdrs, _, _, err := s.requestDetailed(ctx, ip, u.RequestURI(), false)
 	if err != nil {
 		return err
 	}
 	if status != s.cfg.ExpectedStatus {
 		return probeError("status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+	}
+	if err := verifyCDNIdentity(provider, hdrs); err != nil {
+		return err
 	}
 	return nil
 }
@@ -964,13 +989,20 @@ func (s *Scanner) httpHandshakeLimit(maxLatency time.Duration) time.Duration {
 
 func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.Duration) (Result, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
-	needBody := len(s.cfg.Colos) > 0 && u.Path == "/cdn-cgi/trace"
-	status, body, handshakeDur, ttfb, err := s.requestDetailed(ctx, ip, u.RequestURI(), needBody)
+	provider := hubproto.NormalizeProvider(s.cfg.Provider)
+	method := preferredProbeMethod(provider, u)
+	needBody := method != http.MethodHead && provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) && u.Path == "/cdn-cgi/trace"
+	status, body, hdrs, handshakeDur, ttfb, err := s.requestDetailed(ctx, ip, u.RequestURI(), needBody)
 	if err != nil {
 		return Result{}, err
 	}
-	if s.cfg.AvailabilityCheckEnabled && status != s.cfg.ExpectedStatus {
-		return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+	if s.cfg.AvailabilityCheckEnabled {
+		if status != s.cfg.ExpectedStatus {
+			return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+		}
+		if err := verifyCDNIdentity(provider, hdrs); err != nil {
+			return Result{}, err
+		}
 	}
 	handshakeLimit := s.httpHandshakeLimit(maxLatency)
 	if handshakeDur > handshakeLimit {
@@ -979,18 +1011,16 @@ func (s *Scanner) probeHTTP(ctx context.Context, ip netip.Addr, maxLatency time.
 	if ttfb > maxLatency {
 		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", ttfb, maxLatency))
 	}
-	colo := ""
-	if len(s.cfg.Colos) > 0 {
-		if !needBody {
-			_, body, err = s.request(ctx, ip, "/cdn-cgi/trace", true)
-			if err != nil {
-				return Result{}, probeError("trace", fmt.Errorf("读取 colo: %w", err))
-			}
+	colo := extractPopFromResponse(provider, hdrs, body)
+	if colo == "" && provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) {
+		_, traceBody, err := s.request(ctx, ip, "/cdn-cgi/trace", true)
+		if err != nil {
+			return Result{}, probeError("trace", fmt.Errorf("读取 colo: %w", err))
 		}
-		colo = traceValue(body, "colo")
-		if !contains(s.cfg.Colos, strings.ToUpper(colo)) {
-			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
-		}
+		colo = strings.ToUpper(strings.TrimSpace(traceValue(traceBody, "colo")))
+	}
+	if err := s.checkColoFilters(colo); err != nil {
+		return Result{}, err
 	}
 	return Result{IP: ip, LatencyMS: ttfb.Milliseconds(), HandshakeMS: handshakeDur.Milliseconds(), Reused: false, Colo: colo, CheckedAt: time.Now().UTC()}, nil
 }
@@ -1038,12 +1068,14 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		maxUses = healthKeepAliveMaxUses
 	}
 	u, _ := url.Parse(s.cfg.CheckURL)
+	provider := hubproto.NormalizeProvider(s.cfg.Provider)
+	method := preferredProbeMethod(provider, u)
 	path := u.RequestURI()
 	if path == "" {
 		path = "/"
 	}
-	needBody := len(s.cfg.Colos) > 0 && u.Path == "/cdn-cgi/trace"
-	reqBytes := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", path, u.Host)
+	needBody := method != http.MethodHead && provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) && u.Path == "/cdn-cgi/trace"
+	reqBytes := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n", method, path, u.Host)
 
 	var (
 		hc           *healthConn
@@ -1051,6 +1083,7 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		handshakeDur time.Duration
 		status       int
 		body         string
+		hdrs         http.Header
 		ttfb         time.Duration
 		reusable     bool
 	)
@@ -1082,7 +1115,7 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 			}
 			return Result{}, probeError("http", err)
 		}
-		resp, err := http.ReadResponse(hc.reader, &http.Request{Method: http.MethodGet})
+		resp, err := http.ReadResponse(hc.reader, &http.Request{Method: method})
 		ttfb = time.Since(reqStart)
 		if err != nil {
 			_ = hc.conn.Close()
@@ -1093,16 +1126,22 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		}
 
 		// Always drain response body (bounded to 64KiB) before considering connection reuse.
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, healthKeepAliveMaxBodyBytes+1))
-		closeErr := resp.Body.Close()
-		drainedFully := readErr == nil && closeErr == nil && len(data) <= healthKeepAliveMaxBodyBytes
-		if needBody {
-			if len(data) > 32<<10 {
-				body = string(data[:32<<10])
-			} else {
-				body = string(data)
+		drainedFully := true
+		if method != http.MethodHead {
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, healthKeepAliveMaxBodyBytes+1))
+			closeErr := resp.Body.Close()
+			drainedFully = readErr == nil && closeErr == nil && len(data) <= healthKeepAliveMaxBodyBytes
+			if needBody {
+				if len(data) > 32<<10 {
+					body = string(data[:32<<10])
+				} else {
+					body = string(data)
+				}
 			}
+		} else {
+			_ = resp.Body.Close()
 		}
+		hdrs = resp.Header
 		status = resp.StatusCode
 		reusable = !resp.Close && resp.ProtoAtLeast(1, 1) && drainedFully && ctx.Err() == nil
 		break
@@ -1118,9 +1157,15 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		}
 	}
 
-	if s.cfg.AvailabilityCheckEnabled && status != s.cfg.ExpectedStatus {
-		dropConn()
-		return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+	if s.cfg.AvailabilityCheckEnabled {
+		if status != s.cfg.ExpectedStatus {
+			dropConn()
+			return Result{}, probeError("availability_status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+		}
+		if err := verifyCDNIdentity(provider, hdrs); err != nil {
+			dropConn()
+			return Result{}, err
+		}
 	}
 	if !reused {
 		handshakeLimit := s.httpHandshakeLimit(maxLatency)
@@ -1133,21 +1178,18 @@ func (s *Scanner) probeHTTPKeepAlive(ctx context.Context, ip netip.Addr, maxLate
 		dropConn()
 		return Result{}, probeError("latency", fmt.Errorf("延迟 %s 超过限制 %s", ttfb, maxLatency))
 	}
-	colo := ""
-	if len(s.cfg.Colos) > 0 {
-		if !needBody {
-			var err error
-			_, body, err = s.request(ctx, ip, "/cdn-cgi/trace", true)
-			if err != nil {
-				dropConn()
-				return Result{}, probeError("trace", fmt.Errorf("读取 colo: %w", err))
-			}
-		}
-		colo = traceValue(body, "colo")
-		if !contains(s.cfg.Colos, strings.ToUpper(colo)) {
+	colo := extractPopFromResponse(provider, hdrs, body)
+	if colo == "" && provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) {
+		_, traceBody, err := s.request(ctx, ip, "/cdn-cgi/trace", true)
+		if err != nil {
 			dropConn()
-			return Result{}, probeError("colo", fmt.Errorf("数据中心 %q 不在允许列表", colo))
+			return Result{}, probeError("trace", fmt.Errorf("读取 colo: %w", err))
 		}
+		colo = strings.ToUpper(strings.TrimSpace(traceValue(traceBody, "colo")))
+	}
+	if err := s.checkColoFilters(colo); err != nil {
+		dropConn()
+		return Result{}, err
 	}
 	if reusable && hc != nil {
 		s.returnHealthConn(ip, hc, maxUses)
@@ -1223,12 +1265,17 @@ func parsePingLatency(output string) (time.Duration, bool) {
 }
 
 func (s *Scanner) request(ctx context.Context, ip netip.Addr, path string, readBody bool) (int, string, error) {
-	status, body, _, _, err := s.requestDetailed(ctx, ip, path, readBody)
+	status, body, _, _, _, err := s.requestDetailed(ctx, ip, path, readBody)
 	return status, body, err
 }
 
-func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path string, readBody bool) (int, string, time.Duration, time.Duration, error) {
+func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path string, readBody bool) (int, string, http.Header, time.Duration, time.Duration, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
+	provider := hubproto.NormalizeProvider(s.cfg.Provider)
+	method := http.MethodGet
+	if path == u.RequestURI() {
+		method = preferredProbeMethod(provider, u)
+	}
 	host := u.Hostname()
 	serverName := s.cfg.TLSServerName
 	if serverName == "" {
@@ -1245,7 +1292,7 @@ func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path strin
 		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			kind = "timeout"
 		}
-		return 0, "", 0, 0, probeError(kind, err)
+		return 0, "", nil, 0, 0, probeError(kind, err)
 	}
 	defer conn.Close()
 	deadline := time.Now().Add(s.cfg.DialTimeout.Value())
@@ -1253,7 +1300,7 @@ func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path strin
 	if s.cfg.TLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: s.cfg.InsecureSkipVerify}) // #nosec G402: explicit opt-in configuration
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return 0, "", time.Since(hsStart), 0, probeError("tls", err)
+			return 0, "", nil, time.Since(hsStart), 0, probeError("tls", err)
 		}
 		conn = tlsConn
 	}
@@ -1262,25 +1309,25 @@ func (s *Scanner) requestDetailed(ctx context.Context, ip netip.Addr, path strin
 		path = "/"
 	}
 	reqStart := time.Now()
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, u.Host)
+	req := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-linux/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", method, path, u.Host)
 	if _, err := io.WriteString(conn, req); err != nil {
-		return 0, "", handshakeDur, 0, probeError("http", err)
+		return 0, "", nil, handshakeDur, 0, probeError("http", err)
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
 	ttfb := time.Since(reqStart)
 	if err != nil {
-		return 0, "", handshakeDur, ttfb, probeError("http", err)
+		return 0, "", nil, handshakeDur, ttfb, probeError("http", err)
 	}
 	defer resp.Body.Close()
 	body := ""
-	if readBody {
+	if readBody && method != http.MethodHead {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 		if err != nil {
-			return 0, "", handshakeDur, ttfb, probeError("http", err)
+			return 0, "", resp.Header, handshakeDur, ttfb, probeError("http", err)
 		}
 		body = string(data)
 	}
-	return resp.StatusCode, body, handshakeDur, ttfb, nil
+	return resp.StatusCode, body, resp.Header, handshakeDur, ttfb, nil
 }
 
 var nonHubSlugRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
@@ -1330,32 +1377,16 @@ func (s *Scanner) readPrefixes(ctx context.Context) ([]netip.Prefix, error) {
 			s.logger.Warn("IP 来源读取失败", "source", source, "error", err)
 			continue
 		}
-		parsed, ignored := 0, 0
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-			for _, field := range strings.Fields(line) {
-				prefix, parseErr := netip.ParsePrefix(field)
-				if parseErr != nil {
-					addr, addrErr := netip.ParseAddr(field)
-					if addrErr != nil {
-						ignored++
-						continue
-					}
-					prefix = netip.PrefixFrom(addr, addr.BitLen())
-				}
-				if (s.cfg.IPVersion == 4) != prefix.Addr().Is4() {
-					ignored++
-					continue
-				}
-				prefix = prefix.Masked()
-				if _, ok := seen[prefix]; !ok {
-					seen[prefix] = struct{}{}
-					prefixes = append(prefixes, prefix)
-					parsed++
-				}
+		parsedPrefixes, ignored := parsePrefixesFromSource(data, s.cfg.Provider, s.cfg.IPVersion)
+		parsed := 0
+		for _, prefix := range parsedPrefixes {
+			if _, ok := seen[prefix]; !ok {
+				seen[prefix] = struct{}{}
+				prefixes = append(prefixes, prefix)
+				parsed++
 			}
 		}
-		s.logger.Info("IP 来源已载入", "source", source, "parsed", parsed, "ignored", ignored)
+		s.logger.Info("IP 来源已载入", "source", source, "provider", hubproto.NormalizeProvider(s.cfg.Provider), "parsed", parsed, "ignored", ignored)
 	}
 	if len(prefixes) == 0 {
 		return nil, errors.New("所有 IP 来源均不可用或没有匹配的 CIDR")

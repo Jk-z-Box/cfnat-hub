@@ -43,16 +43,17 @@ func profileSlug(name string) string {
 
 // SyncState tracks the last 3-list state pushed by the server so local vs remote entries stay loop-free.
 type SyncState struct {
-	LastRegionKey           string   `json:"last_region_key"`
-	Version                 int64    `json:"version"`
-	LastRegionPolicyVersion int64    `json:"last_region_policy_version,omitempty"`
-	RemoteBlacklist         []string `json:"remote_blacklist"`
-	RemoteForceTest         []string `json:"remote_force_test"`
-	RemoteExempt            []string `json:"remote_exempt"`
-	BlacklistResetAt        int64    `json:"blacklist_reset_at,omitempty"`
-	ForceTestResetAt        int64    `json:"force_test_reset_at,omitempty"`
-	ExemptResetAt           int64    `json:"exempt_reset_at,omitempty"`
-	LastSyncAt              string   `json:"last_sync_at,omitempty"`
+	LastRegionKey           string               `json:"last_region_key"`
+	Version                 int64                `json:"version"`
+	LastRegionPolicyVersion int64                `json:"last_region_policy_version,omitempty"`
+	RemoteBlacklist         []string             `json:"remote_blacklist"`
+	RemoteForceTest         []string             `json:"remote_force_test"`
+	RemoteExempt            []string             `json:"remote_exempt"`
+	BlacklistResetAt        int64                `json:"blacklist_reset_at,omitempty"`
+	ForceTestResetAt        int64                `json:"force_test_reset_at,omitempty"`
+	ExemptResetAt           int64                `json:"exempt_reset_at,omitempty"`
+	LastSyncAt              string               `json:"last_sync_at,omitempty"`
+	Channels                map[string]SyncState `json:"channels,omitempty"`
 }
 
 // Status captures the live node hub connection status for the Web UI and SSE stream.
@@ -95,7 +96,7 @@ type Status struct {
 type Callbacks struct {
 	GetConfig         func() config.Config
 	SaveToken         func(token string) error
-	GetLocalLists     func() (blacklist, forceTest, exempt []string)
+	GetLocalLists     func(channel string) (blacklist, forceTest, exempt []string)
 	ApplySyncLists    func(syncPayload hubproto.RegionListsSyncPayload) error
 	ApplyRegionConfig func(syncPayload hubproto.RegionConfigSyncPayload) error
 	HandleNodeRPC     func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload
@@ -470,27 +471,42 @@ func syncListsEnabled(nh config.NodeHubConfig) bool {
 	return nh.SyncLists || nh.SyncBlacklist || nh.SyncExempt
 }
 
-// GetSyncState returns a copy of the last synced remote 3-list state.
+// GetSyncState returns a copy of the last synced remote 3-list state for cloudflare.
 func (c *Client) GetSyncState() SyncState {
+	return c.GetChannelSyncState(hubproto.ProviderCloudflare)
+}
+
+// GetChannelSyncState returns a copy of the last synced remote 3-list state for channel ch.
+func (c *Client) GetChannelSyncState(ch string) SyncState {
+	p := hubproto.NormalizeProvider(ch)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	src := c.syncState
+	if p != hubproto.ProviderCloudflare {
+		if c.syncState.Channels == nil {
+			return SyncState{}
+		}
+		src = c.syncState.Channels[p]
+	}
 	return SyncState{
-		LastRegionKey:    c.syncState.LastRegionKey,
-		Version:          c.syncState.Version,
-		RemoteBlacklist:  append([]string(nil), c.syncState.RemoteBlacklist...),
-		RemoteForceTest:  append([]string(nil), c.syncState.RemoteForceTest...),
-		RemoteExempt:     append([]string(nil), c.syncState.RemoteExempt...),
-		BlacklistResetAt: c.syncState.BlacklistResetAt,
-		ForceTestResetAt: c.syncState.ForceTestResetAt,
-		ExemptResetAt:    c.syncState.ExemptResetAt,
-		LastSyncAt:       c.syncState.LastSyncAt,
+		LastRegionKey:           src.LastRegionKey,
+		Version:                 src.Version,
+		LastRegionPolicyVersion: src.LastRegionPolicyVersion,
+		RemoteBlacklist:         append([]string(nil), src.RemoteBlacklist...),
+		RemoteForceTest:         append([]string(nil), src.RemoteForceTest...),
+		RemoteExempt:            append([]string(nil), src.RemoteExempt...),
+		BlacklistResetAt:        src.BlacklistResetAt,
+		ForceTestResetAt:        src.ForceTestResetAt,
+		ExemptResetAt:           src.ExemptResetAt,
+		LastSyncAt:              src.LastSyncAt,
 	}
 }
 
 // RecordAppliedSync persists the updated remote sync baseline after App applies it.
 func (c *Client) RecordAppliedSync(syncPayload hubproto.RegionListsSyncPayload) {
+	p := hubproto.NormalizeProvider(syncPayload.Channel)
 	ts := time.Now().Format(time.RFC3339)
-	st := SyncState{
+	entry := SyncState{
 		LastRegionKey:    syncPayload.RegionKey,
 		Version:          syncPayload.Version,
 		RemoteBlacklist:  append([]string(nil), syncPayload.Blacklist...),
@@ -502,14 +518,26 @@ func (c *Client) RecordAppliedSync(syncPayload hubproto.RegionListsSyncPayload) 
 		LastSyncAt:       ts,
 	}
 	c.mu.Lock()
-	c.syncState = st
-	c.lastSyncAt = ts
-	c.policy = syncPayload.ConflictPolicy
-	if syncPayload.BlacklistQuorum > 0 {
-		c.blacklistQuorum = syncPayload.BlacklistQuorum
+	if p == hubproto.ProviderCloudflare {
+		entry.LastRegionPolicyVersion = c.syncState.LastRegionPolicyVersion
+		entry.Channels = c.syncState.Channels
+		c.syncState = entry
+		c.lastSyncAt = ts
+		c.policy = syncPayload.ConflictPolicy
+		if syncPayload.BlacklistQuorum > 0 {
+			c.blacklistQuorum = syncPayload.BlacklistQuorum
+		}
+	} else {
+		if c.syncState.Channels == nil {
+			c.syncState.Channels = map[string]SyncState{}
+		}
+		prev := c.syncState.Channels[p]
+		entry.LastRegionPolicyVersion = prev.LastRegionPolicyVersion
+		c.syncState.Channels[p] = entry
 	}
+	toSave := c.syncState
 	c.mu.Unlock()
-	_ = c.saveSyncState(st)
+	_ = c.saveSyncState(toSave)
 }
 
 // ClearSyncBaseline clears local sync baseline and pending offline queue.
@@ -547,6 +575,16 @@ func (c *Client) SendLiveRuntime(data json.RawMessage) bool {
 	return c.sendEnvelope(hubproto.TypeNodeRuntimePush, hubproto.NodeRuntimePushPayload{Data: data})
 }
 
+// SendLiveRuntimeMulti pushes a channel-scoped live runtime snapshot plus multi-channel summaries.
+func (c *Client) SendLiveRuntimeMulti(channel string, data json.RawMessage, channels map[string]json.RawMessage) bool {
+	ch := hubproto.NormalizeProvider(channel)
+	return c.sendEnvelope(hubproto.TypeNodeRuntimePush, hubproto.NodeRuntimePushPayload{
+		Channel:  ch,
+		Data:     data,
+		Channels: channels,
+	})
+}
+
 // SendLiveLogs pushes a batch of real-time log lines without blocking critical hub messages.
 func (c *Client) SendLiveLogs(lines []string, reset bool) bool {
 	if len(lines) == 0 && !reset {
@@ -569,9 +607,15 @@ func (c *Client) ReportPayload(rep hubproto.ListsReportPayload) {
 		return
 	}
 	if rep.MinMBps <= 0 {
-		rep.MinMBps = fullCfg.PostPoolSpeedTest.MinMBps
+		rep.MinMBps = fullCfg.ChannelView(rep.Channel).PostPoolSpeedTest.MinMBps
 	}
-	st := c.GetSyncState()
+	ch := hubproto.NormalizeProvider(rep.Channel)
+	if ch == hubproto.ProviderCloudflare {
+		rep.Channel = ""
+	} else {
+		rep.Channel = ch
+	}
+	st := c.GetChannelSyncState(ch)
 	rep.LastBlacklistResetAt = st.BlacklistResetAt
 	rep.LastForceTestResetAt = st.ForceTestResetAt
 	rep.LastExemptResetAt = st.ExemptResetAt
@@ -666,7 +710,7 @@ func (c *Client) localOnlyLists() (outBL, outFT, outEX []string) {
 	if c.cb.GetLocalLists == nil {
 		return nil, nil, nil
 	}
-	curBL, curFT, curEX := c.cb.GetLocalLists()
+	curBL, curFT, curEX := c.cb.GetLocalLists(hubproto.ProviderCloudflare)
 	st := c.GetSyncState()
 	oldBL := toSet(st.RemoteBlacklist)
 	oldFT := toSet(st.RemoteForceTest)
@@ -882,7 +926,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		LastBlacklistResetAt:    syncSt.BlacklistResetAt,
 		LastForceTestResetAt:    syncSt.ForceTestResetAt,
 		LastExemptResetAt:       syncSt.ExemptResetAt,
-		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream},
+		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream, hubproto.CapMultiCDN},
 		LastRegionPolicyVersion: syncSt.LastRegionPolicyVersion,
 	})
 	if err != nil {
@@ -1231,6 +1275,7 @@ func (c *Client) handleRegionConfigSync(rc hubproto.RegionConfigSyncPayload) {
 		return
 	}
 	ack := hubproto.RegionConfigAckPayload{
+		Channel:   rc.Channel,
 		RegionKey: rc.RegionKey,
 		Version:   rc.Policy.Version,
 		UpdatedAt: time.Now().UTC(),
@@ -1238,11 +1283,21 @@ func (c *Client) handleRegionConfigSync(rc hubproto.RegionConfigSyncPayload) {
 	if err := c.cb.ApplyRegionConfig(rc); err != nil {
 		ack.Applied = false
 		ack.Error = err.Error()
-		c.logger.Warn("应用管理端地区统一配置失败", "region", rc.RegionKey, "version", rc.Policy.Version, "error", err)
+		c.logger.Warn("应用管理端地区统一配置失败", "channel", rc.Channel, "region", rc.RegionKey, "version", rc.Policy.Version, "error", err)
 	} else {
 		ack.Applied = true
+		p := hubproto.NormalizeProvider(rc.Channel)
 		c.mu.Lock()
-		c.syncState.LastRegionPolicyVersion = rc.Policy.Version
+		if p == hubproto.ProviderCloudflare {
+			c.syncState.LastRegionPolicyVersion = rc.Policy.Version
+		} else {
+			if c.syncState.Channels == nil {
+				c.syncState.Channels = map[string]SyncState{}
+			}
+			entry := c.syncState.Channels[p]
+			entry.LastRegionPolicyVersion = rc.Policy.Version
+			c.syncState.Channels[p] = entry
+		}
 		st := c.syncState
 		c.mu.Unlock()
 		_ = c.saveSyncState(st)

@@ -128,8 +128,8 @@ func TestRemoteConfigV2AndRawConfigFileGuardrails(t *testing.T) {
 	if err := json.Unmarshal(getResp.Data, &view); err != nil {
 		t.Fatal(err)
 	}
-	if view.SchemaVersion != 4 {
-		t.Fatalf("expected schema_version 4, got %d", view.SchemaVersion)
+	if view.SchemaVersion != 5 {
+		t.Fatalf("expected schema_version 5, got %d", view.SchemaVersion)
 	}
 
 	// 2. set_config updates v2 fields cleanly.
@@ -593,8 +593,8 @@ func TestJitterVarianceAndDialPenaltyFeedback(t *testing.T) {
 
 	// 3. Verify RemoteConfigView SchemaVersion=4 and proxy config patch hot-update.
 	view := buildRemoteConfigView(a.cfg)
-	if view.SchemaVersion != 4 || !view.ProxyHedgeEnabled || view.ProxyHedgeWidth != 3 || view.ProxyJitterPenaltyWeight != 1.5 {
-		t.Fatalf("unexpected v4 RemoteConfigView: %+v", view)
+	if view.SchemaVersion != 5 || !view.ProxyHedgeEnabled || view.ProxyHedgeWidth != 3 || view.ProxyJitterPenaltyWeight != 1.5 {
+		t.Fatalf("unexpected v5 RemoteConfigView: %+v", view)
 	}
 	en := false
 	delay := 200

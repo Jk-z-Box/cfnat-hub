@@ -138,6 +138,15 @@ type lowSpeedStrike struct {
 }
 
 type App struct {
+	parent                 *App
+	isSecondary            bool
+	channelID              string
+	channelsMu             sync.Mutex
+	configFileMu           sync.Mutex
+	channels               map[string]*App
+	chanCancel             context.CancelFunc
+	chanRunning            bool
+	speedSem               chan struct{}
 	cfg                    config.Config
 	logger                 *slog.Logger
 	scanner                *scanner.Scanner
@@ -199,7 +208,10 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		state.PinnedHealth = map[string]PinnedHealthState{}
 	}
 	app := &App{
-		cfg: cfg, logger: logger, scanner: s,
+		channelID:      hubproto.ProviderCloudflare,
+		speedSem:       make(chan struct{}, 1),
+		channels:       make(map[string]*App),
+		cfg:            cfg, logger: logger, scanner: s,
 		proxy:          proxy.New(cfg.Listen, cfg.TargetPort, cfg.DialTimeout.Value(), logger),
 		dns:            cloudflare.New(cfg.DNS),
 		liveWatch:      newNodeLiveWatch(),
@@ -231,12 +243,13 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		SaveToken: func(token string) error {
 			return app.saveHubToken(token)
 		},
-		GetLocalLists: func() ([]string, []string, []string) {
-			app.mu.Lock()
-			defer app.mu.Unlock()
-			return append([]string(nil), app.cfg.IPBlacklist...),
-				append([]string(nil), app.cfg.PostPoolSpeedTest.ForceTestList...),
-				append([]string(nil), app.cfg.PostPoolSpeedTest.ExemptList...)
+		GetLocalLists: func(ch string) ([]string, []string, []string) {
+			target := app.channel(ch)
+			target.mu.Lock()
+			defer target.mu.Unlock()
+			return append([]string(nil), target.cfg.IPBlacklist...),
+				append([]string(nil), target.cfg.PostPoolSpeedTest.ForceTestList...),
+				append([]string(nil), target.cfg.PostPoolSpeedTest.ExemptList...)
 		},
 		ApplySyncLists: func(syncPayload hubproto.RegionListsSyncPayload) error {
 			return app.applyHubSyncLists(context.Background(), syncPayload)
@@ -254,16 +267,19 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 			app.logger.Info("已从管理端更新共享 IP 源缓存", "profiles", updatedProfiles)
 			app.broadcastState()
 			if len(updatedProfiles) > 0 {
-				app.mu.Lock()
-				needScan := (len(app.pool) == 0 || !app.state.Scan.Completed) && !app.scanPaused
-				rctx := app.runCtx
-				app.mu.Unlock()
-				if needScan && rctx != nil {
-					go func() {
-						if err := app.rescan(rctx, "hub_ip_sources"); err != nil && !errors.Is(err, errScanInProgress) && !errors.Is(err, errScanPaused) {
-							app.logger.Warn("收到管理端 IP 源后自动扫描失败", "error", err)
-						}
-					}()
+				for _, chApp := range app.allChannelApps() {
+					chApp.mu.Lock()
+					needScan := chApp.chanRunning && (len(chApp.pool) == 0 || !chApp.state.Scan.Completed) && !chApp.scanPaused
+					rctx := chApp.runCtx
+					chApp.mu.Unlock()
+					if needScan && rctx != nil {
+						target := chApp
+						go func() {
+							if err := target.rescan(rctx, "hub_ip_sources"); err != nil && !errors.Is(err, errScanInProgress) && !errors.Is(err, errScanPaused) {
+								target.logger.Warn("收到管理端 IP 源后自动扫描失败", "error", err)
+							}
+						}()
+					}
 				}
 			}
 		},
@@ -280,6 +296,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 			})
 		},
 	})
+	app.initSecondaryChannels()
 	return app
 }
 
@@ -317,7 +334,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.hubClient.Start(ctx)
 		defer a.hubClient.Stop()
 	}
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 4)
 	if a.cfg.Web.Enabled {
 		webReady := make(chan error, 1)
 		go func() { errCh <- a.serveWeb(ctx, webReady) }()
@@ -326,30 +343,52 @@ func (a *App) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	proxyReady := make(chan error, 1)
-	go func() { errCh <- a.proxy.Serve(ctx, proxyReady) }()
-	if err := <-proxyReady; err != nil {
-		a.setStatus("error")
-		return err
+	a.initSecondaryChannels()
+	if a.cfg.Update.CheckEnabled {
+		go func() {
+			ticker := time.NewTicker(a.cfg.Update.CheckInterval.Value())
+			defer ticker.Stop()
+			a.checkUpdate(ctx)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					a.checkUpdate(ctx)
+				}
+			}
+		}()
 	}
-	go func() {
-		if err := a.rescan(ctx, "startup"); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, errScanInProgress) {
-				return
-			}
-			a.logger.Error("初始扫描失败，服务保持运行并将在后台重试", "error", err, "retry_after", a.cfg.HealthInterval.Value())
+
+	stagger := time.Duration(0)
+	for _, chApp := range a.allChannelApps() {
+		ch := chApp.channelIDName()
+		if !a.cfg.ChannelEnabled(ch) {
+			chApp.mu.Lock()
+			chApp.state.Status = "disabled"
+			chApp.mu.Unlock()
+			chApp.saveState()
+			continue
 		}
-	}()
-	go a.maintain(ctx)
+		if err := chApp.startChannelRuntime(ctx, stagger); err != nil {
+			chApp.logger.Error("通道启动失败", "channel", ch, "error", err)
+			if ch == hubproto.ProviderCloudflare {
+				return err
+			}
+			continue
+		}
+		stagger += 3 * time.Second
+	}
 	select {
 	case <-ctx.Done():
-		a.setStatus("stopped")
+		for _, chApp := range a.allChannelApps() {
+			chApp.stopChannelRuntime("stopped")
+		}
 		return nil
 	case err := <-errCh:
-		a.setStatus("error")
+		for _, chApp := range a.allChannelApps() {
+			chApp.stopChannelRuntime("error")
+		}
 		return err
 	}
 }
@@ -370,10 +409,9 @@ func (a *App) maintain(ctx context.Context) {
 	blacklistSpeedTicker := time.NewTicker(time.Minute)
 	var updateC <-chan time.Time
 	var updateTicker *time.Ticker
-	if a.cfg.Update.CheckEnabled {
+	if !a.isSecondary && a.cfg.Update.CheckEnabled {
 		updateTicker = time.NewTicker(a.cfg.Update.CheckInterval.Value())
 		updateC = updateTicker.C
-		go a.checkUpdate(ctx)
 	}
 	defer monitorTimer.Stop()
 	defer retryTicker.Stop()
@@ -552,9 +590,24 @@ func (a *App) rescan(ctx context.Context, reason string) error {
 	}
 	a.saveState()
 
-	results, err := scannerRef.ScanProgress(ctx, func(partial []scanner.Result) {
-		a.applyScanProgress(reason, partial)
-	})
+	var scanResults []scanner.Result
+	var scanErr error
+	if scanCfg.SpeedTest.Enabled {
+		releaseSpeed, lockErr := a.acquireSpeedSlot(ctx)
+		if lockErr != nil {
+			scanErr = lockErr
+		} else {
+			scanResults, scanErr = scannerRef.ScanProgress(ctx, func(partial []scanner.Result) {
+				a.applyScanProgress(reason, partial)
+			})
+			releaseSpeed()
+		}
+	} else {
+		scanResults, scanErr = scannerRef.ScanProgress(ctx, func(partial []scanner.Result) {
+			a.applyScanProgress(reason, partial)
+		})
+	}
+	results, err := scanResults, scanErr
 	if err != nil {
 		a.mu.Lock()
 		a.state.Scan.InProgress = false
@@ -1090,11 +1143,11 @@ func (a *App) applyBlacklistNow() (int, bool) {
 
 func (a *App) clearManagedIPLists(ctx context.Context) error {
 	for _, key := range []string{"ip_blacklist", "post_pool_speed_test_exempt_list", "post_pool_speed_test_force_test_list"} {
-		if err := config.Set(a.configPath, key, ""); err != nil {
+		if err := a.setConfigKey(key, ""); err != nil {
 			return err
 		}
 	}
-	cfg, err := config.Load(a.configPath)
+	cfg, err := a.loadChannelConfig()
 	if err != nil {
 		return err
 	}
@@ -1146,6 +1199,11 @@ func (a *App) runPostPoolSpeedTest(ctx context.Context) bool {
 		return false
 	}
 	a.logger.Info("开始入池后逐个测速筛选", "targets", len(testPool), "skipped_exempt", skipped, "min_mbps", cfg.PostPoolSpeedTest.MinMBps, "timeout", cfg.PostPoolSpeedTest.Timeout.Value(), "auto_blacklist", cfg.PostPoolSpeedTest.AutoBlacklist)
+	releaseSpeed, lockErr := a.acquireSpeedSlot(ctx)
+	if lockErr != nil {
+		return false
+	}
+	defer releaseSpeed()
 	dnsNeedsSync := false
 	passedExempt := make([]netip.Addr, 0)
 	for i, result := range testPool {
@@ -1309,25 +1367,27 @@ func (a *App) addPostPoolSpeedExemptIPs(ips []netip.Addr) bool {
 	}
 	exempt := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
 	a.mu.Unlock()
-	if err := config.Set(a.configPath, "post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
+	if err := a.setConfigKey("post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
 		a.logger.Error("入池后测速免测名单写入失败", "count", len(added), "error", err)
 		return false
 	}
-	if cfg, err := config.Load(a.configPath); err == nil {
+	if cfg, err := a.loadChannelConfig(); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
 		a.replaceScannerLocked(cfg)
 		a.mu.Unlock()
 	}
 	for _, ip := range added {
-		a.logger.Info("入池后测速达标 IP 已加入免测速名单", "ip", ip.String())
+		if a.logger != nil {
+			a.logger.Info("入池后测速达标 IP 已加入免测速名单", "ip", ip.String())
+		}
 	}
 	if a.hubClient != nil {
 		addedStr := make([]string, 0, len(added))
 		for _, ip := range added {
 			addedStr = append(addedStr, ip.String())
 		}
-		a.hubClient.ReportPayload(hubproto.ListsReportPayload{AddExempt: addedStr})
+		a.reportListsPayload(hubproto.ListsReportPayload{AddExempt: addedStr})
 	}
 	return true
 }
@@ -1365,6 +1425,11 @@ func (a *App) runBlacklistSpeedTest(ctx context.Context, cfg config.Config) {
 		concurrency = len(ips)
 	}
 	a.logger.Info("开始黑名单 IP 定时测速", "candidates", len(ips), "concurrency", concurrency, "min_mbps", cfg.PostPoolSpeedTest.MinMBps, "timeout", cfg.BlacklistSpeedTest.Timeout.Value())
+	releaseSpeed, lockErr := a.acquireSpeedSlot(ctx)
+	if lockErr != nil {
+		return
+	}
+	defer releaseSpeed()
 	a.mu.Lock()
 	scannerRef := a.scanner
 	a.mu.Unlock()
@@ -1447,17 +1512,17 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr, restoredSpeeds map[s
 	forceTest := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
 	a.cfg.IPBlacklist = newBlacklist
 	a.mu.Unlock()
-	if err := config.Set(a.configPath, "ip_blacklist", strings.Join(newBlacklist, "\n")); err != nil {
+	if err := a.setConfigKey("ip_blacklist", strings.Join(newBlacklist, "\n")); err != nil {
 		a.logger.Error("黑名单 IP 达标解除失败", "restored", len(restored), "error", err)
 		return
 	}
-	if err := config.Set(a.configPath, "post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
+	if err := a.setConfigKey("post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
 		a.logger.Error("黑名单恢复 IP 从免测速名单移除失败", "restored", len(restored), "error", err)
 	}
-	if err := config.Set(a.configPath, "post_pool_speed_test_force_test_list", strings.Join(forceTest, "\n")); err != nil {
+	if err := a.setConfigKey("post_pool_speed_test_force_test_list", strings.Join(forceTest, "\n")); err != nil {
 		a.logger.Error("黑名单恢复 IP 写入入池不免测速名单失败", "restored", len(restored), "error", err)
 	}
-	if cfg, err := config.Load(a.configPath); err == nil {
+	if cfg, err := a.loadChannelConfig(); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
 		a.scanner = scanner.New(cfg, a.logger)
@@ -1469,7 +1534,7 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr, restoredSpeeds map[s
 		for _, ip := range restored {
 			moveStr = append(moveStr, ip.String())
 		}
-		a.hubClient.ReportPayload(hubproto.ListsReportPayload{
+		a.reportListsPayload(hubproto.ListsReportPayload{
 			MoveToForceTest: moveStr,
 			RecoveredSpeeds: restoredSpeeds,
 		})
@@ -1553,9 +1618,9 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 
 	a.proxy.Update(newPool)
 	if blacklistChanged {
-		if err := config.Set(a.configPath, "ip_blacklist", strings.Join(blacklist, "\n")); err != nil {
+		if err := a.setConfigKey("ip_blacklist", strings.Join(blacklist, "\n")); err != nil {
 			a.logger.Error("入池后测速自动写入黑名单失败", "ip", ip.String(), "error", err)
-		} else if cfg, err := config.Load(a.configPath); err == nil {
+		} else if cfg, err := a.loadChannelConfig(); err == nil {
 			a.mu.Lock()
 			a.cfg = cfg
 			a.replaceScannerLocked(cfg)
@@ -1566,14 +1631,14 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 				if forceChanged {
 					rep.RemoveForceTest = []string{ip.String()}
 				}
-				a.hubClient.ReportPayload(rep)
+				a.reportListsPayload(rep)
 			}
 		}
 	}
 	if forceChanged {
-		if err := config.Set(a.configPath, "post_pool_speed_test_force_test_list", strings.Join(forceTest, "\n")); err != nil {
+		if err := a.setConfigKey("post_pool_speed_test_force_test_list", strings.Join(forceTest, "\n")); err != nil {
 			a.logger.Error("入池不免测速 IP 迁移黑名单后更新名单失败", "ip", ip.String(), "error", err)
-		} else if cfg, err := config.Load(a.configPath); err == nil {
+		} else if cfg, err := a.loadChannelConfig(); err == nil {
 			a.mu.Lock()
 			a.cfg = cfg
 			a.replaceScannerLocked(cfg)
@@ -2263,7 +2328,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 		a.logger.Warn("免测速固定 IP 长期停留冷却池，已从免测速名单移除", "evicted", len(ips), "ips", strings.Join(ips, ","))
 		a.persistPostPoolExemptList()
 		if a.hubClient != nil {
-			a.hubClient.ReportPayload(hubproto.ListsReportPayload{EvictExempt: ips})
+			a.reportListsPayload(hubproto.ListsReportPayload{EvictExempt: ips})
 		}
 	}
 	if reordered {
@@ -2410,11 +2475,11 @@ func (a *App) persistPostPoolExemptList() {
 	a.mu.Lock()
 	exempt := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
 	a.mu.Unlock()
-	if err := config.Set(a.configPath, "post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
+	if err := a.setConfigKey("post_pool_speed_test_exempt_list", strings.Join(exempt, "\n")); err != nil {
 		a.logger.Error("免测速名单写入失败", "error", err)
 		return
 	}
-	if cfg, err := config.Load(a.configPath); err == nil {
+	if cfg, err := a.loadChannelConfig(); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
 		a.replaceScannerLocked(cfg)
@@ -2515,7 +2580,7 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 			a.logger.Warn("免测速固定 IP 长期停留冷却池，已从免测速名单移除", "evicted", len(ips), "ips", strings.Join(ips, ","))
 			a.persistPostPoolExemptList()
 			if a.hubClient != nil {
-				a.hubClient.ReportPayload(hubproto.ListsReportPayload{EvictExempt: ips})
+				a.reportListsPayload(hubproto.ListsReportPayload{EvictExempt: ips})
 			}
 			a.saveState()
 		}
@@ -2769,6 +2834,9 @@ func (a *App) broadcastState() {
 	a.eventSeq++
 	a.eventCond.Broadcast()
 	a.eventMu.Unlock()
+	if a.parent != nil {
+		a.notifyParentBroadcast()
+	}
 }
 
 func (a *App) waitStateChange(ctx context.Context, last uint64) uint64 {

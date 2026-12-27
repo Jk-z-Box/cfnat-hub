@@ -697,13 +697,21 @@ func (h *hubStore) removeNodeVotesLocked(regionKey, nodeID string) {
 }
 
 func (h *hubStore) countNodesInRegionLocked(regionKey string) int {
+	baseKey, _ := hubproto.SplitRegionProviderKey(regionKey)
 	cnt := 0
 	for _, n := range h.nodes {
-		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == regionKey {
+		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == baseKey {
 			cnt++
 		}
 	}
 	return cnt
+}
+
+func (h *hubStore) hasRegionKey(regionKey string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.regions[regionKey]
+	return ok
 }
 
 func (h *hubStore) touchNodeLastSeen(nodeID, remoteIP, connMode, version string) {
@@ -878,7 +886,8 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 	if !reg.IsSet() {
 		return "", false, false, nil
 	}
-	key := reg.Key()
+	ch := hubproto.NormalizeProvider(report.Channel)
+	key := hubproto.RegionProviderKey(reg.Key(), ch)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1406,6 +1415,9 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	if p.ProxyHedgeWidth != nil && (*p.ProxyHedgeWidth < 2 || *p.ProxyHedgeWidth > 4) {
 		return errors.New("最大抢跑并发路数必须在 2–4 之间。")
 	}
+	if p.SpeedMaxBytes != nil && (*p.SpeedMaxBytes < 0 || *p.SpeedMaxBytes > 512<<20) {
+		return errors.New("单次测速流量上限必须在 0–512MB 之间。")
+	}
 	if p.ProxyJitterPenaltyWeight != nil && (*p.ProxyJitterPenaltyWeight < 0 || *p.ProxyJitterPenaltyWeight > 3.0) {
 		return errors.New("抖动评分惩罚权重必须在 0.0–3.0 之间。")
 	}
@@ -1413,7 +1425,8 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 }
 
 func (h *hubStore) setRegionPolicy(regionKey string, incoming hubproto.RegionNodePolicy, clearSpeedToken bool) (hubproto.RegionConfigSyncPayload, error) {
-	reg := region.ParseKey(regionKey)
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
+	reg := region.ParseKey(baseKey)
 	if !reg.IsSet() {
 		return hubproto.RegionConfigSyncPayload{}, errors.New("无效的地区分组。")
 	}
@@ -1422,7 +1435,7 @@ func (h *hubStore) setRegionPolicy(regionKey string, incoming hubproto.RegionNod
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	key := reg.Key()
+	key := hubproto.RegionProviderKey(reg.Key(), ch)
 	g := h.regions[key]
 	if g == nil {
 		g = &RegionGroup{Region: reg}
@@ -1456,8 +1469,13 @@ func (h *hubStore) setRegionPolicy(regionKey string, incoming hubproto.RegionNod
 		return hubproto.RegionConfigSyncPayload{}, err
 	}
 	out := cp
+	syncCh := ""
+	if ch != hubproto.ProviderCloudflare {
+		syncCh = ch
+	}
 	return hubproto.RegionConfigSyncPayload{
-		RegionKey: key,
+		Channel:   syncCh,
+		RegionKey: reg.Key(),
 		Policy:    &out,
 	}, nil
 }
@@ -1469,10 +1487,16 @@ func (h *hubStore) exportRegionConfig(regionKey string) *hubproto.RegionConfigSy
 	if g == nil || g.Policy == nil {
 		return nil
 	}
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
+	syncCh := ""
+	if ch != hubproto.ProviderCloudflare {
+		syncCh = ch
+	}
 	cp := *g.Policy
 	cp.SpeedTokenSet = cp.SpeedToken != nil && *cp.SpeedToken != ""
 	return &hubproto.RegionConfigSyncPayload{
-		RegionKey: regionKey,
+		Channel:   syncCh,
+		RegionKey: baseKey,
 		Policy:    &cp,
 	}
 }
@@ -1491,8 +1515,14 @@ func (h *hubStore) exportRegionLists(regionKey string) hubproto.RegionListsSyncP
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	clampAuthConfig(&h.auth)
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
+	syncCh := ""
+	if ch != hubproto.ProviderCloudflare {
+		syncCh = ch
+	}
 	payload := hubproto.RegionListsSyncPayload{
-		RegionKey:       regionKey,
+		Channel:         syncCh,
+		RegionKey:       baseKey,
 		ConflictPolicy:  h.auth.ConflictPolicy,
 		BlacklistQuorum: h.auth.BlacklistQuorum,
 		Blacklist:       []string{},
@@ -1542,15 +1572,17 @@ type PendingVoteView struct {
 }
 
 type RegionViewGroup struct {
-	Key          string
-	Region       region.Region
-	Version      int64
-	UpdatedAt    time.Time
-	Blacklist    []*RegionIPEntry
-	ForceTest    []*RegionIPEntry
-	Exempt       []*RegionIPEntry
-	PendingVotes []PendingVoteView
-	Policy       *hubproto.RegionNodePolicy
+	Key           string
+	BaseRegionKey string
+	Channel       string
+	Region        region.Region
+	Version       int64
+	UpdatedAt     time.Time
+	Blacklist     []*RegionIPEntry
+	ForceTest     []*RegionIPEntry
+	Exempt        []*RegionIPEntry
+	PendingVotes  []PendingVoteView
+	Policy        *hubproto.RegionNodePolicy
 }
 
 func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
@@ -1565,12 +1597,15 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 			continue
 		}
 		ensureGroupMaps(g)
+		baseKey, ch := hubproto.SplitRegionProviderKey(k)
 		vg := RegionViewGroup{
-			Key:       k,
-			Region:    g.Region,
-			Version:   g.Version,
-			UpdatedAt: g.UpdatedAt,
-			Policy:    g.Policy.SanitizedCopy(),
+			Key:           k,
+			BaseRegionKey: baseKey,
+			Channel:       ch,
+			Region:        g.Region,
+			Version:       g.Version,
+			UpdatedAt:     g.UpdatedAt,
+			Policy:        g.Policy.SanitizedCopy(),
 		}
 		regionMatch := q != "" && strings.Contains(strings.ToLower(g.Region.DisplayLabel()+" "+k), q)
 		for _, e := range g.Entries {

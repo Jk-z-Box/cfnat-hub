@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,6 +60,7 @@ type SpeedTestConfig struct {
 	Mode          string   `json:"mode,omitempty"`
 	URL           string   `json:"url"`
 	Token         string   `json:"token,omitempty"`
+	MaxBytes      int64    `json:"max_bytes,omitempty"`
 	Streams       int      `json:"streams,omitempty"`
 	Warmup        Duration `json:"warmup"`
 	EarlyStop     bool     `json:"early_stop"`
@@ -159,62 +159,66 @@ func RandomDeviceName() string {
 }
 
 type Config struct {
-	ConfigVersion              int                      `json:"config_version"`
-	Listen                     string                   `json:"listen"`
-	IPVersion                  int                      `json:"ip_version"`
-	IPSources                  []string                 `json:"ip_sources"`
-	IPBlacklist                []string                 `json:"ip_blacklist"`
-	RandomIPs                  bool                     `json:"random_ips"`
-	MaxCandidates              int                      `json:"max_candidates"`
-	ValidIPCount               int                      `json:"valid_ip_count"`
-	PoolSize                   int                      `json:"pool_size"`
-	MinHealthyCount            int                      `json:"min_healthy_count"`
-	Concurrency                int                      `json:"concurrency"`
-	ScanProbeConcurrency       int                      `json:"scan_probe_concurrency"`
-	HealthConcurrencyEnabled   bool                     `json:"health_concurrency_enabled"`
-	HealthConcurrency          int                      `json:"health_concurrency"`
-	HealthLatencyMultiplier    float64                  `json:"health_latency_multiplier"`
-	RecoveryConcurrencyEnabled bool                     `json:"recovery_concurrency_enabled"`
-	RecoveryConcurrency        int                      `json:"recovery_concurrency"`
-	TargetPort                 int                      `json:"target_port"`
-	TLS                        bool                     `json:"tls"`
-	TLSServerName              string                   `json:"tls_server_name"`
-	InsecureSkipVerify         bool                     `json:"insecure_skip_verify"`
-	AvailabilityCheckEnabled   bool                     `json:"availability_check_enabled"`
-	CheckURL                   string                   `json:"check_url"`
-	ExpectedStatus             int                      `json:"expected_status"`
-	ProbeMode                  string                   `json:"probe_mode"`
-	ScanProbeMode              string                   `json:"scan_probe_mode"`
-	HealthProbeMode            string                   `json:"health_probe_mode"`
-	RecoveryProbeMode          string                   `json:"recovery_probe_mode"`
-	MaxLatency                 Duration                 `json:"max_latency"`
-	DialTimeout                Duration                 `json:"dial_timeout"`
-	Colos                      []string                 `json:"colos"`
-	ScanIntervalEnabled        bool                     `json:"scan_interval_enabled"`
-	ScanInterval               Duration                 `json:"scan_interval"`
-	LatencyMonitorInterval     Duration                 `json:"latency_monitor_interval"`
-	HealthInterval             Duration                 `json:"health_interval"`
-	HealthFailures             int                      `json:"health_failures"`
-	RecoveryCooldown           Duration                 `json:"recovery_cooldown"`
-	RecoverySuccesses          int                      `json:"recovery_successes"`
-	StateFile                  string                   `json:"state_file"`
-	SourceCacheDir             string                   `json:"source_cache_dir"`
-	LogLevel                   string                   `json:"log_level"`
-	DNS                        DNSConfig                `json:"cloudflare_dns"`
-	SpeedTest                  SpeedTestConfig          `json:"speed_test"`
-	PostPoolSpeedTest          PostPoolSpeedTestConfig  `json:"post_pool_speed_test"`
-	BlacklistSpeedTest         BlacklistSpeedTestConfig `json:"blacklist_speed_test"`
-	Management                 ManagementConfig         `json:"management"`
-	Update                     UpdateConfig             `json:"update"`
-	Web                        WebConfig                `json:"web"`
-	Shodan                     ShodanConfig             `json:"shodan"`
-	NodeHub                    NodeHubConfig            `json:"node_hub"`
-	Proxy                      ProxyConfig              `json:"proxy"`
+	ConfigVersion              int                       `json:"config_version"`
+	Provider                   string                    `json:"provider,omitempty"`
+	CloudflareEnabled          *bool                     `json:"cloudflare_enabled,omitempty"`
+	Listen                     string                    `json:"listen"`
+	IPVersion                  int                       `json:"ip_version"`
+	IPSources                  []string                  `json:"ip_sources"`
+	IPBlacklist                []string                  `json:"ip_blacklist"`
+	RandomIPs                  bool                      `json:"random_ips"`
+	MaxCandidates              int                       `json:"max_candidates"`
+	ValidIPCount               int                       `json:"valid_ip_count"`
+	PoolSize                   int                       `json:"pool_size"`
+	MinHealthyCount            int                       `json:"min_healthy_count"`
+	Concurrency                int                       `json:"concurrency"`
+	ScanProbeConcurrency       int                       `json:"scan_probe_concurrency"`
+	HealthConcurrencyEnabled   bool                      `json:"health_concurrency_enabled"`
+	HealthConcurrency          int                       `json:"health_concurrency"`
+	HealthLatencyMultiplier    float64                   `json:"health_latency_multiplier"`
+	RecoveryConcurrencyEnabled bool                      `json:"recovery_concurrency_enabled"`
+	RecoveryConcurrency        int                       `json:"recovery_concurrency"`
+	TargetPort                 int                       `json:"target_port"`
+	TLS                        bool                      `json:"tls"`
+	TLSServerName              string                    `json:"tls_server_name"`
+	InsecureSkipVerify         bool                      `json:"insecure_skip_verify"`
+	AvailabilityCheckEnabled   bool                      `json:"availability_check_enabled"`
+	CheckURL                   string                    `json:"check_url"`
+	ExpectedStatus             int                       `json:"expected_status"`
+	ProbeMode                  string                    `json:"probe_mode"`
+	ScanProbeMode              string                    `json:"scan_probe_mode"`
+	HealthProbeMode            string                    `json:"health_probe_mode"`
+	RecoveryProbeMode          string                    `json:"recovery_probe_mode"`
+	MaxLatency                 Duration                  `json:"max_latency"`
+	DialTimeout                Duration                  `json:"dial_timeout"`
+	Colos                      []string                  `json:"colos"`
+	ExcludeColos               []string                  `json:"exclude_colos,omitempty"`
+	ScanIntervalEnabled        bool                      `json:"scan_interval_enabled"`
+	ScanInterval               Duration                  `json:"scan_interval"`
+	LatencyMonitorInterval     Duration                  `json:"latency_monitor_interval"`
+	HealthInterval             Duration                  `json:"health_interval"`
+	HealthFailures             int                       `json:"health_failures"`
+	RecoveryCooldown           Duration                  `json:"recovery_cooldown"`
+	RecoverySuccesses          int                       `json:"recovery_successes"`
+	StateFile                  string                    `json:"state_file"`
+	SourceCacheDir             string                    `json:"source_cache_dir"`
+	LogLevel                   string                    `json:"log_level"`
+	DNS                        DNSConfig                 `json:"cloudflare_dns"`
+	SpeedTest                  SpeedTestConfig           `json:"speed_test"`
+	PostPoolSpeedTest          PostPoolSpeedTestConfig   `json:"post_pool_speed_test"`
+	BlacklistSpeedTest         BlacklistSpeedTestConfig  `json:"blacklist_speed_test"`
+	Management                 ManagementConfig          `json:"management"`
+	Update                     UpdateConfig              `json:"update"`
+	Web                        WebConfig                 `json:"web"`
+	Shodan                     ShodanConfig              `json:"shodan"`
+	NodeHub                    NodeHubConfig             `json:"node_hub"`
+	Proxy                      ProxyConfig               `json:"proxy"`
+	Channels                   map[string]*ChannelConfig `json:"channels,omitempty"`
 }
 
 func Defaults() Config {
 	return Config{
-		ConfigVersion:              30,
+		ConfigVersion:              31,
 		Listen:                     "0.0.0.0:1234",
 		IPVersion:                  4,
 		IPSources:                  []string{"https://www.cloudflare.com/ips-v4"},
@@ -295,6 +299,11 @@ func Defaults() Config {
 			HedgeDelayMS:        0,
 			HedgeWidth:          3,
 			JitterPenaltyWeight: 1.5,
+		},
+		ExcludeColos: []string{},
+		Channels: map[string]*ChannelConfig{
+			hubproto.ProviderCloudFront: DefaultCloudFrontChannel(),
+			hubproto.ProviderGcore:      DefaultGcoreChannel(),
 		},
 	}
 }
@@ -709,9 +718,35 @@ func Migrate(path string) (bool, error) {
 			changed = true
 		}
 	}
-	if version, _ := raw["config_version"].(float64); int(version) < 30 {
-		raw["config_version"] = 30
+	if version, _ := raw["config_version"].(float64); int(version) < 31 {
+		raw["config_version"] = 31
 		changed = true
+	}
+	if _, ok := raw["exclude_colos"]; !ok {
+		raw["exclude_colos"] = []any{}
+		changed = true
+	}
+	if speed, ok := raw["speed_test"].(map[string]any); ok {
+		if _, ok := speed["max_bytes"]; !ok {
+			speed["max_bytes"] = 0
+			changed = true
+		}
+	}
+	if _, ok := raw["channels"]; !ok {
+		raw["channels"] = map[string]any{
+			hubproto.ProviderCloudFront: DefaultCloudFrontChannel(),
+			hubproto.ProviderGcore:      DefaultGcoreChannel(),
+		}
+		changed = true
+	} else if chMap, ok := raw["channels"].(map[string]any); ok {
+		if _, ok := chMap[hubproto.ProviderCloudFront]; !ok {
+			chMap[hubproto.ProviderCloudFront] = DefaultCloudFrontChannel()
+			changed = true
+		}
+		if _, ok := chMap[hubproto.ProviderGcore]; !ok {
+			chMap[hubproto.ProviderGcore] = DefaultGcoreChannel()
+			changed = true
+		}
 	}
 	if normalizeRawExclusiveLists(raw) {
 		changed = true
@@ -903,10 +938,70 @@ func applyKey(cfg *Config, key, value string) error {
 			return errors.New("shodan_enabled 只能是 true 或 false")
 		}
 		cfg.Shodan.Enabled = parsed
+	case "colos":
+		cfg.Colos = splitColoTokens(value)
+	case "exclude_colos":
+		cfg.ExcludeColos = splitColoTokens(value)
+	case "target_port":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("target_port 必须是整数")
+		}
+		cfg.TargetPort = parsed
+	case "ip_version":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("ip_version 必须是 4 或 6")
+		}
+		cfg.IPVersion = parsed
+	case "tls":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("tls 只能是 true 或 false")
+		}
+		cfg.TLS = parsed
+	case "tls_server_name":
+		cfg.TLSServerName = strings.TrimSpace(value)
+	case "pool_size":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("pool_size 必须是整数")
+		}
+		cfg.PoolSize = parsed
+	case "valid_ip_count":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("valid_ip_count 必须是整数")
+		}
+		cfg.ValidIPCount = parsed
+	case "concurrency":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("concurrency 必须是整数")
+		}
+		cfg.Concurrency = parsed
 	case "zone_id":
-		cfg.DNS.ZoneID = value
+		cfg.DNS.ZoneID = strings.TrimSpace(value)
 	case "record_name":
-		cfg.DNS.RecordName = value
+		cfg.DNS.RecordName = strings.TrimSpace(value)
+	case "dns_record_type":
+		cfg.DNS.RecordType = strings.TrimSpace(value)
+	case "dns_sync_count":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("dns_sync_count 必须是整数")
+		}
+		cfg.DNS.SyncCount = parsed
+	case "dns_ttl":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("dns_ttl 必须是整数")
+		}
+		cfg.DNS.TTL = parsed
+	case "dns_token_env":
+		cfg.DNS.TokenEnv = strings.TrimSpace(value)
+	case "dns_marker":
+		cfg.DNS.Marker = strings.TrimSpace(value)
 	case "dns_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {
@@ -953,6 +1048,12 @@ func applyKey(cfg *Config, key, value string) error {
 		cfg.SpeedTest.URL = strings.TrimSpace(value)
 	case "speed_test_token":
 		cfg.SpeedTest.Token = strings.TrimSpace(value)
+	case "speed_test_max_bytes":
+		parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil {
+			return errors.New("speed_test_max_bytes 必须是整数（字节）")
+		}
+		cfg.SpeedTest.MaxBytes = parsed
 	case "speed_test_streams":
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
@@ -1411,6 +1512,26 @@ func (c *Config) normalizeProbeModes() {
 	c.HealthProbeMode = normalizeProbeMode(c.HealthProbeMode)
 	c.RecoveryProbeMode = normalizeProbeMode(c.RecoveryProbeMode)
 	c.PostPoolSpeedTest.ExemptProbeMode = normalizeProbeMode(c.PostPoolSpeedTest.ExemptProbeMode)
+	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		if c.Channels == nil || c.Channels[ch] == nil {
+			continue
+		}
+		cc := c.Channels[ch]
+		cc.ProbeMode = normalizeProbeMode(cc.ProbeMode)
+		if strings.TrimSpace(cc.ScanProbeMode) == "" {
+			cc.ScanProbeMode = cc.ProbeMode
+		}
+		if strings.TrimSpace(cc.HealthProbeMode) == "" {
+			cc.HealthProbeMode = cc.ProbeMode
+		}
+		if strings.TrimSpace(cc.RecoveryProbeMode) == "" {
+			cc.RecoveryProbeMode = cc.HealthProbeMode
+		}
+		cc.ScanProbeMode = normalizeProbeMode(cc.ScanProbeMode)
+		cc.HealthProbeMode = normalizeProbeMode(cc.HealthProbeMode)
+		cc.RecoveryProbeMode = normalizeProbeMode(cc.RecoveryProbeMode)
+		cc.PostPoolSpeedTest.ExemptProbeMode = normalizeProbeMode(cc.PostPoolSpeedTest.ExemptProbeMode)
+	}
 }
 
 func validateProbeModeField(name, value string) error {
@@ -1422,89 +1543,29 @@ func validateProbeModeField(name, value string) error {
 	return nil
 }
 
+func splitColoTokens(value string) []string {
+	out := []string{}
+	for _, tok := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\n' || r == '\r' || r == '\t' || r == ';'
+	}) {
+		tok = strings.ToUpper(strings.TrimSpace(tok))
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return normalizeList(out)
+}
+
 func (c *Config) Validate() error {
-	if c.Listen == "" {
-		return errors.New("listen 不能为空")
-	}
-	_, listenPort, err := net.SplitHostPort(c.Listen)
-	if err != nil {
-		return fmt.Errorf("listen 格式无效，应类似 0.0.0.0:1234 或 [::]:1234: %w", err)
-	}
-	port, err := strconv.Atoi(listenPort)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New("listen 端口必须在 1-65535 范围内")
-	}
-	if c.IPVersion != 4 && c.IPVersion != 6 {
-		return errors.New("ip_version 只能是 4 或 6")
-	}
-	for _, item := range c.IPBlacklist {
-		if _, err := netipOrPrefix(item); err != nil {
-			return fmt.Errorf("ip_blacklist 包含无效 IP 或 CIDR: %q", item)
-		}
-	}
-	for _, item := range c.PostPoolSpeedTest.ExemptList {
-		if _, err := netipOrPrefix(item); err != nil {
-			return fmt.Errorf("post_pool_speed_test.exempt_list 包含无效 IP 或 CIDR: %q", item)
-		}
-	}
-	for _, item := range c.PostPoolSpeedTest.ForceTestList {
-		if _, err := netipOrPrefix(item); err != nil {
-			return fmt.Errorf("post_pool_speed_test.force_test_list 包含无效 IP 或 CIDR: %q", item)
-		}
-	}
-	if c.MaxCandidates < 1 || c.Concurrency < 1 || c.ScanProbeConcurrency < 1 || c.HealthConcurrency < 1 || c.RecoveryConcurrency < 1 || c.ValidIPCount < 1 || c.PoolSize < 1 || c.MinHealthyCount < 1 {
-		return errors.New("候选数、并发数、复筛并发、健康检查并发、冷却恢复并发、有效 IP 数、池大小和最小健康 IP 数必须大于 0")
-	}
-	if c.HealthLatencyMultiplier == 0 {
-		c.HealthLatencyMultiplier = 1.5
-	}
-	if c.HealthLatencyMultiplier < 1.0 || c.HealthLatencyMultiplier > 3.0 {
-		return errors.New("health_latency_multiplier 必须在 1.0 到 3.0 之间")
-	}
-	if c.Proxy.HedgeWidth == 0 {
-		c.Proxy.HedgeWidth = 3
-	}
-	if c.Proxy.HedgeDelayMS != 0 && (c.Proxy.HedgeDelayMS < 50 || c.Proxy.HedgeDelayMS > 1000) {
-		return errors.New("proxy.hedge_delay_ms 必须为 0（自适应）或在 50 到 1000 之间")
-	}
-	if c.Proxy.HedgeWidth < 2 || c.Proxy.HedgeWidth > 4 {
-		return errors.New("proxy.hedge_width 必须在 2 到 4 之间")
-	}
-	if c.Proxy.JitterPenaltyWeight < 0 || c.Proxy.JitterPenaltyWeight > 3.0 {
-		return errors.New("proxy.jitter_penalty_weight 必须在 0.0 到 3.0 之间")
-	}
-	if c.PoolSize > c.ValidIPCount {
-		return errors.New("pool_size 不能大于 valid_ip_count")
-	}
-	if c.MinHealthyCount > c.PoolSize {
-		return errors.New("min_healthy_count 不能大于 pool_size")
-	}
-	if c.TargetPort < 1 || c.TargetPort > 65535 {
-		return errors.New("target_port 超出范围")
-	}
-	if err := validateProbeModeField("probe_mode", c.ProbeMode); err != nil {
+	c.Provider = hubproto.NormalizeProvider(c.Provider)
+	if err := validateChannelConfig(c.Provider, c); err != nil {
 		return err
-	}
-	if err := validateProbeModeField("scan_probe_mode", c.ScanProbeMode); err != nil {
-		return err
-	}
-	if err := validateProbeModeField("health_probe_mode", c.HealthProbeMode); err != nil {
-		return err
-	}
-	if err := validateProbeModeField("recovery_probe_mode", c.RecoveryProbeMode); err != nil {
-		return err
-	}
-	if err := validateProbeModeField("post_pool_speed_test.exempt_probe_mode", c.PostPoolSpeedTest.ExemptProbeMode); err != nil {
-		return err
-	}
-	if c.RecoverySuccesses < 1 {
-		return errors.New("recovery_successes 必须大于 0")
-	}
-	if c.MaxLatency.Value() <= 0 || c.DialTimeout.Value() <= 0 || c.ScanInterval.Value() <= 0 || c.HealthInterval.Value() <= 0 || c.LatencyMonitorInterval.Value() <= 0 || c.RecoveryCooldown.Value() <= 0 || c.Update.CheckInterval.Value() <= 0 {
-		return errors.New("超时时间必须大于 0")
 	}
 	if strings.TrimSpace(c.Update.Repository) == "" || !regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`).MatchString(c.Update.Repository) {
 		return errors.New("update.repository 必须是 owner/repo 格式")
+	}
+	if c.Update.CheckInterval.Value() <= 0 {
+		return errors.New("update.check_interval 必须大于 0")
 	}
 	if c.Web.Enabled {
 		if _, _, err := net.SplitHostPort(c.Web.Listen); err != nil {
@@ -1550,149 +1611,25 @@ func (c *Config) Validate() error {
 	if c.Management.PasswordEnabled && c.Management.PasswordSHA256 == "" {
 		return errors.New("启用管理密码时 management.password_sha256 不能为空")
 	}
-	c.SpeedTest.Mode = strings.ToLower(strings.TrimSpace(c.SpeedTest.Mode))
-	if c.SpeedTest.Mode == "" {
-		c.SpeedTest.Mode = "http"
-	}
-	if c.SpeedTest.Mode != "http" && c.SpeedTest.Mode != "ws" {
-		return errors.New("speed_test.mode 只能是 http 或 ws")
-	}
-	if c.SpeedTest.Streams == 0 {
-		c.SpeedTest.Streams = 1
-	}
-	if c.SpeedTest.Streams < 1 || c.SpeedTest.Streams > 4 {
-		return errors.New("speed_test.streams 必须在 1-4 范围内")
-	}
-	if c.SpeedTest.Warmup.Value() < 0 || c.SpeedTest.Warmup.Value() > 10*time.Second {
-		return errors.New("speed_test.warmup 必须在 0s-10s 范围内")
-	}
-	if c.SpeedTest.URL != "" || c.SpeedTest.Enabled || c.PostPoolSpeedTest.Enabled || c.BlacklistSpeedTest.Enabled {
-		su, err := url.Parse(c.SpeedTest.URL)
-		if err != nil || su.Hostname() == "" || (su.Scheme != "http" && su.Scheme != "https" && su.Scheme != "ws" && su.Scheme != "wss") {
-			return fmt.Errorf("speed_test.url 无效，必须是 http/https/ws/wss URL: %q", c.SpeedTest.URL)
+
+	// Only validate secondary channels and cross-channel conflicts on top-level master Config.
+	if c.Provider == hubproto.ProviderCloudflare && len(c.Channels) > 0 {
+		c.EnsureChannels()
+		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+			view := c.ChannelView(ch)
+			if err := validateChannelConfig(ch, &view); err != nil {
+				return err
+			}
+			c.SetChannelFromView(ch, view)
 		}
-		if c.SpeedTest.Mode == "ws" && (c.SpeedTest.Enabled || c.PostPoolSpeedTest.Enabled || c.BlacklistSpeedTest.Enabled) && strings.EqualFold(su.Hostname(), "speed.cloudflare.com") {
-			return errors.New("WebSocket 测速模式不支持默认的 speed.cloudflare.com，请填写自建 Cloudflare Worker 地址（如 wss://你的域名/ws）")
-		}
-	}
-	if c.SpeedTest.Enabled {
-		if c.SpeedTest.MinMBps <= 0 {
-			return errors.New("启用测速筛选时 speed_test.min_mbps 必须大于 0")
-		}
-		if c.SpeedTest.Timeout.Value() <= 0 {
-			return errors.New("speed_test.timeout 必须大于 0")
-		}
-		if c.SpeedTest.MaxCandidates < 1 {
-			return errors.New("speed_test.max_candidates 必须大于 0")
-		}
-		if c.SpeedTest.Concurrency < 1 {
-			return errors.New("speed_test.concurrency 必须大于 0")
-		}
-	}
-	if c.PostPoolSpeedTest.BlacklistFailThreshold == 0 {
-		c.PostPoolSpeedTest.BlacklistFailThreshold = 2
-	}
-	if c.PostPoolSpeedTest.BlacklistFailThreshold < 1 || c.PostPoolSpeedTest.BlacklistFailThreshold > 5 {
-		return errors.New("post_pool_speed_test.blacklist_fail_threshold 必须在 1-5 范围内")
-	}
-	if c.PostPoolSpeedTest.BlacklistFailWindow.Value() < 0 || c.PostPoolSpeedTest.BlacklistFailWindow.Value() > 720*time.Hour {
-		return errors.New("post_pool_speed_test.blacklist_fail_window 必须在 0-720h 范围内")
-	}
-	if c.PostPoolSpeedTest.Enabled {
-		if c.PostPoolSpeedTest.MinMBps <= 0 {
-			return errors.New("启用入池后测速筛选时 post_pool_speed_test.min_mbps 必须大于 0")
-		}
-		if c.PostPoolSpeedTest.Timeout.Value() <= 0 {
-			return errors.New("post_pool_speed_test.timeout 必须大于 0")
-		}
-	}
-	if c.PostPoolSpeedTest.ExemptRecoveryWindow.Value() <= 0 {
-		return errors.New("post_pool_speed_test.exempt_recovery_window 必须大于 0")
-	}
-	if c.PostPoolSpeedTest.ExemptMaxLatency.Value() <= 0 {
-		return errors.New("post_pool_speed_test.exempt_max_latency 必须大于 0")
-	}
-	if c.PostPoolSpeedTest.ExemptLatencyConcurrency < 1 {
-		return errors.New("post_pool_speed_test.exempt_latency_concurrency 必须大于 0")
-	}
-	if c.PostPoolSpeedTest.ExemptRecoveryMaxRatio <= 0 || c.PostPoolSpeedTest.ExemptRecoveryMaxRatio > 1 {
-		return errors.New("post_pool_speed_test.exempt_recovery_max_ratio 必须大于 0 且小于等于 1")
-	}
-	if c.PostPoolSpeedTest.ExemptRecoveryMinSamples < 1 {
-		return errors.New("post_pool_speed_test.exempt_recovery_min_samples 必须大于 0")
-	}
-	if c.BlacklistSpeedTest.Enabled {
-		if c.BlacklistSpeedTest.Interval.Value() <= 0 {
-			return errors.New("blacklist_speed_test.interval 必须大于 0")
-		}
-		if c.BlacklistSpeedTest.Interval.Value()%time.Hour != 0 {
-			return errors.New("blacklist_speed_test.interval 必须以小时为单位，例如 1h、24h")
-		}
-		if c.BlacklistSpeedTest.Timeout.Value() <= 0 {
-			return errors.New("blacklist_speed_test.timeout 必须大于 0")
-		}
-		if c.BlacklistSpeedTest.Concurrency < 1 {
-			return errors.New("blacklist_speed_test.concurrency 必须大于 0")
-		}
-		if c.PostPoolSpeedTest.MinMBps <= 0 {
-			return errors.New("启用黑名单 IP 定时测速时 post_pool_speed_test.min_mbps 必须大于 0")
-		}
-	}
-	if c.DNS.LatencySyncInterval.Value() <= 0 {
-		return errors.New("cloudflare_dns.latency_sync_interval 必须大于 0")
-	}
-	u, err := url.Parse(c.CheckURL)
-	if err != nil || u.Hostname() == "" {
-		return fmt.Errorf("check_url 无效: %q", c.CheckURL)
-	}
-	if c.ExpectedStatus < 100 || c.ExpectedStatus > 599 {
-		return errors.New("expected_status 必须在 100 到 599 之间")
-	}
-	if c.TLS && u.Scheme != "https" {
-		return errors.New("tls=true 时 check_url 必须使用 https")
-	}
-	for i := range c.Colos {
-		c.Colos[i] = strings.ToUpper(strings.TrimSpace(c.Colos[i]))
-	}
-	if c.DNS.ZoneID != "" && !regexp.MustCompile(`^[A-Fa-f0-9]{32}$`).MatchString(c.DNS.ZoneID) {
-		return errors.New("cloudflare_dns.zone_id 必须是 32 位十六进制字符串")
-	}
-	if c.DNS.RecordName != "" && !validRecordName(c.DNS.RecordName) {
-		return errors.New("cloudflare_dns.record_name 不是有效的完整域名")
-	}
-	if c.DNS.Enabled {
-		if c.DNS.ZoneID == "" || c.DNS.RecordName == "" {
-			return errors.New("启用 Cloudflare DNS 时 zone_id 和 record_name 不能为空")
-		}
-		if c.DNS.SyncCount < 1 || c.DNS.SyncCount > c.PoolSize {
-			return errors.New("cloudflare_dns.sync_count 必须在 1 到 pool_size 之间")
-		}
-		if c.DNS.TTL != 1 && c.DNS.TTL < 60 {
-			return errors.New("cloudflare_dns.ttl 必须为 1（自动）或至少 60 秒")
-		}
-		if c.DNS.Proxied {
-			return errors.New("优选 IP 记录必须设置 proxied=false，否则解析结果会被 Cloudflare Anycast 隐藏")
-		}
-		if strings.TrimSpace(c.DNS.Marker) == "" {
-			return errors.New("cloudflare_dns.marker 不能为空，以免误删非托管记录")
-		}
-		if c.DNS.LatencySyncEnabled && c.DNS.LatencySyncInterval.Value() <= 0 {
-			return errors.New("cloudflare_dns.latency_sync_interval 必须大于 0")
-		}
-		want := map[int]string{4: "A", 6: "AAAA"}[c.IPVersion]
-		if c.DNS.RecordType == "auto" {
-			c.DNS.RecordType = want
-		}
-		if strings.ToUpper(c.DNS.RecordType) != want {
-			return fmt.Errorf("IP v%d 必须使用 %s 记录", c.IPVersion, want)
-		}
-		c.DNS.RecordType = want
-		if c.DNS.TokenEnv == "" {
-			c.DNS.TokenEnv = "CF_API_TOKEN"
+		if err := validateMultiChannelConstraints(c); err != nil {
+			return err
 		}
 	}
 	return nil
 }
+
+// LegacyValidatePlaceholder kept removed — replaced by validateChannelConfig above.
 
 func validRecordName(name string) bool {
 	if len(name) > 253 || !strings.Contains(name, ".") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {

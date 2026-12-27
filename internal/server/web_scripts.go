@@ -280,6 +280,14 @@ func writeRemoteNodeModal(b *strings.Builder) {
     <div><h2 id="rn-title" style="margin:0;display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;"><span>远程管理节点</span><span id="rn-live-pill" class="badge" style="display:none;font-size:12px;"></span></h2><div id="rn-sub" class="small" style="margin-top:2px;"></div></div>
     <button type="button" class="ghost sm" onclick="document.getElementById('remote-node-modal').close()">关闭</button>
   </div>
+  <div class="modal-subtabs" id="rn-ch-tabs" style="border-bottom:1px dashed var(--line);padding:6px 14px;gap:8px;display:flex;align-items:center;flex-wrap:wrap;background:#f8fafc;">
+    <span class="small" style="font-weight:600;">CDN 通道：</span>
+    <button type="button" class="subtab active" data-rn-ch="cloudflare" onclick="switchRNChannel('cloudflare')">Cloudflare</button>
+    <button type="button" class="subtab" data-rn-ch="cloudfront" onclick="switchRNChannel('cloudfront')">AWS CloudFront</button>
+    <button type="button" class="subtab" data-rn-ch="gcore" onclick="switchRNChannel('gcore')">Gcore CDN</button>
+    <button type="button" class="ghost sm" onclick="rnAction('sync_dns')" style="margin-left:auto;">同步本通道 DNS</button>
+    <button type="button" class="ghost sm" onclick="rnTestSpeedURL()">校验测速地址</button>
+  </div>
   <div class="modal-subtabs">
     <button type="button" class="subtab active" data-rn-tab="cfg" onclick="switchRNTab('cfg')">节点配置</button>
     <button type="button" class="subtab" data-rn-tab="rt" onclick="switchRNTab('rt')">转发池与运维</button>
@@ -642,9 +650,33 @@ function followRNLogs() {
   }
 })();
 
+let _rnChannel = 'cloudflare';
+function switchRNChannel(ch) {
+  _rnChannel = ch || 'cloudflare';
+  document.querySelectorAll('[data-rn-ch]').forEach(b => b.classList.toggle('active', b.dataset.rnCh === _rnChannel));
+  if (_rnActiveTab === 'cfg') loadRNConfig();
+  else loadRNRuntime();
+}
+async function rnTestSpeedURL() {
+  const url = (document.getElementById('rn-speed-url') && document.getElementById('rn-speed-url').value) || '';
+  showRNBanner('warn', '正在通过节点 ' + _rnChannel + ' 通道校验测速地址...');
+  try {
+    const d = await adminNodeRPC(
+      { action: 'test_speed_url', node_id: _rnNodeID, channel: _rnChannel, url },
+      '/hub/node/remote_action',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: _rnNodeID, channel: _rnChannel, action: 'test_speed_url', url }) }
+    );
+    const res = (d && d.data) || {};
+    if (d.ok && res.ok) showRNBanner('ok', '测速校验通过 | IP: ' + (res.tested_ip||'-') + ' | HTTP ' + res.status_code + ' | PoP: ' + (res.pop||'-') + ' | 缓存: ' + (res.cache_header||'-') + ' | ' + (res.sample_mbps||0) + ' MB/s');
+    else showRNBanner('err', '测速校验失败：' + (res.error || d.error || '未知原因'));
+  } catch (e) { showRNBanner('err', '校验请求失败：' + e); }
+}
+
 function openRemoteNodeModal(nodeID, deviceName) {
   stopRNWatch();
   _rnNodeID = nodeID;
+  _rnChannel = 'cloudflare';
+  document.querySelectorAll('[data-rn-ch]').forEach(b => b.classList.toggle('active', b.dataset.rnCh === 'cloudflare'));
   _rnManaged = new Set();
   _rnSchemaVer = 2;
   _rnStandaloneLists = false;
@@ -758,14 +790,14 @@ async function loadRNConfig() {
   try {
     let d;
     try {
-      const wsRes = await callAdminWSRPC({ action: 'get_config', node_id: _rnNodeID });
+      const wsRes = await callAdminWSRPC({ action: 'get_config', node_id: _rnNodeID, channel: _rnChannel });
       if (wsRes !== null) {
         d = wsRes.ok ? Object.assign({ ok: true }, wsRes.data || {}) : wsRes;
       } else {
-        d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
+        d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID) + '&channel=' + encodeURIComponent(_rnChannel));
       }
     } catch {
-      d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID));
+      d = await fetchJSON('/hub/node/remote_config?node_id=' + encodeURIComponent(_rnNodeID) + '&channel=' + encodeURIComponent(_rnChannel));
     }
     if (!d.ok) { showRNBanner('err', '读取节点配置失败：' + (d.error || '未知错误')); document.getElementById('rn-cfg-loading').textContent = '无法加载配置。'; return; }
     const c = d.config || {};
@@ -1025,12 +1057,12 @@ async function saveRNConfig() {
   btn.disabled = true;
   try {
     const d = await adminNodeRPC(
-      { action: 'set_config', node_id: _rnNodeID, patch },
+      { action: 'set_config', node_id: _rnNodeID, channel: _rnChannel, patch },
       '/hub/node/remote_config',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ node_id: _rnNodeID, patch })
+        body: JSON.stringify({ node_id: _rnNodeID, channel: _rnChannel, patch })
       }
     );
     if (!d.ok) showRNBanner('err', '保存失败：' + (d.error || '未知错误'));
@@ -1193,8 +1225,8 @@ function renderRNLogsPush(p) {
 async function loadRNRuntime() {
   try {
     const d = await adminNodeRPC(
-      { action: 'get_runtime', node_id: _rnNodeID },
-      '/hub/node/remote_runtime?node_id=' + encodeURIComponent(_rnNodeID)
+      { action: 'get_runtime', node_id: _rnNodeID, channel: _rnChannel },
+      '/hub/node/remote_runtime?node_id=' + encodeURIComponent(_rnNodeID) + '&channel=' + encodeURIComponent(_rnChannel)
     );
     if (!d.ok) { showRNBanner('err', '读取运行状态失败：' + (d.error || '未知错误')); return; }
     const rt = d.data || {};
@@ -1210,12 +1242,12 @@ async function loadRNRuntime() {
 async function rnAction(action) {
   try {
     const d = await adminNodeRPC(
-      { action: 'action', node_id: _rnNodeID, op: action },
+      { action: 'action', node_id: _rnNodeID, channel: _rnChannel, op: action },
       '/hub/node/remote_action',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ node_id: _rnNodeID, action })
+        body: JSON.stringify({ node_id: _rnNodeID, channel: _rnChannel, action })
       }
     );
     if (!d.ok) showRNBanner('err', '操作失败：' + (d.error || '未知错误'));

@@ -210,6 +210,26 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
 		return
 	}
+	if r.FormValue("m_speed_max_bytes") == "1" {
+		v, perr := strconv.ParseInt(strings.TrimSpace(r.FormValue("speed_max_bytes")), 10, 64)
+		if perr != nil {
+			s.flashTabRedirect(w, r, "字段 speed_max_bytes 必须是有效整数", "lists", regionKey)
+			return
+		}
+		p.SpeedMaxBytes = &v
+	}
+	if r.FormValue("m_exclude_colos") == "1" {
+		parts := []string{}
+		for _, tok := range strings.FieldsFunc(r.FormValue("exclude_colos"), func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\n' || r == '\r' || r == '\t'
+		}) {
+			tok = strings.ToUpper(strings.TrimSpace(tok))
+			if tok != "" {
+				parts = append(parts, tok)
+			}
+		}
+		p.ExcludeColos = &parts
+	}
 
 	p.PostPoolEnabled = parseBoolPtr("m_post_pool_enabled", "post_pool_enabled")
 	if p.PostPoolMinMBps, err = parseFloatPtr("m_post_pool_min_mbps", "post_pool_min_mbps"); err != nil {
@@ -259,7 +279,7 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 	}
 	sent := 0
 	if saved.Policy != nil && saved.Policy.Enabled {
-		sent = s.hub.BroadcastRegionConfig(regionKey)
+		sent = s.hub.BroadcastRegionConfig(hubproto.RegionProviderKey(saved.RegionKey, saved.Channel))
 	}
 	s.notifyAdminState()
 	if saved.Policy != nil && saved.Policy.Enabled {
@@ -276,12 +296,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (s *Server) execNodeRemoteGetConfig(ctx context.Context, nodeID string) (map[string]any, int, error) {
+	return s.execNodeRemoteGetConfigChannel(ctx, nodeID, "")
+}
+
+func (s *Server) execNodeRemoteGetConfigChannel(ctx context.Context, nodeID, channel string) (map[string]any, int, error) {
 	nodeID = strings.TrimSpace(nodeID)
+	ch := hubproto.NormalizeProvider(channel)
 	node, ok := s.hub.store.getNode(nodeID)
 	if !ok {
 		return nil, http.StatusNotFound, errors.New("节点不存在")
 	}
-	resp, err := s.hub.CallNodeRPC(ctx, nodeID, "get_config", nil)
+	resp, err := s.hub.CallNodeRPCChannel(ctx, nodeID, ch, "get_config", nil)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -290,26 +315,35 @@ func (s *Server) execNodeRemoteGetConfig(ctx context.Context, nodeID string) (ma
 	}
 	var managed []string
 	if node.RegionConfigAllowed() && node.Region.IsSet() {
-		managed = s.hub.store.regionManagedFields(node.Region.Key())
+		managed = s.hub.store.regionManagedFields(hubproto.RegionProviderKey(node.Region.Key(), ch))
 	}
 	catalog := s.hub.sharedProfilesCatalog()
 	availableProfiles := make([]string, 0, len(catalog))
 	for _, p := range catalog {
-		availableProfiles = append(availableProfiles, p.Name)
+		if hubproto.NormalizeProvider(p.Provider) == ch || p.Provider == "" {
+			availableProfiles = append(availableProfiles, p.Name)
+		}
 	}
 	return map[string]any{
 		"node_id":             node.NodeID,
+		"channel":             ch,
 		"device_name":         node.DeviceName,
 		"region_label":        node.Region.DisplayLabel(),
 		"allow_region_config": node.RegionConfigAllowed(),
 		"managed_fields":      managed,
 		"available_profiles":  availableProfiles,
+		"multi_cdn_capable":   node.HasCapability(hubproto.CapMultiCDN),
 		"config":              json.RawMessage(resp.Data),
 	}, http.StatusOK, nil
 }
 
 func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, patch map[string]any) (json.RawMessage, int, error) {
+	return s.execNodeRemoteSetConfigChannel(ctx, nodeID, "", patch)
+}
+
+func (s *Server) execNodeRemoteSetConfigChannel(ctx context.Context, nodeID, channel string, patch map[string]any) (json.RawMessage, int, error) {
 	nodeID = strings.TrimSpace(nodeID)
+	ch := hubproto.NormalizeProvider(channel)
 	node, ok := s.hub.store.getNode(nodeID)
 	if !ok {
 		return nil, http.StatusNotFound, errors.New("节点不存在")
@@ -319,7 +353,7 @@ func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, pat
 		patch = map[string]any{}
 	}
 	if node.RegionConfigAllowed() && node.Region.IsSet() {
-		for _, f := range s.hub.store.regionManagedFields(node.Region.Key()) {
+		for _, f := range s.hub.store.regionManagedFields(hubproto.RegionProviderKey(node.Region.Key(), ch)) {
 			delete(patch, f)
 			if f == "speed_token" {
 				delete(patch, "clear_speed_token")
@@ -331,7 +365,7 @@ func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, pat
 			}
 		}
 	}
-	resp, err := s.hub.CallNodeRPC(ctx, nodeID, "set_config", patch)
+	resp, err := s.hub.CallNodeRPCChannel(ctx, nodeID, ch, "set_config", patch)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -343,7 +377,11 @@ func (s *Server) execNodeRemoteSetConfig(ctx context.Context, nodeID string, pat
 }
 
 func (s *Server) execNodeRemoteGetRuntime(ctx context.Context, nodeID string) (json.RawMessage, int, error) {
-	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "get_runtime", nil)
+	return s.execNodeRemoteGetRuntimeChannel(ctx, nodeID, "")
+}
+
+func (s *Server) execNodeRemoteGetRuntimeChannel(ctx context.Context, nodeID, channel string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPCChannel(ctx, strings.TrimSpace(nodeID), channel, "get_runtime", nil)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -354,7 +392,11 @@ func (s *Server) execNodeRemoteGetRuntime(ctx context.Context, nodeID string) (j
 }
 
 func (s *Server) execNodeRemoteAction(ctx context.Context, nodeID, action string) (json.RawMessage, int, error) {
-	resp, err := s.hub.CallNodeRPC(ctx, strings.TrimSpace(nodeID), "action", map[string]string{"action": strings.TrimSpace(action)})
+	return s.execNodeRemoteActionChannel(ctx, nodeID, "", action)
+}
+
+func (s *Server) execNodeRemoteActionChannel(ctx context.Context, nodeID, channel, action string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPCChannel(ctx, strings.TrimSpace(nodeID), channel, "action", map[string]string{"action": strings.TrimSpace(action)})
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -365,12 +407,25 @@ func (s *Server) execNodeRemoteAction(ctx context.Context, nodeID, action string
 	return json.RawMessage(resp.Data), http.StatusOK, nil
 }
 
+func (s *Server) execNodeRemoteTestSpeedURL(ctx context.Context, nodeID, channel, speedURL string) (json.RawMessage, int, error) {
+	resp, err := s.hub.CallNodeRPCChannel(ctx, strings.TrimSpace(nodeID), channel, "test_speed_url", map[string]string{"url": strings.TrimSpace(speedURL)})
+	if err != nil {
+		return nil, http.StatusBadGateway, err
+	}
+	if !resp.OK {
+		return nil, http.StatusBadRequest, errors.New(resp.Error)
+	}
+	return json.RawMessage(resp.Data), http.StatusOK, nil
+}
+
 func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
 	if r.Method == http.MethodPost {
 		var reqBody struct {
-			NodeID string         `json:"node_id"`
-			Patch  map[string]any `json:"patch"`
+			NodeID  string         `json:"node_id"`
+			Channel string         `json:"channel"`
+			Patch   map[string]any `json:"patch"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
@@ -379,7 +434,10 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 		if reqBody.NodeID != "" {
 			nodeID = strings.TrimSpace(reqBody.NodeID)
 		}
-		data, code, err := s.execNodeRemoteSetConfig(r.Context(), nodeID, reqBody.Patch)
+		if reqBody.Channel != "" {
+			channel = strings.TrimSpace(reqBody.Channel)
+		}
+		data, code, err := s.execNodeRemoteSetConfigChannel(r.Context(), nodeID, channel, reqBody.Patch)
 		if err != nil {
 			writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -389,7 +447,7 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 	}
 
 	// GET: fetch current sanitized config + region managed field lock list.
-	out, code, err := s.execNodeRemoteGetConfig(r.Context(), nodeID)
+	out, code, err := s.execNodeRemoteGetConfigChannel(r.Context(), nodeID, channel)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -400,7 +458,8 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleHubNodeRemoteRuntime(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	data, code, err := s.execNodeRemoteGetRuntime(r.Context(), nodeID)
+	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
+	data, code, err := s.execNodeRemoteGetRuntimeChannel(r.Context(), nodeID, channel)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -460,14 +519,25 @@ func (s *Server) handleHubNodeRemoteConfigFile(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleHubNodeRemoteAction(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		NodeID string `json:"node_id"`
-		Action string `json:"action"`
+		NodeID  string `json:"node_id"`
+		Channel string `json:"channel"`
+		Action  string `json:"action"`
+		URL     string `json:"url"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求 JSON 无效"})
 		return
 	}
-	data, code, err := s.execNodeRemoteAction(r.Context(), body.NodeID, body.Action)
+	var (
+		data json.RawMessage
+		code int
+		err  error
+	)
+	if strings.TrimSpace(body.Action) == "test_speed_url" {
+		data, code, err = s.execNodeRemoteTestSpeedURL(r.Context(), body.NodeID, body.Channel, body.URL)
+	} else {
+		data, code, err = s.execNodeRemoteActionChannel(r.Context(), body.NodeID, body.Channel, body.Action)
+	}
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return

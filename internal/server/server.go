@@ -517,8 +517,15 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.VerifyL3Path = strings.TrimSpace(r.FormValue("verify_l3_path"))
 		p.VerifyL3WebSocket = r.FormValue("verify_l3_websocket") == "1"
 		p.VerifyL3ExpectStatus = strings.TrimSpace(r.FormValue("verify_l3_expect_status"))
+		if pv := strings.TrimSpace(r.FormValue("provider")); pv != "" {
+			p.Provider = pv
+		}
+		if st := strings.TrimSpace(r.FormValue("source_type")); st != "" {
+			p.SourceType = st
+		}
 		p.VerifyIdentityFilter = strings.TrimSpace(r.FormValue("verify_identity_filter"))
 		p.VerifyColoFilter = strings.TrimSpace(r.FormValue("verify_colo_filter"))
+		p.VerifyExcludeColos = strings.TrimSpace(r.FormValue("verify_exclude_colos"))
 		if vc, err := strconv.Atoi(strings.TrimSpace(r.FormValue("verify_concurrency"))); err == nil {
 			p.VerifyConcurrency = vc
 		}

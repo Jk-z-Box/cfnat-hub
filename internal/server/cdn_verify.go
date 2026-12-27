@@ -24,8 +24,10 @@ import (
 )
 
 const (
-	IdentityOfficialCF      = "official_cf"
-	IdentityThirdPartyProxy = "third_party_proxy"
+	IdentityOfficialCF         = "official_cf"
+	IdentityThirdPartyProxy    = "third_party_proxy"
+	IdentityOfficialCloudFront = "official_cloudfront"
+	IdentityOfficialGcore      = "official_gcore"
 
 	maxAdHocVerifyIPs = 200
 )
@@ -81,6 +83,7 @@ func ClassifyCFIdentity(addr netip.Addr) string {
 
 // VerifyOptions controls L1-L4 CDN node verification.
 type VerifyOptions struct {
+	Provider       string // "cloudflare" (default) | "cloudfront" | "gcore"
 	Port           int
 	L2SNI          bool
 	L2Host         string
@@ -89,12 +92,14 @@ type VerifyOptions struct {
 	L3WebSocket    bool
 	L3ExpectStatus string
 	IdentityFilter string // "all" | "proxy_only" | "official_only"
-	ColoFilter     string // comma-separated 3-letter uppercase colos (applied ONLY to third_party_proxy)
+	ColoFilter     string // comma-separated colos (CF proxy_only, or all nodes on CloudFront/Gcore)
+	ExcludeColos   string // comma-separated colos to exclude (e.g. China PoPs on CloudFront)
 	Concurrency    int
 	Timeout        time.Duration
 }
 
 func verifyOptionsFromProfile(p *Profile) VerifyOptions {
+	provider := hubproto.NormalizeProvider(p.Provider)
 	timeoutSec := p.VerifyTimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 4
@@ -105,9 +110,17 @@ func verifyOptionsFromProfile(p *Profile) VerifyOptions {
 	}
 	l2Host := strings.TrimSpace(p.VerifyL2Host)
 	if l2Host == "" {
-		l2Host = "speed.cloudflare.com"
+		switch provider {
+		case hubproto.ProviderCloudFront:
+			l2Host = "awscli.amazonaws.com"
+		case hubproto.ProviderGcore:
+			l2Host = "assets.gcore.pro"
+		default:
+			l2Host = "speed.cloudflare.com"
+		}
 	}
 	return VerifyOptions{
+		Provider:       provider,
 		Port:           EffectiveVerifyPort(p),
 		L2SNI:          p.VerifyL2SNI,
 		L2Host:         l2Host,
@@ -116,7 +129,8 @@ func verifyOptionsFromProfile(p *Profile) VerifyOptions {
 		L3WebSocket:    p.VerifyL3WebSocket,
 		L3ExpectStatus: strings.TrimSpace(p.VerifyL3ExpectStatus),
 		IdentityFilter: p.VerifyIdentityFilter,
-		ColoFilter:     normalizeColoList(p.VerifyColoFilter),
+		ColoFilter:     normalizeColoListForProvider(provider, p.VerifyColoFilter),
+		ExcludeColos:   normalizeColoListForProvider(provider, p.VerifyExcludeColos),
 		Concurrency:    conc,
 		Timeout:        time.Duration(timeoutSec) * time.Second,
 	}
@@ -323,7 +337,123 @@ func (v *cdnVerifier) probeL3(ctx context.Context, ip netip.Addr, port int, opts
 	return resp.StatusCode, "", ""
 }
 
+func (v *cdnVerifier) probeCloudFrontL1(ctx context.Context, ip netip.Addr, port int, host string, timeout time.Duration) (colo string, latencyMS int64, failCode string, detail string) {
+	host = hubproto.CleanHost(host)
+	path := "/"
+	method := http.MethodHead
+	if host == "" || strings.EqualFold(host, "speed.cloudflare.com") || strings.EqualFold(host, "awscli.amazonaws.com") {
+		host = "awscli.amazonaws.com"
+		path = "/awscli-exe-linux-x86_64.zip"
+		method = http.MethodHead
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+	start := time.Now()
+	rawConn, err := v.dialFn(pctx, target, timeout)
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return "", 0, "timeout", "TCP 连接超时"
+		}
+		return "", 0, "connect_error", err.Error()
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	tlsConn := tls.Client(rawConn, v.tlsConfigFn(host))
+	if err := tlsConn.HandshakeContext(pctx); err != nil {
+		if strings.Contains(err.Error(), "certificate") || strings.Contains(err.Error(), "x509") {
+			return "", 0, "tls_cert_error", err.Error()
+		}
+		return "", 0, "tls_error", err.Error()
+	}
+	defer tlsConn.Close()
+	reqStr := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-hub-verify/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", method, path, host)
+	if _, err := io.WriteString(tlsConn, reqStr); err != nil {
+		return "", 0, "http_write_error", err.Error()
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: method})
+	if err != nil {
+		return "", 0, "http_read_error", err.Error()
+	}
+	_ = resp.Body.Close()
+	latencyMS = time.Since(start).Milliseconds()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", latencyMS, "http_status", fmt.Sprintf("CloudFront 状态码 %d", resp.StatusCode)
+	}
+	pops := resp.Header.Values("X-Amz-Cf-Pop")
+	if len(pops) == 0 && resp.Header.Get("X-Amz-Cf-Id") == "" && !strings.Contains(strings.ToLower(resp.Header.Get("Via")), "cloudfront") {
+		return "", latencyMS, "missing_cloudfront_header", "响应头缺少 X-Amz-Cf-Pop / X-Amz-Cf-Id"
+	}
+	for i := len(pops) - 1; i >= 0; i-- {
+		val := strings.ToUpper(strings.TrimSpace(pops[i]))
+		if len(val) >= 3 && isValidColoForProvider(hubproto.ProviderCloudFront, val[:3]) {
+			colo = val[:3]
+			break
+		}
+	}
+	return colo, latencyMS, "", ""
+}
+
+func (v *cdnVerifier) probeGcoreL1(ctx context.Context, ip netip.Addr, port int, host string, timeout time.Duration) (colo string, latencyMS int64, failCode string, detail string) {
+	host = hubproto.CleanHost(host)
+	path := "/"
+	if host == "" || strings.EqualFold(host, "speed.cloudflare.com") || strings.EqualFold(host, "assets.gcore.pro") {
+		host = "assets.gcore.pro"
+		path = "/assets/icons/shield-lock.svg"
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	target := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+	start := time.Now()
+	rawConn, err := v.dialFn(pctx, target, timeout)
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return "", 0, "timeout", "TCP 连接超时"
+		}
+		return "", 0, "connect_error", err.Error()
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	tlsConn := tls.Client(rawConn, v.tlsConfigFn(host))
+	if err := tlsConn.HandshakeContext(pctx); err != nil {
+		if strings.Contains(err.Error(), "certificate") || strings.Contains(err.Error(), "x509") {
+			return "", 0, "tls_cert_error", err.Error()
+		}
+		return "", 0, "tls_error", err.Error()
+	}
+	defer tlsConn.Close()
+	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cfnat-hub-verify/1\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, host)
+	if _, err := io.WriteString(tlsConn, reqStr); err != nil {
+		return "", 0, "http_write_error", err.Error()
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return "", 0, "http_read_error", err.Error()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+	latencyMS = time.Since(start).Milliseconds()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", latencyMS, "http_status", fmt.Sprintf("Gcore 状态码 %d", resp.StatusCode)
+	}
+	idFe := strings.TrimSpace(resp.Header.Get("X-Id-Fe"))
+	if idFe == "" {
+		idFe = strings.TrimSpace(resp.Header.Get("X-Id"))
+	}
+	if idFe == "" && resp.Header.Get("X-Id-Shield") == "" {
+		return "", latencyMS, "missing_gcore_header", "响应头缺少 x-id-fe / x-id"
+	}
+	if idFe != "" {
+		prefix := strings.ToUpper(strings.SplitN(idFe, "-", 2)[0])
+		if isValidColoForProvider(hubproto.ProviderGcore, prefix) {
+			colo = prefix
+		}
+	}
+	return colo, latencyMS, "", ""
+}
+
 func (v *cdnVerifier) verifyOne(ctx context.Context, rawIP string, opts VerifyOptions) VerifyIPResult {
+	provider := hubproto.NormalizeProvider(opts.Provider)
 	res := VerifyIPResult{IP: rawIP, Port: opts.Port}
 	addr, err := netip.ParseAddr(rawIP)
 	if err != nil {
@@ -333,45 +463,72 @@ func (v *cdnVerifier) verifyOne(ctx context.Context, rawIP string, opts VerifyOp
 	}
 	addr = addr.Unmap()
 	res.IP = addr.String()
-	res.Identity = ClassifyCFIdentity(addr)
 
-	// L4 identity pre-filter (saves network round-trips when user only wants proxy or official).
-	if opts.IdentityFilter == "proxy_only" && res.Identity != IdentityThirdPartyProxy {
-		res.Reason = "filtered_official_cf"
-		res.Detail = "官方 Cloudflare IP（已按「仅第三方反代」过滤）"
-		return res
-	}
-	if opts.IdentityFilter == "official_only" && res.Identity != IdentityOfficialCF {
-		res.Reason = "filtered_third_party_proxy"
-		res.Detail = "第三方反代 IP（已按「仅官方 CF IP」过滤）"
-		return res
-	}
-
-	// L1: Strict TLS + CF-Ray + Server: cloudflare + /cdn-cgi/trace (cloudflare.com).
-	colo, lat, failCode, detail := v.probeTrace(ctx, addr, opts.Port, "cloudflare.com", opts.Timeout)
-	if failCode != "" {
-		res.Reason = failCode
-		res.Detail = detail
-		res.LatencyMS = lat
-		return res
-	}
-	res.L1OK = true
-	res.Colo = colo
-	res.LatencyMS = lat
-
-	// L2: Second independent CF host to reject single-site locked reverse proxies.
-	if opts.L2SNI {
-		l2Host := hubproto.CleanHost(opts.L2Host)
-		if l2Host == "" || strings.EqualFold(l2Host, "cloudflare.com") {
-			l2Host = "speed.cloudflare.com"
-		}
-		_, _, f2, d2 := v.probeTrace(ctx, addr, opts.Port, l2Host, opts.Timeout)
-		if f2 != "" {
-			res.Reason = "l2_sni_single_host"
-			res.Detail = fmt.Sprintf("第二域名 %s 失败: %s (%s)", l2Host, f2, d2)
+	if provider == hubproto.ProviderCloudFront {
+		res.Identity = IdentityOfficialCloudFront
+		colo, lat, failCode, detail := v.probeCloudFrontL1(ctx, addr, opts.Port, opts.L2Host, opts.Timeout)
+		if failCode != "" {
+			res.Reason = failCode
+			res.Detail = detail
+			res.LatencyMS = lat
 			return res
 		}
-		res.L2OK = true
+		res.L1OK = true
+		res.Colo = colo
+		res.LatencyMS = lat
+	} else if provider == hubproto.ProviderGcore {
+		res.Identity = IdentityOfficialGcore
+		colo, lat, failCode, detail := v.probeGcoreL1(ctx, addr, opts.Port, opts.L2Host, opts.Timeout)
+		if failCode != "" {
+			res.Reason = failCode
+			res.Detail = detail
+			res.LatencyMS = lat
+			return res
+		}
+		res.L1OK = true
+		res.Colo = colo
+		res.LatencyMS = lat
+	} else {
+		res.Identity = ClassifyCFIdentity(addr)
+
+		// L4 identity pre-filter (saves network round-trips when user only wants proxy or official).
+		if opts.IdentityFilter == "proxy_only" && res.Identity != IdentityThirdPartyProxy {
+			res.Reason = "filtered_official_cf"
+			res.Detail = "官方 Cloudflare IP（已按「仅第三方反代」过滤）"
+			return res
+		}
+		if opts.IdentityFilter == "official_only" && res.Identity != IdentityOfficialCF {
+			res.Reason = "filtered_third_party_proxy"
+			res.Detail = "第三方反代 IP（已按「仅官方 CF IP」过滤）"
+			return res
+		}
+
+		// L1: Strict TLS + CF-Ray + Server: cloudflare + /cdn-cgi/trace (cloudflare.com).
+		colo, lat, failCode, detail := v.probeTrace(ctx, addr, opts.Port, "cloudflare.com", opts.Timeout)
+		if failCode != "" {
+			res.Reason = failCode
+			res.Detail = detail
+			res.LatencyMS = lat
+			return res
+		}
+		res.L1OK = true
+		res.Colo = colo
+		res.LatencyMS = lat
+
+		// L2: Second independent CF host to reject single-site locked reverse proxies.
+		if opts.L2SNI {
+			l2Host := hubproto.CleanHost(opts.L2Host)
+			if l2Host == "" || strings.EqualFold(l2Host, "cloudflare.com") {
+				l2Host = "speed.cloudflare.com"
+			}
+			_, _, f2, d2 := v.probeTrace(ctx, addr, opts.Port, l2Host, opts.Timeout)
+			if f2 != "" {
+				res.Reason = "l2_sni_single_host"
+				res.Detail = fmt.Sprintf("第二域名 %s 失败: %s (%s)", l2Host, f2, d2)
+				return res
+			}
+			res.L2OK = true
+		}
 	}
 
 	// L3: Optional custom domain + WebSocket handshake check.
@@ -386,11 +543,21 @@ func (v *cdnVerifier) verifyOne(ctx context.Context, rawIP string, opts VerifyOp
 		res.L3OK = true
 	}
 
-	// L4 Colo whitelist filter (applied ONLY to third-party proxy IPs).
+	// Exclude colos (e.g. mainland China CloudFront PoPs).
+	if opts.ExcludeColos != "" && res.Colo != "" {
+		excluded := parseColoSet(opts.ExcludeColos)
+		if excluded[strings.ToUpper(res.Colo)] {
+			res.Reason = "excluded_colo"
+			res.Detail = fmt.Sprintf("机房 %s 在排除列表 %s", res.Colo, opts.ExcludeColos)
+			return res
+		}
+	}
+
+	// L4 Colo whitelist filter (for CF applied ONLY to third-party proxy IPs; for CloudFront/Gcore applied to all).
 	if opts.ColoFilter != "" {
 		allowed := parseColoSet(opts.ColoFilter)
 		if len(allowed) > 0 {
-			if res.Identity == IdentityOfficialCF {
+			if provider == hubproto.ProviderCloudflare && res.Identity == IdentityOfficialCF {
 				res.Note = "官方Anycast跳过管理端Colo过滤"
 			} else if !allowed[strings.ToUpper(res.Colo)] {
 				res.Reason = "filtered_colo"
@@ -476,7 +643,7 @@ func (v *cdnVerifier) runBatch(ctx context.Context, profile string, rawIPs []str
 		if res.Passed {
 			report.Passed++
 			report.PassedIPs = append(report.PassedIPs, res.IP)
-			if res.Identity == IdentityOfficialCF {
+			if res.Identity == IdentityOfficialCF || res.Identity == IdentityOfficialCloudFront || res.Identity == IdentityOfficialGcore {
 				report.OfficialCount++
 			} else {
 				report.ProxyCount++

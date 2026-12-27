@@ -67,6 +67,7 @@ func (a *App) serveWeb(ctx context.Context, ready chan<- error) error {
 	mux.HandleFunc("/shodan/switch", ws.requireAuth(ws.handleShodanSwitch))
 	mux.HandleFunc("/shodan/new", ws.requireAuth(ws.handleShodanNew))
 	mux.HandleFunc("/shodan/delete", ws.requireAuth(ws.handleShodanDelete))
+	ws.registerChannelRoutes(mux)
 
 	lc := net.ListenConfig{}
 	listener, err := lc.Listen(ctx, "tcp", a.cfg.Web.Listen)
@@ -858,6 +859,7 @@ func (w *webServer) render(rw http.ResponseWriter, msg string) {
 		"ShodanError":                 shodanErr,
 		"ShodanMaskKey":               shodan.MaskKey(shodanProfile.APIKey),
 		"ShodanFilePath":              shodanProfilePath,
+		"MultiCDNSection":             template.HTML(multiCDNSectionHTML),
 	}
 	if err := w.tmpl.Execute(rw, data); err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -900,8 +902,9 @@ func (w *webServer) statusPayload() map[string]any {
 	hubStatus := map[string]any{"enabled": cfg.NodeHub.Enabled, "connected": false, "state": "disabled"}
 	if w.app.hubClient != nil {
 		return map[string]any{
-			"summary": summary,
-			"hub":     w.app.hubClient.Status(),
+			"summary":  summary,
+			"hub":      w.app.hubClient.Status(),
+			"channels": w.app.channelsSummarySlice(),
 			"cfnat": map[string]any{
 				"version":          w.app.version,
 				"update_available": state.Update.UpdateAvailable,
@@ -1116,6 +1119,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-
 <section><div class="section-title"><h2 data-i18n="overview">即時狀態總覽</h2><span class="pill"><span class="live-dot"></span><span id="live-state" data-i18n="connecting">即時連線中</span></span></div><div class="summary-grid">
 <div class="card"><b>CFNAT</b><div class="value" id="sum-cfnat">{{index (index .Payload "summary") "cfnat"}}</div></div><div class="card"><b data-i18n="scan">掃描</b><div class="value" id="sum-scan">{{index (index .Payload "summary") "scan"}}</div></div><div class="card"><b data-i18n="speedStatus">測速狀態</b><div class="value" id="sum-speed">{{index (index .Payload "summary") "speed"}}</div></div><div class="card"><b data-i18n="pinnedPool">固定池</b><div class="value" id="sum-pinned">{{index (index .Payload "summary") "pinned"}}</div></div><div class="card"><b data-i18n="primaryIP">最優 IP</b><div class="value" id="sum-primary">{{index (index .Payload "summary") "primary_ip"}}</div></div><div class="card"><b>DNS</b><div class="value" id="sum-dns">{{index (index .Payload "summary") "dns"}}</div></div><div class="card"><b>SHODAN</b><div class="value" id="sum-shodan-state">{{index (index .Payload "shodan") "state"}}</div><div class="muted">IP: <span id="sum-shodan-ips">{{index (index .Payload "shodan") "ips"}}</span></div></div>
 </div><p id="sum-shodan-error" class="hint">{{index (index .Payload "shodan") "error"}}</p><details><summary data-i18n="fullStatus">查看完整運行狀態明細</summary><pre id="cfnat-status">{{index (index .Payload "cfnat") "text"}}</pre></details><details id="log-details"><summary data-i18n="liveLog">查看即時日誌</summary><pre id="realtime-log">正在等待日誌連線...</pre></details></section>
+{{.MultiCDNSection}}
 <section id="hub-panel" style="padding:8px 14px">
 <details id="hub-panel-details" style="border:0;margin:0;padding:0;background:transparent">
 <summary class="hub-summary">

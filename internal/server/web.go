@@ -510,12 +510,22 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
               <label class="checkline" style="margin:0;"><input type="checkbox" name="verify_l2_sni" value="1"` + checked(p.VerifyL2SNI) + `> 启用 L2 双域名 SNI 透传校验（筛除只能访问单站的假反代）</label>
               <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input name="verify_l2_host" value="` + esc(p.VerifyL2Host) + `" placeholder="speed.cloudflare.com"></div>
             </div>
-            <div class="grid-2" style="margin-top:10px;">
+            <div class="grid-3" style="margin-top:10px;">
+              <div class="field"><label>CDN 服务商</label><select name="provider">` +
+			opt(hubproto.ProviderCloudflare, "Cloudflare（默认）", p.Provider) +
+			opt(hubproto.ProviderCloudFront, "AWS CloudFront", p.Provider) +
+			opt(hubproto.ProviderGcore, "Gcore CDN", p.Provider) + `</select></div>
               <div class="field"><label>身份过滤（L4）</label><select name="verify_identity_filter">` +
 			opt("all", "全部保留（官方 + 第三方反代）", p.VerifyIdentityFilter) +
 			opt("proxy_only", "仅保留第三方反代（ProxyIP）", p.VerifyIdentityFilter) +
-			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select><div class="field-hint">区分官方段与第三方 ProxyIP</div></div>
-              <div class="field"><label>Colo 机房白名单（L4，可选）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="例如: HKG,SIN,NRT"><div class="field-hint">仅对第三方反代生效，逗号分隔</div></div>
+			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select><div class="field-hint">仅 Cloudflare 区分官方与 ProxyIP</div></div>
+              <div class="field"><label>PoP 白名单（L4，可选）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="如 HKG,SIN,NRT 或 SG1,HK2"><div class="field-hint">逗号分隔（Gcore 支持数字型 PoP）</div></div>
+            </div>
+            <div class="grid-2" style="margin-top:8px;">
+              <div class="field"><label>排除 PoP（可选）</label><input name="verify_exclude_colos" value="` + esc(p.VerifyExcludeColos) + `" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY"><div class="field-hint">CloudFront 建议排除中国区 PoP</div></div>
+              <div class="field"><label>IP 来源类型</label><select name="source_type">` +
+			opt("shodan", "Shodan 搜索（默认）", p.SourceType) +
+			opt("official_cdn", "官方 CDN JSON（AWS/Gcore）", p.SourceType) + `</select></div>
             </div>
           </div>
 
@@ -1008,9 +1018,10 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		if searchActive || (openRegion != "" && g.Key == openRegion) {
 			openAttr = " open"
 		}
+		chBadge := `<span class="badge">` + esc(hubproto.ProviderDisplayName(g.Channel)) + `</span> `
 		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `"` + openAttr + `>
   <summary>
-    <span><span class="group-caret"></span>` + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
+    <span><span class="group-caret"></span>` + chBadge + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
     <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" data-clear-scope="region" data-clear-region="` + esc(g.Key) + `" data-clear-label="` + esc(g.Region.DisplayLabel()) + `" onclick="event.preventDefault();event.stopPropagation();openClearListsModal(this.dataset.clearScope, this.dataset.clearRegion, this.dataset.clearLabel)">一键清除本区三表</button></span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {

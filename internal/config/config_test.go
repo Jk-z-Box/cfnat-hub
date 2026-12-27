@@ -431,7 +431,7 @@ func TestMigrateBlacklistSpeedIntervalToHours(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ConfigVersion != 30 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
+	if got.ConfigVersion != 31 || got.BlacklistSpeedTest.Interval.Value() != 24*time.Hour || !got.PostPoolSpeedTest.ExemptEnabled || !got.AvailabilityCheckEnabled {
 		t.Fatalf("version=%d blacklist interval=%s", got.ConfigVersion, got.BlacklistSpeedTest.Interval.Value())
 	}
 }
@@ -610,8 +610,8 @@ func TestMigrateV26ToV27NodeHub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after migration failed: %v", err)
 	}
-	if cfg.ConfigVersion != 30 {
-		t.Fatalf("expected config_version 30, got %d", cfg.ConfigVersion)
+	if cfg.ConfigVersion != 31 {
+		t.Fatalf("expected config_version 31, got %d", cfg.ConfigVersion)
 	}
 	if cfg.Update.Repository != "Jk-z-Box/cfnat-hub" {
 		t.Fatalf("expected repository migrated to Jk-z-Box/cfnat-hub, got %q", cfg.Update.Repository)
@@ -805,8 +805,8 @@ func TestWriteFallbackInReadOnlyDir(t *testing.T) {
 
 func TestProxyConfigDefaultsMigrateAndValidation(t *testing.T) {
 	cfg := Defaults()
-	if cfg.ConfigVersion != 30 {
-		t.Fatalf("expected default ConfigVersion 30, got %d", cfg.ConfigVersion)
+	if cfg.ConfigVersion != 31 {
+		t.Fatalf("expected default ConfigVersion 31, got %d", cfg.ConfigVersion)
 	}
 	if !cfg.Proxy.HedgeEnabled || cfg.Proxy.HedgeDelayMS != 0 || cfg.Proxy.HedgeWidth != 3 || cfg.Proxy.JitterPenaltyWeight != 1.5 {
 		t.Fatalf("unexpected default proxy config: %+v", cfg.Proxy)
@@ -830,7 +830,7 @@ func TestProxyConfigDefaultsMigrateAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ConfigVersion != 30 || !got.Proxy.HedgeEnabled || got.Proxy.HedgeDelayMS != 0 || got.Proxy.HedgeWidth != 3 || got.Proxy.JitterPenaltyWeight != 1.5 {
+	if got.ConfigVersion != 31 || !got.Proxy.HedgeEnabled || got.Proxy.HedgeDelayMS != 0 || got.Proxy.HedgeWidth != 3 || got.Proxy.JitterPenaltyWeight != 1.5 {
 		t.Fatalf("unexpected migrated proxy config: ver=%d proxy=%+v", got.ConfigVersion, got.Proxy)
 	}
 

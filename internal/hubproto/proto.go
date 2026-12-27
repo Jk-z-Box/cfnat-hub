@@ -54,6 +54,12 @@ const (
 	CapRemoteConfig = "remote_config"
 	CapRegionConfig = "region_config"
 	CapLiveStream   = "live_stream"
+	CapMultiCDN     = "multi_cdn"
+
+	// CDN provider / channel identifiers.
+	ProviderCloudflare = "cloudflare"
+	ProviderCloudFront = "cloudfront"
+	ProviderGcore      = "gcore"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -166,10 +172,75 @@ func CleanHost(raw string) string {
 	return strings.TrimRight(strings.TrimSpace(h), "/")
 }
 
-// ProfileSummary describes a Shodan profile shared with nodes.
+// AllProviders lists all supported CDN providers in display order.
+var AllProviders = []string{ProviderCloudflare, ProviderCloudFront, ProviderGcore}
+
+// NormalizeProvider maps aliases and empty values to a canonical provider name.
+func NormalizeProvider(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "cloudfront", "aws", "aws_cloudfront", "cft":
+		return ProviderCloudFront
+	case "gcore", "gcore_cdn", "gcdn":
+		return ProviderGcore
+	default:
+		return ProviderCloudflare
+	}
+}
+
+// IsValidProvider reports whether p is a recognized canonical or alias provider name.
+func IsValidProvider(p string) bool {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "cloudflare", "cf", "cloudfront", "aws", "aws_cloudfront", "cft", "gcore", "gcore_cdn", "gcdn":
+		return true
+	default:
+		return false
+	}
+}
+
+// RegionProviderKey isolates region lists/policies per CDN provider while keeping
+// cloudflare keys 100% compatible with legacy v1.11.0 storage keys.
+// Uses "::" delimiter so it never collides with region.Key()'s "|" ISP separator.
+func RegionProviderKey(regionKey, provider string) string {
+	regionKey = strings.TrimSpace(regionKey)
+	if base, _ := SplitRegionProviderKey(regionKey); base != "" {
+		regionKey = base
+	}
+	p := NormalizeProvider(provider)
+	if p == ProviderCloudflare {
+		return regionKey
+	}
+	return regionKey + "::" + p
+}
+
+// SplitRegionProviderKey splits a storage key back into (regionKey, canonicalProvider).
+func SplitRegionProviderKey(fullKey string) (string, string) {
+	fullKey = strings.TrimSpace(fullKey)
+	if idx := strings.LastIndex(fullKey, "::"); idx >= 0 {
+		ch := fullKey[idx+2:]
+		if IsValidProvider(ch) {
+			return fullKey[:idx], NormalizeProvider(ch)
+		}
+	}
+	return fullKey, ProviderCloudflare
+}
+
+// ProviderDisplayName returns a human-readable label for a provider.
+func ProviderDisplayName(p string) string {
+	switch NormalizeProvider(p) {
+	case ProviderCloudFront:
+		return "AWS CloudFront"
+	case ProviderGcore:
+		return "Gcore CDN"
+	default:
+		return "Cloudflare"
+	}
+}
+
+// ProfileSummary describes a Shodan or official CDN IP profile shared with nodes.
 type ProfileSummary struct {
 	Name             string `json:"name"`
 	Slug             string `json:"slug"`
+	Provider         string `json:"provider,omitempty"`
 	UniqueIPsWritten int    `json:"unique_ips_written"`
 	LastSuccessAt    string `json:"last_success_at,omitempty"`
 	Query            string `json:"query,omitempty"`
@@ -179,13 +250,15 @@ type ProfileSummary struct {
 type ProfileIPData struct {
 	Name      string `json:"name"`
 	Slug      string `json:"slug"`
+	Provider  string `json:"provider,omitempty"`
 	UpdatedAt string `json:"updated_at,omitempty"`
 	IPsText   string `json:"ips_text"`
 	Count     int    `json:"count"`
 }
 
-// RegionListsSyncPayload pushes deduplicated 3-list state for a region.
+// RegionListsSyncPayload pushes deduplicated 3-list state for a region+channel.
 type RegionListsSyncPayload struct {
+	Channel          string   `json:"channel,omitempty"`
 	RegionKey        string   `json:"region_key"`
 	Version          int64    `json:"version"`
 	ConflictPolicy   string   `json:"conflict_policy"`
@@ -229,9 +302,11 @@ type RegionNodePolicy struct {
 	SpeedToken       *string  `json:"speed_token,omitempty"`
 	SpeedTokenSet    bool     `json:"speed_token_set,omitempty"`
 	SpeedStreams     *int     `json:"speed_streams,omitempty"`
-	SpeedWarmupMS    *int     `json:"speed_warmup_ms,omitempty"`
-	SpeedEarlyStop   *bool    `json:"speed_early_stop,omitempty"`
-	SpeedMinMBps     *float64 `json:"speed_min_mbps,omitempty"`
+	SpeedWarmupMS    *int      `json:"speed_warmup_ms,omitempty"`
+	SpeedEarlyStop   *bool     `json:"speed_early_stop,omitempty"`
+	SpeedMinMBps     *float64  `json:"speed_min_mbps,omitempty"`
+	SpeedMaxBytes    *int64    `json:"speed_max_bytes,omitempty"`
+	ExcludeColos     *[]string `json:"exclude_colos,omitempty"`
 
 	PostPoolEnabled          *bool    `json:"post_pool_enabled,omitempty"`
 	PostPoolMinMBps          *float64 `json:"post_pool_min_mbps,omitempty"`
@@ -293,6 +368,12 @@ func (p *RegionNodePolicy) ManagedFieldNames() []string {
 	if p.SpeedMinMBps != nil {
 		out = append(out, "speed_min_mbps")
 	}
+	if p.SpeedMaxBytes != nil {
+		out = append(out, "speed_max_bytes")
+	}
+	if p.ExcludeColos != nil {
+		out = append(out, "exclude_colos")
+	}
 	if p.PostPoolEnabled != nil {
 		out = append(out, "post_pool_enabled")
 	}
@@ -349,11 +430,13 @@ func (p *RegionNodePolicy) SanitizedCopy() *RegionNodePolicy {
 }
 
 type RegionConfigSyncPayload struct {
+	Channel   string            `json:"channel,omitempty"`
 	RegionKey string            `json:"region_key"`
 	Policy    *RegionNodePolicy `json:"policy,omitempty"`
 }
 
 type RegionConfigAckPayload struct {
+	Channel   string    `json:"channel,omitempty"`
 	RegionKey string    `json:"region_key"`
 	Version   int64     `json:"version"`
 	Applied   bool      `json:"applied"`
@@ -363,6 +446,7 @@ type RegionConfigAckPayload struct {
 
 type NodeRPCRequestPayload struct {
 	RequestID string          `json:"request_id"`
+	Channel   string          `json:"channel,omitempty"`
 	Method    string          `json:"method"` // "get_config" | "set_config" | "get_runtime" | "action"
 	Params    json.RawMessage `json:"params,omitempty"`
 }
@@ -468,21 +552,22 @@ type ProfileUpdatePayload struct {
 }
 
 type ListsReportPayload struct {
-	AddBlacklist         []string `json:"add_blacklist,omitempty"`
-	RemoveBlacklist      []string `json:"remove_blacklist,omitempty"`
-	AddForceTest         []string `json:"add_force_test,omitempty"`
-	RemoveForceTest      []string `json:"remove_force_test,omitempty"`
-	AddExempt            []string `json:"add_exempt,omitempty"`
-	RemoveExempt         []string `json:"remove_exempt,omitempty"`
+	Channel              string             `json:"channel,omitempty"`
+	AddBlacklist         []string           `json:"add_blacklist,omitempty"`
+	RemoveBlacklist      []string           `json:"remove_blacklist,omitempty"`
+	AddForceTest         []string           `json:"add_force_test,omitempty"`
+	RemoveForceTest      []string           `json:"remove_force_test,omitempty"`
+	AddExempt            []string           `json:"add_exempt,omitempty"`
+	RemoveExempt         []string           `json:"remove_exempt,omitempty"`
 	MoveToForceTest      []string           `json:"move_to_force_test,omitempty"`
 	RecoveredSpeeds      map[string]float64 `json:"recovered_speeds,omitempty"`
 	EvictExempt          []string           `json:"evict_exempt,omitempty"`
 	MinMBps              float64            `json:"min_mbps,omitempty"`
 	Manual               bool               `json:"manual,omitempty"`
-	Snapshot             bool     `json:"snapshot,omitempty"`
-	LastBlacklistResetAt int64    `json:"last_blacklist_reset_at,omitempty"`
-	LastForceTestResetAt int64    `json:"last_force_test_reset_at,omitempty"`
-	LastExemptResetAt    int64    `json:"last_exempt_reset_at,omitempty"`
+	Snapshot             bool               `json:"snapshot,omitempty"`
+	LastBlacklistResetAt int64              `json:"last_blacklist_reset_at,omitempty"`
+	LastForceTestResetAt int64              `json:"last_force_test_reset_at,omitempty"`
+	LastExemptResetAt    int64              `json:"last_exempt_reset_at,omitempty"`
 }
 
 type IPSourcesRequestPayload struct {
@@ -491,14 +576,17 @@ type IPSourcesRequestPayload struct {
 
 // NodeWatchControlPayload instructs a node to start/stop real-time runtime/log streaming.
 type NodeWatchControlPayload struct {
-	Runtime bool `json:"runtime"`
-	Logs    bool `json:"logs"`
-	TTLSec  int  `json:"ttl_sec,omitempty"`
+	Channel string `json:"channel,omitempty"`
+	Runtime bool   `json:"runtime"`
+	Logs    bool   `json:"logs"`
+	TTLSec  int    `json:"ttl_sec,omitempty"`
 }
 
 // NodeRuntimePushPayload carries a live runtime snapshot pushed from a node over WebSocket.
 type NodeRuntimePushPayload struct {
-	Data json.RawMessage `json:"data"`
+	Channel  string                     `json:"channel,omitempty"`
+	Data     json.RawMessage            `json:"data"`
+	Channels map[string]json.RawMessage `json:"channels,omitempty"`
 }
 
 // NodeLogPushPayload carries live log lines pushed from a node over WebSocket.

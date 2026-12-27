@@ -39,13 +39,20 @@ func (a *App) saveHubToken(token string) error {
 }
 
 func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.RegionListsSyncPayload) error {
-	a.mu.Lock()
-	cfg := a.cfg
-	if !cfg.NodeHub.Region.IsSet() || (!cfg.NodeHub.SyncLists && !cfg.NodeHub.SyncBlacklist && !cfg.NodeHub.SyncExempt) {
-		a.mu.Unlock()
+	ch := hubproto.NormalizeProvider(syncPayload.Channel)
+	target := a.channel(ch)
+	root := a.rootApp()
+
+	root.mu.Lock()
+	hubCfg := root.cfg.NodeHub
+	root.mu.Unlock()
+	if !hubCfg.Region.IsSet() || (!hubCfg.SyncLists && !hubCfg.SyncBlacklist && !hubCfg.SyncExempt) {
 		return nil
 	}
-	oldState := a.hubClient.GetSyncState()
+
+	target.mu.Lock()
+	cfg := target.cfg
+	oldState := a.hubClient.GetChannelSyncState(ch)
 	oldRemoteBL := toStrSet(oldState.RemoteBlacklist)
 	oldRemoteFT := toStrSet(oldState.RemoteForceTest)
 	oldRemoteEX := toStrSet(oldState.RemoteExempt)
@@ -83,26 +90,27 @@ func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.Region
 	cfg.IPBlacklist = newBL
 	cfg.PostPoolSpeedTest.ForceTestList = newFT
 	cfg.PostPoolSpeedTest.ExemptList = newEX
-	a.cfg = cfg
-	a.replaceScannerLocked(cfg)
-	a.mu.Unlock()
+	target.cfg = cfg
+	target.replaceScannerLocked(cfg)
+	target.mu.Unlock()
 
 	if a.hubClient != nil {
 		a.hubClient.RecordAppliedSync(syncPayload)
 	}
-	if (blChanged || ftChanged || exChanged) && a.configPath != "" {
-		if err := config.Save(a.configPath, cfg); err != nil {
-			a.logger.Warn("写入同步三表名单到配置失败", "error", err)
+	if blChanged || ftChanged || exChanged {
+		if err := root.persistChannelConfigToDisk(ch, cfg); err != nil {
+			target.logger.Warn("写入同步三表名单到配置失败", "channel", ch, "error", err)
 		}
 	}
 	if blChanged {
-		a.applyBlacklistNow()
+		target.applyBlacklistNow()
 	}
 	if exChanged || ftChanged {
-		a.refreshPinnedPool(ctx, "hub_sync")
+		target.refreshPinnedPool(ctx, "hub_sync")
 	}
-	a.broadcastState()
-	a.logger.Info("已同步管理端地区三表名单",
+	target.broadcastState()
+	target.logger.Info("已同步管理端地区三表名单",
+		"channel", ch,
 		"region", syncPayload.RegionKey,
 		"version", syncPayload.Version,
 		"blacklist", len(newBL),
