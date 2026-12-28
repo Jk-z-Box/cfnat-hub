@@ -104,6 +104,21 @@ func (s *sessionStore) delete(sid string) {
 	delete(s.sessions, sid)
 }
 
+// deleteExcept revokes all sessions except keepSID and returns the revoked session IDs.
+func (s *sessionStore) deleteExcept(keepSID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var revoked []string
+	for sid := range s.sessions {
+		if sid == keepSID {
+			continue
+		}
+		revoked = append(revoked, sid)
+		delete(s.sessions, sid)
+	}
+	return revoked
+}
+
 func setFlash(w http.ResponseWriter, msg string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     flashCookieName,

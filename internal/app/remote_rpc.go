@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jk-z-Box/cfnat-hub/internal/cloudflare"
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubclient"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
@@ -219,6 +218,10 @@ type RemoteConfigPatch struct {
 }
 
 func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
+	return buildRemoteConfigViewOpts(cfg, false)
+}
+
+func buildRemoteConfigViewOpts(cfg config.Config, includeSyncedLists bool) RemoteConfigView {
 	ch := hubproto.NormalizeProvider(cfg.Provider)
 	regionSet := cfg.NodeHub.Region.IsSet()
 	syncLists := cfg.NodeHub.SyncLists
@@ -317,7 +320,7 @@ func buildRemoteConfigView(cfg config.Config) RemoteConfigView {
 		DNSLatencySyncEnabled:  cfg.DNS.LatencySyncEnabled,
 		DNSLatencySyncInterval: cfg.DNS.LatencySyncInterval.Value().String(),
 	}
-	if !syncLists || !regionSet {
+	if includeSyncedLists || !syncLists || !regionSet {
 		view.IPBlacklist = append([]string(nil), cfg.IPBlacklist...)
 		view.ForceTestList = append([]string(nil), cfg.PostPoolSpeedTest.ForceTestList...)
 		view.ExemptList = append([]string(nil), cfg.PostPoolSpeedTest.ExemptList...)
@@ -338,6 +341,20 @@ func redactConfigForRemote(cfg config.Config) config.Config {
 	}
 	if c.SpeedTest.Token != "" {
 		c.SpeedTest.Token = redactedSecretPlaceholder
+	}
+	if c.Channels != nil {
+		cloned := make(map[string]*config.ChannelConfig, len(c.Channels))
+		for k, v := range c.Channels {
+			if v == nil {
+				continue
+			}
+			cp := *v
+			if cp.SpeedTest.Token != "" {
+				cp.SpeedTest.Token = redactedSecretPlaceholder
+			}
+			cloned[k] = &cp
+		}
+		c.Channels = cloned
 	}
 	return c
 }
@@ -579,7 +596,7 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	if patch.SpeedMode != nil && strings.TrimSpace(*patch.SpeedMode) != "" {
 		next.SpeedTest.Mode = strings.ToLower(strings.TrimSpace(*patch.SpeedMode))
 	}
-	if patch.SpeedURL != nil && strings.TrimSpace(*patch.SpeedURL) != "" {
+	if patch.SpeedURL != nil {
 		next.SpeedTest.URL = strings.TrimSpace(*patch.SpeedURL)
 	}
 	if patch.ClearSpeedToken {
@@ -788,14 +805,43 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if err := root.persistChannelConfigToDisk(ch, next); err != nil {
+	// Atomically validate and persist channel view + enabled flag together BEFORE mutating runtime.
+	root.configFileMu.Lock()
+	root.mu.Lock()
+	master := root.cfg
+	cfgPath := root.configPath
+	root.mu.Unlock()
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			master = diskCfg
+		}
+	}
+	master.SetChannelFromView(ch, next)
+	if patch.Enabled != nil {
+		master.SetChannelEnabled(ch, *patch.Enabled)
+	}
+	if err := master.Validate(); err != nil {
+		root.configFileMu.Unlock()
 		return err
 	}
-	if patch.Enabled != nil {
-		if err := root.applyChannelEnabled(ch, *patch.Enabled); err != nil {
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, master); err != nil {
+			root.configFileMu.Unlock()
 			return err
 		}
 	}
+	root.mu.Lock()
+	if master.NodeHub.NodeToken == "" && root.cfg.NodeHub.NodeToken != "" {
+		master.NodeHub.NodeToken = root.cfg.NodeHub.NodeToken
+	}
+	root.cfg = master
+	parentCtx := root.processCtx
+	if parentCtx == nil {
+		parentCtx = root.runCtx
+	}
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
+
 	a.mu.Lock()
 	if !listsEdited {
 		next.IPBlacklist = a.cfg.IPBlacklist
@@ -814,7 +860,22 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 		a.proxy.UpdateOptions(proxyOptionsFromConfig(next))
 	}
 	a.mu.Unlock()
-	if listenChanged {
+
+	if patch.Enabled != nil {
+		if *patch.Enabled {
+			if parentCtx != nil && parentCtx.Err() == nil {
+				if err := a.startChannelRuntime(parentCtx, 0); err != nil {
+					return err
+				}
+			}
+			// If it was already running and listen changed, restart proxy.
+			if listenChanged {
+				_ = a.restartChannelProxy()
+			}
+		} else {
+			a.stopChannelRuntime("disabled")
+		}
+	} else if listenChanged {
 		_ = a.restartChannelProxy()
 	}
 	if a.hubClient != nil {
@@ -903,25 +964,51 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	if parsed.SpeedTest.Token == redactedSecretPlaceholder {
 		parsed.SpeedTest.Token = cur.SpeedTest.Token
 	}
+	for k, cc := range parsed.Channels {
+		if cc != nil && cc.SpeedTest.Token == redactedSecretPlaceholder {
+			if oldCC := cur.Channels[k]; oldCC != nil {
+				cc.SpeedTest.Token = oldCC.SpeedTest.Token
+			}
+		}
+	}
+	parsed.EnsureChannels()
 
 	if err := parsed.Validate(); err != nil {
 		return "", fmt.Errorf("配置校验未通过: %w", err)
 	}
-	if a.configPath != "" {
-		if err := config.Save(a.configPath, parsed); err != nil {
+	root := a.rootApp()
+	root.configFileMu.Lock()
+	if root.configPath != "" {
+		if err := config.Save(root.configPath, parsed); err != nil {
+			root.configFileMu.Unlock()
 			return "", fmt.Errorf("写入配置失败: %w", err)
 		}
 	}
-
-	a.mu.Lock()
-	parsed.NodeHub.NodeToken = a.cfg.NodeHub.NodeToken
-	a.cfg = parsed
-	a.replaceScannerLocked(parsed)
-	if a.proxy != nil {
-		a.proxy.UpdateOptions(proxyOptionsFromConfig(parsed))
+	root.mu.Lock()
+	parsed.NodeHub.NodeToken = root.cfg.NodeHub.NodeToken
+	root.cfg = parsed
+	root.replaceScannerLocked(parsed)
+	root.replaceDNSLocked(parsed)
+	if root.proxy != nil {
+		root.proxy.UpdateOptions(proxyOptionsFromConfig(parsed))
 	}
-	a.dns = cloudflare.New(parsed.DNS)
-	a.mu.Unlock()
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
+
+	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		child := root.channel(ch)
+		if child != nil && child != root {
+			view := parsed.ChannelView(ch)
+			child.mu.Lock()
+			child.cfg = view
+			child.replaceScannerLocked(view)
+			child.replaceDNSLocked(view)
+			if child.proxy != nil {
+				child.proxy.UpdateOptions(proxyOptionsFromConfig(view))
+			}
+			child.mu.Unlock()
+		}
+	}
 
 	if a.hubClient != nil {
 		if parsed.PostPoolSpeedTest.MinMBps != oldMinMBps || parsed.SpeedTest.Mode != oldSpeedMode || parsed.SpeedTest.Streams != oldSpeedStreams {
@@ -1050,7 +1137,24 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 		})
 
 	case "get_runtime":
-		snap := target.buildRuntimeSnapshot(ctx, true)
+		var params struct {
+			LogChannel string `json:"log_channel"`
+		}
+		_ = json.Unmarshal(req.Params, &params)
+		logCh := strings.ToLower(strings.TrimSpace(params.LogChannel))
+		snap := target.buildRuntimeSnapshot(ctx, logCh != "system")
+		if logCh == "system" {
+			if a.logHub != nil {
+				lines := a.logHub.Snapshot("system")
+				if len(lines) > 150 {
+					lines = lines[len(lines)-150:]
+				}
+				snap["logs"] = lines
+			} else {
+				snap["logs"] = []string{}
+			}
+			snap["log_channel"] = "system"
+		}
 		snap["channels"] = a.channelsSummarySlice()
 		return replyOK(snap)
 
@@ -1082,7 +1186,10 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 			if err := target.syncDNSNow(ctx); err != nil {
 				return replyErr(err)
 			}
-			return replyOK(map[string]any{"message": fmt.Sprintf("%s 通道 DNS 同步已完成", hubproto.ProviderDisplayName(ch)), "dns": target.state.DNS})
+			target.mu.Lock()
+			dnsSt := target.state.DNS
+			target.mu.Unlock()
+			return replyOK(map[string]any{"message": fmt.Sprintf("%s 通道 DNS 同步已完成", hubproto.ProviderDisplayName(ch)), "dns": dnsSt})
 		case "toggle_pause":
 			paused := target.ToggleScanPause()
 			target.broadcastState()
@@ -1092,10 +1199,13 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 			}
 			return replyOK(map[string]any{"message": msg, "scan_paused": paused})
 		case "toggle_proxy":
-			if target.proxy == nil {
+			target.mu.Lock()
+			px := target.proxy
+			target.mu.Unlock()
+			if px == nil {
 				return replyErr(errors.New("转发服务未初始化"))
 			}
-			en := target.proxy.Toggle()
+			en := px.Toggle()
 			target.broadcastState()
 			msg := "已暂停节点 TCP 转发"
 			if en {
@@ -1128,23 +1238,30 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 }
 
 func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[string]any {
+	ch := a.channelIDName()
+	root := a.rootApp()
+	root.mu.Lock()
+	enabled := root.cfg.ChannelEnabled(ch)
+	root.mu.Unlock()
 	a.mu.Lock()
 	st := a.state
 	targets := append([]TargetState(nil), st.Targets...)
 	recovery := append([]TargetState(nil), st.Recovery...)
 	paused := a.scanPaused
+	hedgeEnabled := a.cfg.Proxy.HedgeEnabled
+	px := a.proxy
 	a.mu.Unlock()
 	proxyEnabled := true
 	snap := map[string]any{
-		"channel":             a.channelIDName(),
-		"enabled":             a.rootApp().cfg.ChannelEnabled(a.channelIDName()),
+		"channel":             ch,
+		"enabled":             enabled,
 		"status":              st.Status,
 		"primary_ip":          st.PrimaryIP,
 		"listen":              st.Listen,
 		"max_latency":         st.MaxLatency,
 		"scan_paused":         paused,
 		"proxy_enabled":       proxyEnabled,
-		"proxy_hedge_enabled": a.cfg.Proxy.HedgeEnabled,
+		"proxy_hedge_enabled": hedgeEnabled,
 		"targets_total":       len(targets),
 		"targets":             targets,
 		"recovery_count":      len(recovery),
@@ -1156,9 +1273,9 @@ func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[st
 		"updated_at":          st.UpdatedAt,
 		"channels":            a.channelsSummarySlice(),
 	}
-	if a.proxy != nil {
-		snap["proxy_enabled"] = a.proxy.Enabled()
-		snap["proxy_stats"] = a.proxy.Stats()
+	if px != nil {
+		snap["proxy_enabled"] = px.Enabled()
+		snap["proxy_stats"] = px.Stats()
 	}
 	if includeLogs {
 		if a.logHub != nil {

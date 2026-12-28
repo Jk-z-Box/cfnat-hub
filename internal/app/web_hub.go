@@ -94,6 +94,7 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 	root.cfg = cfg
 	root.mu.Unlock()
 	root.configFileMu.Unlock()
+	root.syncNodeHubToChannels(cfg.NodeHub)
 
 	passcode := strings.TrimSpace(r.FormValue("passcode"))
 	if !cfg.NodeHub.Enabled {
@@ -193,6 +194,7 @@ func (a *App) regenerateNodeID() (string, bool, error) {
 	root.cfg = cfg
 	root.mu.Unlock()
 	root.configFileMu.Unlock()
+	root.syncNodeHubToChannels(cfg.NodeHub)
 
 	if root.hubClient != nil {
 		root.hubClient.Disconnect()
@@ -235,6 +237,7 @@ func (w *webServer) handleHubIPSources(rw http.ResponseWriter, r *http.Request) 
 	root.cfg = cfg
 	root.mu.Unlock()
 	root.configFileMu.Unlock()
+	root.syncNodeHubToChannels(cfg.NodeHub)
 
 	if w.app.hubClient != nil {
 		w.app.hubClient.PruneUnselectedCaches(hubclient.AllSelectedProfiles(cfg))
@@ -290,6 +293,7 @@ func (w *webServer) handleHubDisconnect(rw http.ResponseWriter, r *http.Request)
 	root.cfg = cfg
 	root.mu.Unlock()
 	root.configFileMu.Unlock()
+	root.syncNodeHubToChannels(cfg.NodeHub)
 	w.app.hubClient.Disconnect()
 	w.app.broadcastState()
 	if clearToken {

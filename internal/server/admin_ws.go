@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,7 @@ type adminWSRequest struct {
 	Action     string         `json:"action"` // "get_config" | "set_config" | "get_config_file" | "set_config_file" | "get_runtime" | "action" | "test_speed_url"
 	NodeID     string         `json:"node_id"`
 	Channel    string         `json:"channel,omitempty"`
+	LogChannel string         `json:"log_channel,omitempty"`
 	Patch      map[string]any `json:"patch,omitempty"`
 	ConfigJSON string         `json:"config_json,omitempty"`
 	Op         string         `json:"op,omitempty"`
@@ -94,6 +96,11 @@ type adminWSHub struct {
 	mu      sync.Mutex
 	clients map[*adminWSClient]struct{}
 
+	// Cache latest runtime snapshot & recent log ring per (nodeID, channel) for immediate replay to 2nd+ watchers.
+	lastRuntime  map[string]map[string]json.RawMessage
+	lastChannels map[string]map[string]json.RawMessage
+	lastLogs     map[string]map[string][]string
+
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
@@ -104,9 +111,12 @@ type adminWSHub struct {
 
 func newAdminWSHub(srv *Server) *adminWSHub {
 	h := &adminWSHub{
-		srv:     srv,
-		clients: make(map[*adminWSClient]struct{}),
-		stopCh:  make(chan struct{}),
+		srv:          srv,
+		clients:      make(map[*adminWSClient]struct{}),
+		lastRuntime:  make(map[string]map[string]json.RawMessage),
+		lastChannels: make(map[string]map[string]json.RawMessage),
+		lastLogs:     make(map[string]map[string][]string),
+		stopCh:       make(chan struct{}),
 	}
 	go h.watchLeaseRenewLoop()
 	return h
@@ -184,10 +194,12 @@ func (h *adminWSHub) syncNodeWatch(nodeID string) {
 	for ch := range rtSet {
 		rtChs = append(rtChs, ch)
 	}
+	sort.Strings(rtChs)
 	logChs := make([]string, 0, len(logSet))
 	for ch := range logSet {
 		logChs = append(logChs, ch)
 	}
+	sort.Strings(logChs)
 	primary := ""
 	if len(rtChs) > 0 {
 		primary = rtChs[0]
@@ -286,6 +298,19 @@ func (h *adminWSHub) PushNodeRuntime(nodeID, channel string, raw json.RawMessage
 	var targets []*adminWSClient
 	var summaryTargets []*adminWSClient
 	h.mu.Lock()
+	if h.lastRuntime == nil {
+		h.lastRuntime = make(map[string]map[string]json.RawMessage)
+	}
+	if h.lastChannels == nil {
+		h.lastChannels = make(map[string]map[string]json.RawMessage)
+	}
+	if h.lastRuntime[nodeID] == nil {
+		h.lastRuntime[nodeID] = make(map[string]json.RawMessage)
+	}
+	h.lastRuntime[nodeID][ch] = append(json.RawMessage(nil), raw...)
+	if len(channels) > 0 {
+		h.lastChannels[nodeID] = channels
+	}
 	for c := range h.clients {
 		if c.watchNodeID == nodeID && c.watchRuntime {
 			if c.watchChannel == "" || hubproto.NormalizeProvider(c.watchChannel) == ch {
@@ -325,6 +350,27 @@ func (h *adminWSHub) PushNodeLogs(nodeID string, payload hubproto.NodeLogPushPay
 	}
 	var targets []*adminWSClient
 	h.mu.Lock()
+	if ch != "" {
+		if h.lastLogs == nil {
+			h.lastLogs = make(map[string]map[string][]string)
+		}
+		if h.lastLogs[nodeID] == nil {
+			h.lastLogs[nodeID] = make(map[string][]string)
+		}
+		if payload.Reset {
+			cp := append([]string(nil), payload.Lines...)
+			if len(cp) > 300 {
+				cp = cp[len(cp)-300:]
+			}
+			h.lastLogs[nodeID][ch] = cp
+		} else {
+			cur := append(h.lastLogs[nodeID][ch], payload.Lines...)
+			if len(cur) > 300 {
+				cur = cur[len(cur)-300:]
+			}
+			h.lastLogs[nodeID][ch] = cur
+		}
+	}
 	for c := range h.clients {
 		if c.watchNodeID == nodeID && c.watchLogs {
 			if ch == "" || hubproto.NormalizeLogChannel(c.watchChannel) == ch {
@@ -716,6 +762,10 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		switch req.Type {
+		case "ping":
+			if data, err := json.Marshal(map[string]any{"type": "pong"}); err == nil {
+				client.enqueue(data)
+			}
 		case "rpc_request":
 			if strings.TrimSpace(req.RequestID) != "" {
 				go s.handleAdminWSRPC(client, req)
@@ -733,6 +783,9 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				watchCh = hubproto.NormalizeProvider(req.Channel)
 			}
+			var replayRT json.RawMessage
+			var replayChs map[string]json.RawMessage
+			var replayLogs []string
 			s.adminWS.mu.Lock()
 			oldNodeID := client.watchNodeID
 			if newNodeID != "" && (req.Runtime || req.Logs) {
@@ -740,6 +793,19 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 				client.watchChannel = watchCh
 				client.watchRuntime = req.Runtime
 				client.watchLogs = req.Logs
+				if req.Runtime {
+					rtCh := hubproto.NormalizeProvider(watchCh)
+					if m := s.adminWS.lastRuntime[newNodeID]; m != nil && len(m[rtCh]) > 0 {
+						replayRT = append(json.RawMessage(nil), m[rtCh]...)
+					}
+					replayChs = s.adminWS.lastChannels[newNodeID]
+				}
+				if req.Logs {
+					logCh := hubproto.NormalizeLogChannel(watchCh)
+					if m := s.adminWS.lastLogs[newNodeID]; m != nil && len(m[logCh]) > 0 {
+						replayLogs = append([]string(nil), m[logCh]...)
+					}
+				}
 			} else {
 				client.watchNodeID = ""
 				client.watchChannel = ""
@@ -747,11 +813,40 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 				client.watchLogs = false
 			}
 			s.adminWS.mu.Unlock()
-			if oldNodeID != "" && oldNodeID != newNodeID {
+			if oldNodeID != "" && (oldNodeID != newNodeID || (!req.Runtime && !req.Logs)) {
 				s.adminWS.syncNodeWatch(oldNodeID)
 			}
 			if newNodeID != "" && (req.Runtime || req.Logs) {
 				s.adminWS.sendWatchStatus(client, newNodeID)
+				if len(replayRT) > 0 {
+					if raw, err := json.Marshal(map[string]any{
+						"type":     "node_runtime",
+						"node_id":  newNodeID,
+						"channel":  hubproto.NormalizeProvider(watchCh),
+						"data":     replayRT,
+						"channels": replayChs,
+					}); err == nil {
+						client.enqueue(raw)
+					}
+				} else if len(replayChs) > 0 {
+					if raw, err := json.Marshal(map[string]any{
+						"type":     "node_channels",
+						"node_id":  newNodeID,
+						"channels": replayChs,
+					}); err == nil {
+						client.enqueue(raw)
+					}
+				}
+				if len(replayLogs) > 0 {
+					if raw, err := json.Marshal(map[string]any{
+						"type":    "node_logs",
+						"node_id": newNodeID,
+						"channel": hubproto.NormalizeLogChannel(watchCh),
+						"data":    hubproto.NodeLogPushPayload{Channel: hubproto.NormalizeLogChannel(watchCh), Lines: replayLogs, Reset: true},
+					}); err == nil {
+						client.enqueue(raw)
+					}
+				}
 				s.adminWS.syncNodeWatch(newNodeID)
 			}
 		case "unwatch_node":
@@ -826,7 +921,7 @@ func (s *Server) handleAdminWSRPC(c *adminWSClient, req adminWSRequest) {
 		}
 		s.sendAdminWSRPCResponse(c, reqID, true, data, "")
 	case "get_runtime":
-		data, _, err := s.execNodeRemoteGetRuntimeChannel(ctx, req.NodeID, req.Channel)
+		data, _, err := s.execNodeRemoteGetRuntimeChannelLog(ctx, req.NodeID, req.Channel, req.LogChannel)
 		if err != nil {
 			s.sendAdminWSRPCResponse(c, reqID, false, nil, err.Error())
 			return

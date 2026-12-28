@@ -50,7 +50,7 @@ type ChannelConfig struct {
 	MaxLatency                 Duration                 `json:"max_latency"`
 	DialTimeout                Duration                 `json:"dial_timeout"`
 	Colos                      []string                 `json:"colos"`
-	ExcludeColos               []string                 `json:"exclude_colos,omitempty"`
+	ExcludeColos               []string                 `json:"exclude_colos"`
 	ScanIntervalEnabled        bool                     `json:"scan_interval_enabled"`
 	ScanInterval               Duration                 `json:"scan_interval"`
 	LatencyMonitorInterval     Duration                 `json:"latency_monitor_interval"`

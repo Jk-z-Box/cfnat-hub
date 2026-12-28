@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/gorilla/websocket"
 )
 
 var (
@@ -408,19 +409,103 @@ func (s *Scanner) TestSpeedURL(ctx context.Context, rawURL string, sampleIP neti
 	}
 	targetAddr := net.JoinHostPort(sampleIP.String(), port)
 
-	httpURL := *u
-	if httpURL.Scheme == "ws" {
-		httpURL.Scheme = "http"
-	} else if httpURL.Scheme == "wss" {
-		httpURL.Scheme = "https"
-	}
-
 	timeout := s.cfg.DialTimeout.Value()
 	if timeout < 4*time.Second {
 		timeout = 4 * time.Second
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, timeout+4*time.Second)
 	defer cancel()
+
+	// Test WebSocket speedtest endpoints via an actual WS upgrade instead of plain HTTP GET (avoids HTTP 426).
+	if strings.EqualFold(u.Scheme, "ws") || strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(strings.TrimSpace(s.cfg.SpeedTest.Mode), "ws") {
+		wsURL := *u
+		switch strings.ToLower(wsURL.Scheme) {
+		case "https":
+			wsURL.Scheme = "wss"
+		case "http":
+			wsURL.Scheme = "ws"
+		}
+		dialer := websocket.Dialer{
+			HandshakeTimeout:  timeout,
+			EnableCompression: false,
+			TLSClientConfig:   &tls.Config{ServerName: wsURL.Hostname(), InsecureSkipVerify: s.cfg.InsecureSkipVerify}, // #nosec G402: opt-in
+			NetDialContext: func(dctx context.Context, network, address string) (net.Conn, error) {
+				d := net.Dialer{Timeout: timeout}
+				return d.DialContext(dctx, network, targetAddr)
+			},
+		}
+		hdr := http.Header{}
+		hdr.Set("User-Agent", browserSpeedUserAgent)
+		hdr.Set("X-Speed-Flow", "credit")
+		if tok := strings.TrimSpace(s.cfg.SpeedTest.Token); tok != "" {
+			hdr.Set("X-Speed-Token", tok)
+		}
+		started := time.Now()
+		conn, resp, err := dialer.DialContext(checkCtx, wsURL.String(), hdr)
+		if resp != nil {
+			res.StatusCode = resp.StatusCode
+			res.Pop = extractPopFromResponse(provider, resp.Header, "")
+			if xcache := resp.Header.Get("X-Cache"); xcache != "" {
+				res.CacheHeader = xcache
+			} else if c := resp.Header.Get("Cache"); c != "" {
+				res.CacheHeader = c
+			} else if cf := resp.Header.Get("CF-Cache-Status"); cf != "" {
+				res.CacheHeader = cf
+			}
+			switch provider {
+			case hubproto.ProviderCloudFront, hubproto.ProviderGcore:
+				res.ProviderMatched = verifyCDNIdentity(provider, resp.Header) == nil
+			default:
+				res.ProviderMatched = resp.Header.Get("CF-Ray") != "" || strings.Contains(strings.ToLower(resp.Header.Get("Server")), "cloudflare")
+			}
+		}
+		if err != nil {
+			res.ElapsedMS = time.Since(started).Milliseconds()
+			if resp != nil {
+				res.Error = fmt.Sprintf("WS 握手失败（HTTP %d）: %v", resp.StatusCode, err)
+			} else {
+				res.Error = fmt.Sprintf("WS 握手失败: %v", err)
+			}
+			return res
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		readStart := time.Now()
+		const sampleTarget = int64(64 * 1024)
+		var total int64
+		for total < sampleTarget {
+			_, msg, rErr := conn.ReadMessage()
+			if len(msg) > 0 {
+				total += int64(len(msg))
+			}
+			if rErr != nil {
+				if total == 0 && !websocket.IsCloseError(rErr, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+					res.Error = fmt.Sprintf("WS 读取数据失败: %v", rErr)
+				}
+				break
+			}
+		}
+		readDur := time.Since(readStart).Seconds()
+		res.SampleBytes = total
+		res.ElapsedMS = time.Since(started).Milliseconds()
+		if readDur > 0 && total > 0 {
+			res.SampleMBps = math.Round((float64(total)/1000/1000/readDur)*100) / 100
+		}
+		res.OK = total > 0 && res.ProviderMatched
+		if !res.ProviderMatched && res.Error == "" {
+			res.Error = fmt.Sprintf("WS 握手成功但响应头不匹配 %s CDN 特征", hubproto.ProviderDisplayName(provider))
+		} else if total == 0 && res.Error == "" {
+			res.Error = "WS 未收到测速数据"
+		}
+		return res
+	}
+
+	httpURL := *u
+	if httpURL.Scheme == "ws" {
+		httpURL.Scheme = "http"
+	} else if httpURL.Scheme == "wss" {
+		httpURL.Scheme = "https"
+	}
 
 	dialer := &net.Dialer{Timeout: timeout}
 	transport := &http.Transport{

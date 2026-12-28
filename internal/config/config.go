@@ -1381,6 +1381,16 @@ func (c *Config) normalizeExclusiveLists() {
 	higher := append([]string(nil), c.IPBlacklist...)
 	higher = append(higher, c.PostPoolSpeedTest.ForceTestList...)
 	c.PostPoolSpeedTest.ExemptList = filterCoveredEntries(normalizeList(c.PostPoolSpeedTest.ExemptList), higher)
+	for _, cc := range c.Channels {
+		if cc == nil {
+			continue
+		}
+		cc.IPBlacklist = normalizeList(cc.IPBlacklist)
+		cc.PostPoolSpeedTest.ForceTestList = filterCoveredEntries(normalizeList(cc.PostPoolSpeedTest.ForceTestList), cc.IPBlacklist)
+		chHigher := append([]string(nil), cc.IPBlacklist...)
+		chHigher = append(chHigher, cc.PostPoolSpeedTest.ForceTestList...)
+		cc.PostPoolSpeedTest.ExemptList = filterCoveredEntries(normalizeList(cc.PostPoolSpeedTest.ExemptList), chHigher)
+	}
 }
 
 func (c *Config) normalizeExclusiveListsForWinner(key string) {

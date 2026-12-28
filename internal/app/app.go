@@ -157,6 +157,7 @@ type App struct {
 	hubClient              *hubclient.Client
 	liveWatch              *nodeLiveWatch
 	otaMgr                 *nodeota.Manager
+	processCtx             context.Context
 	runCtx                 context.Context
 	version                string
 	configPath             string
@@ -269,6 +270,9 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		OnWatchControl: func(ctrl hubproto.NodeWatchControlPayload) {
 			app.handleHubWatchControl(ctrl)
 		},
+		OnProfilesCatalog: func() {
+			app.broadcastState()
+		},
 		OnIPSources: func(updatedProfiles []string) {
 			app.logger.Info("已从管理端更新共享 IP 源缓存", "profiles", updatedProfiles)
 			app.broadcastState()
@@ -308,6 +312,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 
 func (a *App) Run(ctx context.Context) error {
 	a.mu.Lock()
+	a.processCtx = ctx
 	a.runCtx = ctx
 	a.mu.Unlock()
 	a.ensureNodeIdentity()
@@ -400,31 +405,27 @@ func (a *App) Run(ctx context.Context) error {
 }
 
 func (a *App) maintain(ctx context.Context) {
+	a.mu.Lock()
+	scanIntervalEnabled := a.cfg.ScanIntervalEnabled
+	scanInterval := a.cfg.ScanInterval.Value()
+	monitorInterval := a.cfg.LatencyMonitorInterval.Value()
+	healthInterval := a.cfg.HealthInterval.Value()
+	a.mu.Unlock()
 	var scanC <-chan time.Time
-	if a.cfg.ScanIntervalEnabled {
-		scanTicker := time.NewTicker(a.cfg.ScanInterval.Value())
+	if scanIntervalEnabled {
+		scanTicker := time.NewTicker(scanInterval)
 		defer scanTicker.Stop()
 		scanC = scanTicker.C
 	}
-	monitorInterval := a.cfg.LatencyMonitorInterval.Value()
 	if monitorInterval < time.Second {
 		monitorInterval = time.Second
 	}
 	monitorTimer := time.NewTimer(monitorInterval)
-	retryTicker := time.NewTicker(a.cfg.HealthInterval.Value())
+	retryTicker := time.NewTicker(healthInterval)
 	blacklistSpeedTicker := time.NewTicker(time.Minute)
-	var updateC <-chan time.Time
-	var updateTicker *time.Ticker
-	if !a.isSecondary && a.cfg.Update.CheckEnabled {
-		updateTicker = time.NewTicker(a.cfg.Update.CheckInterval.Value())
-		updateC = updateTicker.C
-	}
 	defer monitorTimer.Stop()
 	defer retryTicker.Stop()
 	defer blacklistSpeedTicker.Stop()
-	if updateTicker != nil {
-		defer updateTicker.Stop()
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -438,8 +439,6 @@ func (a *App) maintain(ctx context.Context) {
 					a.logger.Error("定时扫描失败，继续使用原池", "error", err)
 				}
 			}
-		case <-updateC:
-			a.checkUpdate(ctx)
 		case <-blacklistSpeedTicker.C:
 			a.maybeRunBlacklistSpeedTest(ctx)
 		case <-retryTicker.C:
@@ -1531,7 +1530,7 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr, restoredSpeeds map[s
 	if cfg, err := a.loadChannelConfig(); err == nil {
 		a.mu.Lock()
 		a.cfg = cfg
-		a.scanner = scanner.New(cfg, a.logger)
+		a.replaceScannerLocked(cfg)
 		a.mu.Unlock()
 	}
 	a.logger.Info("黑名单 IP 测速达标，已解除黑名单并加入入池不免测速名单", "restored", removed)
@@ -2510,16 +2509,18 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 	for ip, okCount := range a.recoveryOK {
 		recoveryOK[ip] = okCount
 	}
+	cfg := a.cfg
+	sc := a.scanner
 	a.mu.Unlock()
-	if len(recovery) == 0 {
+	if len(recovery) == 0 || sc == nil {
 		return healthStatus{allHealthy: true}
 	}
 	now := time.Now().UTC()
-	checkCtx, cancel := context.WithTimeout(ctx, a.cfg.DialTimeout.Value()*time.Duration(len(recovery)+1))
+	checkCtx, cancel := context.WithTimeout(ctx, cfg.DialTimeout.Value()*time.Duration(len(recovery)+1))
 	defer cancel()
 	candidates := make([]scanner.Result, 0, len(recovery))
 	for _, result := range recovery {
-		if at, ok := recoveryAt[result.IP]; ok && now.Sub(at) < a.cfg.RecoveryCooldown.Value() {
+		if at, ok := recoveryAt[result.IP]; ok && now.Sub(at) < cfg.RecoveryCooldown.Value() {
 			continue
 		}
 		candidates = append(candidates, result)
@@ -2533,14 +2534,14 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 		}
 		jobs := make(chan scanner.Result)
 		probeResults := make(chan recoveryProbeItem, len(candidates))
-		workers := configuredConcurrency(a.cfg.RecoveryConcurrencyEnabled, a.cfg.RecoveryConcurrency, len(candidates))
+		workers := configuredConcurrency(cfg.RecoveryConcurrencyEnabled, cfg.RecoveryConcurrency, len(candidates))
 		var wg sync.WaitGroup
 		for i := 0; i < workers; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for result := range jobs {
-					checked, err := a.scanner.ProbeWithMode(checkCtx, result.IP, a.cfg.RecoveryProbeMode)
+					checked, err := sc.ProbeWithMode(checkCtx, result.IP, cfg.RecoveryProbeMode)
 					probeResults <- recoveryProbeItem{base: result, checked: checked, err: err}
 				}
 			}()
@@ -2768,11 +2769,14 @@ func (a *App) primaryIP(pool []scanner.Result) string {
 }
 
 func (a *App) syncDNS(ctx context.Context) {
-	if !a.cfg.DNS.Enabled {
+	a.mu.Lock()
+	dnsCfg := a.cfg.DNS
+	dnsClient := a.dns
+	pool := append([]scanner.Result(nil), a.pool...)
+	if !dnsCfg.Enabled || dnsClient == nil {
+		a.mu.Unlock()
 		return
 	}
-	a.mu.Lock()
-	pool := append([]scanner.Result(nil), a.pool...)
 	a.state.DNS.Synced = false
 	a.state.DNS.LastError = "同步中"
 	a.mu.Unlock()
@@ -2782,7 +2786,7 @@ func (a *App) syncDNS(ctx context.Context) {
 	for _, result := range pool {
 		ips = append(ips, result.IP)
 	}
-	err := a.dns.Sync(ctx, ips)
+	err := dnsClient.Sync(ctx, ips)
 	a.mu.Lock()
 	if err != nil {
 		a.state.DNS.Synced = false
@@ -2793,7 +2797,7 @@ func (a *App) syncDNS(ctx context.Context) {
 		a.state.DNS.LastError = ""
 		a.state.DNS.LastSyncedAt = &syncedAt
 		a.state.DNS.SyncedIPs = nil
-		for i := 0; i < min(a.cfg.DNS.SyncCount, len(ips)); i++ {
+		for i := 0; i < min(dnsCfg.SyncCount, len(ips)); i++ {
 			a.state.DNS.SyncedIPs = append(a.state.DNS.SyncedIPs, ips[i].String())
 		}
 	}
@@ -2802,7 +2806,7 @@ func (a *App) syncDNS(ctx context.Context) {
 	if err != nil {
 		a.logger.Error("Cloudflare DNS 同步失败，转发服务继续运行", "error", err)
 	} else {
-		a.logger.Info("Cloudflare DNS 同步完成", "record", a.cfg.DNS.RecordName, "count", min(a.cfg.DNS.SyncCount, len(ips)))
+		a.logger.Info("Cloudflare DNS 同步完成", "record", dnsCfg.RecordName, "count", min(dnsCfg.SyncCount, len(ips)))
 	}
 }
 
@@ -2814,10 +2818,12 @@ func (a *App) setStatus(status string) {
 }
 
 func (a *App) saveState() {
-	if a.cfg.StateFile == "" {
+	a.mu.Lock()
+	stateFile := a.cfg.StateFile
+	if stateFile == "" {
+		a.mu.Unlock()
 		return
 	}
-	a.mu.Lock()
 	a.state.UpdatedAt = time.Now().UTC()
 	if a.proxy != nil {
 		st := a.proxy.Stats()
@@ -2829,7 +2835,7 @@ func (a *App) saveState() {
 		a.logger.Warn("状态序列化失败", "error", err)
 		return
 	}
-	if err := writeState(a.cfg.StateFile, data); err != nil {
+	if err := writeState(stateFile, data); err != nil {
 		a.logger.Warn("状态文件保存失败", "error", err)
 	}
 	a.broadcastState()
@@ -2852,7 +2858,9 @@ func (a *App) waitStateChange(ctx context.Context, last uint64) uint64 {
 	go func() {
 		select {
 		case <-ctx.Done():
+			a.eventMu.Lock()
 			a.eventCond.Broadcast()
+			a.eventMu.Unlock()
 		case <-done:
 		}
 	}()

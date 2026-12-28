@@ -65,11 +65,18 @@ func newFakeNode(t *testing.T, nodeID, name string, reg region.Region, host stri
 			return nil
 		},
 		GetLocalLists: func(channel string) ([]string, []string, []string) {
+			if hubproto.NormalizeProvider(channel) != hubproto.ProviderCloudflare {
+				return nil, nil, nil
+			}
 			fn.mu.Lock()
 			defer fn.mu.Unlock()
 			return append([]string(nil), fn.bl...), append([]string(nil), fn.ft...), append([]string(nil), fn.ex...)
 		},
 		ApplySyncLists: func(p hubproto.RegionListsSyncPayload) error {
+			if hubproto.NormalizeProvider(p.Channel) != hubproto.ProviderCloudflare {
+				fn.client.RecordAppliedSync(p)
+				return nil
+			}
 			fn.mu.Lock()
 			delSet := make(map[string]bool, len(p.Deleted))
 			for _, d := range p.Deleted {

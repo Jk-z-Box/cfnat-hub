@@ -80,9 +80,11 @@ type NodeRecord struct {
 	UpdateRetryMax       int           `json:"update_retry_max,omitempty"`
 	UpdateRetryState     string        `json:"update_retry_state,omitempty"`
 	Capabilities         []string      `json:"capabilities,omitempty"`
-	AllowRegionConfig    *bool         `json:"allow_region_config,omitempty"`
-	RegionPolicyVersion  int64         `json:"region_policy_version,omitempty"`
-	RegionPolicyError    string        `json:"region_policy_error,omitempty"`
+	AllowRegionConfig    *bool             `json:"allow_region_config,omitempty"`
+	RegionPolicyVersion  int64             `json:"region_policy_version,omitempty"`
+	RegionPolicyError    string            `json:"region_policy_error,omitempty"`
+	RegionPolicyVersions map[string]int64  `json:"region_policy_versions,omitempty"`
+	RegionPolicyErrors   map[string]string `json:"region_policy_errors,omitempty"`
 	Enabled              bool          `json:"enabled"`
 	AllowUpload          bool          `json:"allow_upload"`
 	AllowDownload        bool          `json:"allow_download"`
@@ -141,13 +143,14 @@ type rateLimitEntry struct {
 }
 
 type hubStore struct {
-	mu          sync.Mutex
-	dataDir     string
-	auth        HubAuthConfig
-	nodes       map[string]*NodeRecord
-	regions     map[string]*RegionGroup
-	rateLimiter map[string]*rateLimitEntry
-	nowFn       func() time.Time
+	mu              sync.Mutex
+	dataDir         string
+	auth            HubAuthConfig
+	nodes           map[string]*NodeRecord
+	regions         map[string]*RegionGroup
+	rateLimiter     map[string]*rateLimitEntry
+	lastNodesSaveAt time.Time
+	nowFn           func() time.Time
 }
 
 func newHubStore(dataDir string) *hubStore {
@@ -287,7 +290,10 @@ func (h *hubStore) pruneRecentDeletesLocked(g *RegionGroup) {
 }
 
 func (h *hubStore) saveAuthLocked() error    { return writeJSONAtomic(h.authPath(), h.auth) }
-func (h *hubStore) saveNodesLocked() error   { return writeJSONAtomic(h.nodesPath(), h.nodes) }
+func (h *hubStore) saveNodesLocked() error {
+	h.lastNodesSaveAt = h.now()
+	return writeJSONAtomic(h.nodesPath(), h.nodes)
+}
 func (h *hubStore) saveRegionsLocked() error { return writeJSONAtomic(h.regionsPath(), h.regions) }
 
 func generateRandomCode(alphabet string, length int) string {
@@ -670,25 +676,29 @@ func (h *hubStore) deleteNode(nodeID string) error {
 }
 
 func (h *hubStore) removeNodeVotesLocked(regionKey, nodeID string) {
-	g := h.regions[regionKey]
-	if g == nil || len(g.BlacklistVotes) == 0 {
-		return
-	}
+	baseKey, _ := hubproto.SplitRegionProviderKey(regionKey)
 	changed := false
-	for ip, voters := range g.BlacklistVotes {
-		filtered := voters[:0]
-		for _, v := range voters {
-			if v != nodeID {
-				filtered = append(filtered, v)
+	for _, ch := range hubproto.AllProviders {
+		rk := hubproto.RegionProviderKey(baseKey, ch)
+		g := h.regions[rk]
+		if g == nil || len(g.BlacklistVotes) == 0 {
+			continue
+		}
+		for ip, voters := range g.BlacklistVotes {
+			filtered := voters[:0]
+			for _, v := range voters {
+				if v != nodeID {
+					filtered = append(filtered, v)
+				}
 			}
-		}
-		if len(filtered) != len(voters) {
-			changed = true
-		}
-		if len(filtered) == 0 {
-			delete(g.BlacklistVotes, ip)
-		} else {
-			g.BlacklistVotes[ip] = filtered
+			if len(filtered) != len(voters) {
+				changed = true
+			}
+			if len(filtered) == 0 {
+				delete(g.BlacklistVotes, ip)
+			} else {
+				g.BlacklistVotes[ip] = filtered
+			}
 		}
 	}
 	if changed {
@@ -721,17 +731,24 @@ func (h *hubStore) touchNodeLastSeen(nodeID, remoteIP, connMode, version string)
 	if !ok {
 		return
 	}
-	n.LastSeenAt = h.now()
-	if remoteIP != "" {
+	now := h.now()
+	metaChanged := false
+	n.LastSeenAt = now
+	if remoteIP != "" && n.RemoteIP != remoteIP {
 		n.RemoteIP = remoteIP
+		metaChanged = true
 	}
-	if connMode != "" {
+	if connMode != "" && n.ConnMode != connMode {
 		n.ConnMode = connMode
+		metaChanged = true
 	}
-	if version != "" {
+	if version != "" && n.Version != version {
 		n.Version = version
+		metaChanged = true
 	}
-	_ = h.saveNodesLocked()
+	if metaChanged || h.lastNodesSaveAt.IsZero() || now.Sub(h.lastNodesSaveAt) >= 30*time.Second {
+		_ = h.saveNodesLocked()
+	}
 }
 
 func normalizeIPOrCIDR(raw string) string {
@@ -800,9 +817,10 @@ func (h *hubStore) enforceCIDRExclusivityLocked(g *RegionGroup, policy string) b
 }
 
 func (h *hubStore) maxRegionMinMBpsLocked(regionKey string) float64 {
+	baseKey, _ := hubproto.SplitRegionProviderKey(regionKey)
 	maxVal := 0.0
 	for _, n := range h.nodes {
-		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == regionKey && n.MinMBps > maxVal {
+		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == baseKey && n.MinMBps > maxVal {
 			maxVal = n.MinMBps
 		}
 	}
@@ -1123,6 +1141,7 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 				UpdatedAt:  now,
 				LastSource: nodeID,
 			}
+			delete(g.BlacklistVotes, ip)
 			delete(g.RecentDeletes, ip)
 			addedEX++
 			changed = true
@@ -1166,7 +1185,8 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 
 // manualAddIPs adds/moves IPs from admin panel (unlocked by default so future lifecycle updates work).
 func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (int, error) {
-	reg := region.ParseKey(regionKey)
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
+	reg := region.ParseKey(baseKey)
 	if !reg.IsSet() {
 		return 0, errors.New("无效的地区分组。")
 	}
@@ -1175,7 +1195,7 @@ func (h *hubStore) manualAddIPs(regionKey, listType string, rawIPs []string) (in
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	key := reg.Key()
+	key := hubproto.RegionProviderKey(reg.Key(), ch)
 	g := h.regions[key]
 	if g == nil {
 		g = &RegionGroup{Region: reg}
@@ -1362,8 +1382,8 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	}
 	if p.ProbeMode != nil {
 		m := strings.ToLower(strings.TrimSpace(*p.ProbeMode))
-		if m != "tcp" && m != "http" {
-			return errors.New("探测模式仅支持 tcp 或 http。")
+		if m != "tcp" && m != "http" && m != "icmp" {
+			return errors.New("探测模式仅支持 tcp、http 或 icmp。")
 		}
 		p.ProbeMode = &m
 	}
@@ -1394,11 +1414,11 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	if p.PostPoolMinMBps != nil && (*p.PostPoolMinMBps < 0 || *p.PostPoolMinMBps > 10000) {
 		return errors.New("入池后测速门槛必须在 0–10000 MB/s 之间。")
 	}
-	if p.BlacklistFailThreshold != nil && (*p.BlacklistFailThreshold < 1 || *p.BlacklistFailThreshold > 20) {
-		return errors.New("防误杀连续次数必须在 1–20 之间。")
+	if p.BlacklistFailThreshold != nil && (*p.BlacklistFailThreshold < 1 || *p.BlacklistFailThreshold > 5) {
+		return errors.New("防误杀连续次数必须在 1–5 之间。")
 	}
-	if p.BlacklistFailWindowHours != nil && (*p.BlacklistFailWindowHours < 1 || *p.BlacklistFailWindowHours > 720) {
-		return errors.New("防误杀统计窗口必须在 1–720 小时之间。")
+	if p.BlacklistFailWindowHours != nil && (*p.BlacklistFailWindowHours < 0 || *p.BlacklistFailWindowHours > 720) {
+		return errors.New("防误杀统计窗口必须在 0–720 小时之间。")
 	}
 	if p.ExemptMaxLatencyMS != nil && (*p.ExemptMaxLatencyMS < 20 || *p.ExemptMaxLatencyMS > 10000) {
 		return errors.New("免测延迟门槛必须在 20–10000 ms 之间。")

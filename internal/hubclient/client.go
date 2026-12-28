@@ -103,6 +103,7 @@ type Callbacks struct {
 	HandleNodeRPC     func(ctx context.Context, req hubproto.NodeRPCRequestPayload) hubproto.NodeRPCResponsePayload
 	OnWatchControl    func(ctrl hubproto.NodeWatchControlPayload)
 	OnIPSources       func(updatedProfiles []string)
+	OnProfilesCatalog func()
 	OnNodeUpdate      func(ctx context.Context, req hubproto.NodeUpdatePayload)
 	GetRuntimeInfo    func() nodeota.RuntimeInfo
 }
@@ -281,13 +282,15 @@ func (c *Client) Stop() {
 		close(c.stopAll)
 	}
 	sc := c.stopConn
+	c.stopConn = nil
+	conn := c.conn
+	c.conn = nil
 	c.mu.Unlock()
 	if sc != nil {
-		select {
-		case <-sc:
-		default:
-			close(sc)
-		}
+		close(sc)
+	}
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -770,16 +773,24 @@ func (c *Client) SyncNow() {
 	}
 	c.NotifyProfileUpdate()
 	if cfg.Region.IsSet() && syncListsEnabled(cfg) && c.cb.GetLocalLists != nil {
-		st := c.GetSyncState()
-		// Prevent leaking old region lists if user just changed region.
-		if st.LastRegionKey == "" || st.LastRegionKey == cfg.Region.Key() {
-			localBL, localFT, localEX := c.localOnlyLists()
-			c.ReportPayload(hubproto.ListsReportPayload{
-				AddBlacklist: localBL,
-				AddForceTest: localFT,
-				AddExempt:    localEX,
-				Snapshot:     true,
-			})
+		for _, ch := range hubproto.AllProviders {
+			st := c.GetChannelSyncState(ch)
+			// Prevent leaking old region lists if user just changed region.
+			if st.LastRegionKey == "" || st.LastRegionKey == cfg.Region.Key() {
+				localBL, localFT, localEX := c.localOnlyLists(ch)
+				if ch == hubproto.ProviderCloudflare || len(localBL) > 0 || len(localFT) > 0 || len(localEX) > 0 {
+					c.ReportPayload(hubproto.ListsReportPayload{
+						Channel:              ch,
+						AddBlacklist:         localBL,
+						AddForceTest:         localFT,
+						AddExempt:            localEX,
+						Snapshot:             true,
+						LastBlacklistResetAt: st.BlacklistResetAt,
+						LastForceTestResetAt: st.ForceTestResetAt,
+						LastExemptResetAt:    st.ExemptResetAt,
+					})
+				}
+			}
 		}
 	}
 	if allProfiles := AllSelectedProfiles(c.cb.GetConfig()); len(allProfiles) > 0 {
@@ -787,12 +798,13 @@ func (c *Client) SyncNow() {
 	}
 }
 
-func (c *Client) localOnlyLists() (outBL, outFT, outEX []string) {
+func (c *Client) localOnlyLists(ch string) (outBL, outFT, outEX []string) {
 	if c.cb.GetLocalLists == nil {
 		return nil, nil, nil
 	}
-	curBL, curFT, curEX := c.cb.GetLocalLists(hubproto.ProviderCloudflare)
-	st := c.GetSyncState()
+	p := hubproto.NormalizeProvider(ch)
+	curBL, curFT, curEX := c.cb.GetLocalLists(p)
+	st := c.GetChannelSyncState(p)
 	oldBL := toSet(st.RemoteBlacklist)
 	oldFT := toSet(st.RemoteForceTest)
 	oldEX := toSet(st.RemoteExempt)
@@ -871,9 +883,11 @@ func (c *Client) runLoop(ctx context.Context) {
 		pairErr, fatalAuth, connectedOK := c.runOnce(ctx, cfg, isPair, passcode, pairRes)
 		if isPair {
 			c.mu.Lock()
-			c.pairMode = false
-			c.pairCode = ""
-			c.pairResult = nil
+			if c.pairResult == pairRes {
+				c.pairMode = false
+				c.pairCode = ""
+				c.pairResult = nil
+			}
 			c.mu.Unlock()
 			if pairRes != nil {
 				select {
@@ -1139,7 +1153,15 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		if c.cb.OnWatchControl != nil {
 			c.cb.OnWatchControl(hubproto.NodeWatchControlPayload{})
 		}
-		close(stopConn)
+		c.mu.Lock()
+		shouldClose := c.stopConn == stopConn
+		if shouldClose {
+			c.stopConn = nil
+		}
+		c.mu.Unlock()
+		if shouldClose {
+			close(stopConn)
+		}
 		<-writerDone
 	}()
 
@@ -1165,18 +1187,24 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 			}
 		}
 		if allowInitialSnapshot && c.cb.GetLocalLists != nil {
-			st := c.GetSyncState()
-			localBL, localFT, localEX := c.localOnlyLists()
-			if len(localBL) > 0 || len(localFT) > 0 || len(localEX) > 0 {
-				c.sendEnvelope(hubproto.TypeListsReport, hubproto.ListsReportPayload{
-					AddBlacklist:         localBL,
-					AddForceTest:         localFT,
-					AddExempt:            localEX,
-					Snapshot:             true,
-					LastBlacklistResetAt: st.BlacklistResetAt,
-					LastForceTestResetAt: st.ForceTestResetAt,
-					LastExemptResetAt:    st.ExemptResetAt,
-				})
+			for _, ch := range hubproto.AllProviders {
+				st := c.GetChannelSyncState(ch)
+				if st.LastRegionKey != "" && st.LastRegionKey != curRegionKey {
+					continue
+				}
+				localBL, localFT, localEX := c.localOnlyLists(ch)
+				if len(localBL) > 0 || len(localFT) > 0 || len(localEX) > 0 {
+					c.sendEnvelope(hubproto.TypeListsReport, hubproto.ListsReportPayload{
+						Channel:              ch,
+						AddBlacklist:         localBL,
+						AddForceTest:         localFT,
+						AddExempt:            localEX,
+						Snapshot:             true,
+						LastBlacklistResetAt: st.BlacklistResetAt,
+						LastForceTestResetAt: st.ForceTestResetAt,
+						LastExemptResetAt:    st.ExemptResetAt,
+					})
+				}
 			}
 		}
 	}
@@ -1260,6 +1288,9 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 			c.mu.Lock()
 			c.profiles = cat.Profiles
 			c.mu.Unlock()
+			if c.cb.OnProfilesCatalog != nil {
+				c.cb.OnProfilesCatalog()
+			}
 
 		case hubproto.TypeIPSourcesData:
 			ipData, err := hubproto.DecodePayload[hubproto.IPSourcesDataPayload](in)

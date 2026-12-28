@@ -815,11 +815,20 @@ func (s *Scanner) runWSSpeedStream(ctx context.Context, targetURL *url.URL, targ
 	}()
 
 	const wsAckStep = int64(512 * 1024)
+	maxBytes := s.cfg.SpeedTest.MaxBytes
 	var readBytes, ackedBytes int64
 	for {
 		_, data, rErr := conn.ReadMessage()
 		if len(data) > 0 {
 			n := int64(len(data))
+			if maxBytes > 0 && readBytes+n >= maxBytes {
+				take := maxBytes - readBytes
+				if take > 0 {
+					totalBytes.Add(take)
+					readBytes += take
+				}
+				return nil
+			}
 			totalBytes.Add(n)
 			readBytes += n
 			if ctx.Err() == nil && readBytes-ackedBytes >= wsAckStep {
@@ -925,7 +934,8 @@ func (s *Scanner) ProbeWithModeAndMaxLatency(ctx context.Context, ip netip.Addr,
 		return Result{}, err
 	}
 	if s.cfg.AvailabilityCheckEnabled {
-		if err := s.probeAvailability(ctx, ip); err != nil {
+		colo, err := s.probeAvailability(ctx, ip)
+		if err != nil {
 			kind := "availability"
 			var pe *ProbeError
 			if errors.As(err, &pe) {
@@ -933,26 +943,42 @@ func (s *Scanner) ProbeWithModeAndMaxLatency(ctx context.Context, ip netip.Addr,
 			}
 			return Result{}, probeError(kind, fmt.Errorf("可用性验证失败: %w", err))
 		}
+		if colo != "" {
+			result.Colo = colo
+		}
 	}
 	return result, nil
 }
 
 // probeAvailability validates the configured business URL, TLS/SNI certificate,
-// and expected HTTP status without mixing the HTTP round-trip into latency limits.
-func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) error {
+// expected HTTP status, CDN identity, and PoP filters without mixing the HTTP
+// round-trip into TCP/ICMP latency limits.
+func (s *Scanner) probeAvailability(ctx context.Context, ip netip.Addr) (string, error) {
 	u, _ := url.Parse(s.cfg.CheckURL)
 	provider := hubproto.NormalizeProvider(s.cfg.Provider)
-	status, _, hdrs, _, _, err := s.requestDetailed(ctx, ip, u.RequestURI(), false)
+	needBody := provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) && u.Path == "/cdn-cgi/trace"
+	status, body, hdrs, _, _, err := s.requestDetailed(ctx, ip, u.RequestURI(), needBody)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if status != s.cfg.ExpectedStatus {
-		return probeError("status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
+		return "", probeError("status", fmt.Errorf("状态码 %d，期望 %d", status, s.cfg.ExpectedStatus))
 	}
 	if err := verifyCDNIdentity(provider, hdrs); err != nil {
-		return err
+		return "", err
 	}
-	return nil
+	colo := extractPopFromResponse(provider, hdrs, body)
+	if colo == "" && provider == hubproto.ProviderCloudflare && (len(s.cfg.Colos) > 0 || len(s.cfg.ExcludeColos) > 0) {
+		_, traceBody, err := s.request(ctx, ip, "/cdn-cgi/trace", true)
+		if err != nil {
+			return "", probeError("trace", fmt.Errorf("读取 colo: %w", err))
+		}
+		colo = strings.ToUpper(strings.TrimSpace(traceValue(traceBody, "colo")))
+	}
+	if err := s.checkColoFilters(colo); err != nil {
+		return "", err
+	}
+	return colo, nil
 }
 
 // ProbeHealthWithModeAndMaxLatency probes an in-pool IP for periodic health monitoring.
@@ -1421,6 +1447,13 @@ func (s *Scanner) readSource(ctx context.Context, source string) ([]byte, error)
 			s.writeCache(source, data)
 		}
 		return data, err
+	}
+	trimmed := strings.TrimSpace(source)
+	if _, err := netip.ParsePrefix(trimmed); err == nil {
+		return []byte(trimmed), nil
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return []byte(trimmed), nil
 	}
 	return os.ReadFile(source)
 }

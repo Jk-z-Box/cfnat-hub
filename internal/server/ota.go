@@ -1196,6 +1196,7 @@ func (m *otaManager) OnNodeConnected(nodeID, currentVersion string) {
 		return
 	}
 	targetVer := entry.Payload.Version
+	source := entry.Payload.Source
 	state := entry.State
 	taskID := entry.TaskID
 	waitUntil := entry.WaitOnlineUntil
@@ -1228,7 +1229,18 @@ func (m *otaManager) OnNodeConnected(nodeID, currentVersion string) {
 		return
 	}
 	// If node came back after "restarting" with the old version (without explicit rollback report), retry if budget remains.
+	// For custom uploaded binaries, the upload tag may not match the binary's compiled version string, so treat clean reconnect as success.
 	if n, ok := m.srv.hub.store.getNode(nodeID); ok && n.UpdateStage == "restarting" {
+		if source == "custom" {
+			m.HandleNodeStatus(nodeID, hubproto.NodeUpdateStatusPayload{
+				TaskID:        taskID,
+				TargetVersion: targetVer,
+				Stage:         "success",
+				Message:       "自定义包重启上线（当前版本 " + currentVersion + "）",
+				UpdatedAt:     time.Now().UTC(),
+			})
+			return
+		}
 		m.scheduleRetry(nodeID, taskID, "节点重连后仍为旧版本 "+currentVersion)
 	}
 }

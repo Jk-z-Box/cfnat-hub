@@ -658,6 +658,18 @@ func (s *Server) safeRestoreBackup(backupName string) (string, error) {
 	}
 	if s.hub != nil {
 		_ = s.hub.reloadFromDisk()
+		// Kick nodes that were disabled or removed in the restored backup, and push restored state.
+		for id := range s.hub.onlineIDs() {
+			n, ok := s.hub.store.getNode(id)
+			if !ok || !n.Enabled {
+				s.hub.kickNode(id, "node_removed")
+				continue
+			}
+			_ = s.hub.pushRegionConfigToNode(id)
+		}
+		s.hub.BroadcastAllRegionLists()
+		s.hub.BroadcastProfilesCatalog()
+		s.notifyAdminState()
 	}
 	return filepath.Base(prePath), nil
 }

@@ -545,7 +545,7 @@ func (v *cdnVerifier) verifyOne(ctx context.Context, rawIP string, opts VerifyOp
 
 	// Exclude colos (e.g. mainland China CloudFront PoPs).
 	if opts.ExcludeColos != "" && res.Colo != "" {
-		excluded := parseColoSet(opts.ExcludeColos)
+		excluded := parseColoSet(provider, opts.ExcludeColos)
 		if excluded[strings.ToUpper(res.Colo)] {
 			res.Reason = "excluded_colo"
 			res.Detail = fmt.Sprintf("机房 %s 在排除列表 %s", res.Colo, opts.ExcludeColos)
@@ -555,7 +555,7 @@ func (v *cdnVerifier) verifyOne(ctx context.Context, rawIP string, opts VerifyOp
 
 	// L4 Colo whitelist filter (for CF applied ONLY to third-party proxy IPs; for CloudFront/Gcore applied to all).
 	if opts.ColoFilter != "" {
-		allowed := parseColoSet(opts.ColoFilter)
+		allowed := parseColoSet(provider, opts.ColoFilter)
 		if len(allowed) > 0 {
 			if provider == hubproto.ProviderCloudflare && res.Identity == IdentityOfficialCF {
 				res.Note = "官方Anycast跳过管理端Colo过滤"
@@ -694,9 +694,9 @@ func isValidColo(s string) bool {
 	return true
 }
 
-func parseColoSet(raw string) map[string]bool {
+func parseColoSet(provider, raw string) map[string]bool {
 	out := map[string]bool{}
-	for _, c := range strings.Split(normalizeColoList(raw), ",") {
+	for _, c := range strings.Split(normalizeColoListForProvider(provider, raw), ",") {
 		if c != "" {
 			out[c] = true
 		}
@@ -1078,6 +1078,7 @@ func (s *Server) handleVerifyAdHoc(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		IPs            string `json:"ips"`
+		Provider       string `json:"provider"`
 		Port           int    `json:"port"`
 		L2SNI          bool   `json:"l2_sni"`
 		L2Host         string `json:"l2_host"`
@@ -1087,6 +1088,7 @@ func (s *Server) handleVerifyAdHoc(w http.ResponseWriter, r *http.Request) {
 		L3ExpectStatus string `json:"l3_expect_status"`
 		IdentityFilter string `json:"identity_filter"`
 		ColoFilter     string `json:"colo_filter"`
+		ExcludeColos   string `json:"exclude_colos"`
 		Concurrency    int    `json:"concurrency"`
 		TimeoutSec     int    `json:"timeout_sec"`
 	}
@@ -1106,6 +1108,7 @@ func (s *Server) handleVerifyAdHoc(w http.ResponseWriter, r *http.Request) {
 		req.TimeoutSec = 15
 	}
 	report := s.verifier.RunAdHoc(r.Context(), []string{req.IPs}, VerifyOptions{
+		Provider:       hubproto.NormalizeProvider(req.Provider),
 		Port:           req.Port,
 		L2SNI:          req.L2SNI,
 		L2Host:         req.L2Host,
@@ -1115,6 +1118,7 @@ func (s *Server) handleVerifyAdHoc(w http.ResponseWriter, r *http.Request) {
 		L3ExpectStatus: req.L3ExpectStatus,
 		IdentityFilter: req.IdentityFilter,
 		ColoFilter:     req.ColoFilter,
+		ExcludeColos:   req.ExcludeColos,
 		Concurrency:    req.Concurrency,
 		Timeout:        time.Duration(req.TimeoutSec) * time.Second,
 	})

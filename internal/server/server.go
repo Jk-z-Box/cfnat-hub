@@ -47,8 +47,10 @@ type Server struct {
 	ota      *otaManager
 	verifier *verifyManager
 
-	statusMu sync.Mutex
-	fetchMu  sync.Mutex
+	statusMu  sync.Mutex
+	fetchMu   sync.Mutex
+	loginMu   sync.Mutex
+	loginFail map[string]*rateLimitEntry
 
 	mux     *http.ServeMux
 	stopCh  chan struct{}
@@ -85,8 +87,9 @@ func New(opts Options) (*Server, error) {
 			path:    filepath.Join(opts.DataDir, "config.json"),
 			envPort: opts.Port,
 		},
-		sessions: newSessionStore(),
-		stopCh:   make(chan struct{}),
+		sessions:  newSessionStore(),
+		loginFail: make(map[string]*rateLimitEntry),
+		stopCh:    make(chan struct{}),
 	}
 	if err := s.ensureFiles(); err != nil {
 		return nil, err
@@ -180,65 +183,65 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/", s.handleIndex)
 
 	// Shodan profile routes.
-	m.HandleFunc("/save", s.requireAuth(s.handleSaveProfile))
-	m.HandleFunc("/new_profile", s.requireAuth(s.handleNewProfile))
-	m.HandleFunc("/delete_profile", s.requireAuth(s.handleDeleteProfile))
-	m.HandleFunc("/switch_profile", s.requireAuth(s.handleSwitchProfile))
-	m.HandleFunc("/fetch", s.requireAuth(s.handleFetch))
-	m.HandleFunc("/toggle_download", s.requireAuth(s.handleToggleDownload))
-	m.HandleFunc("/toggle_node_share", s.requireAuth(s.handleToggleNodeShare))
-	m.HandleFunc("/verify_profile", s.requireAuth(s.handleVerifyProfile))
+	m.HandleFunc("/save", s.requireAuth(s.requirePost(s.handleSaveProfile)))
+	m.HandleFunc("/new_profile", s.requireAuth(s.requirePost(s.handleNewProfile)))
+	m.HandleFunc("/delete_profile", s.requireAuth(s.requirePost(s.handleDeleteProfile)))
+	m.HandleFunc("/switch_profile", s.requireAuth(s.requirePost(s.handleSwitchProfile)))
+	m.HandleFunc("/fetch", s.requireAuth(s.requirePost(s.handleFetch)))
+	m.HandleFunc("/toggle_download", s.requireAuth(s.requirePost(s.handleToggleDownload)))
+	m.HandleFunc("/toggle_node_share", s.requireAuth(s.requirePost(s.handleToggleNodeShare)))
+	m.HandleFunc("/verify_profile", s.requireAuth(s.requirePost(s.handleVerifyProfile)))
 	m.HandleFunc("/verify_report", s.requireAuth(s.handleVerifyReport))
 	m.HandleFunc("/download_raw", s.requireAuth(s.handleDownloadRaw))
-	m.HandleFunc("/verify_adhoc", s.requireAuth(s.handleVerifyAdHoc))
+	m.HandleFunc("/verify_adhoc", s.requireAuth(s.requirePost(s.handleVerifyAdHoc)))
 
 	// Backup & panel settings.
-	m.HandleFunc("/backup/create", s.requireAuth(s.handleBackupCreate))
+	m.HandleFunc("/backup/create", s.requireAuth(s.requirePost(s.handleBackupCreate)))
 	m.HandleFunc("/backup/download/", s.requireAuth(s.handleBackupDownload))
-	m.HandleFunc("/backup/restore", s.requireAuth(s.handleBackupRestore))
-	m.HandleFunc("/backup/import_restore", s.requireAuth(s.handleBackupImportRestore))
-	m.HandleFunc("/panel_settings", s.requireAuth(s.handlePanelSettings))
+	m.HandleFunc("/backup/restore", s.requireAuth(s.requirePost(s.handleBackupRestore)))
+	m.HandleFunc("/backup/import_restore", s.requireAuth(s.requirePost(s.handleBackupImportRestore)))
+	m.HandleFunc("/panel_settings", s.requireAuth(s.requirePost(s.handlePanelSettings)))
 
 	// Hub management: nodes.
-	m.HandleFunc("/hub/node/toggle", s.requireAuth(s.handleHubNodeToggle))
-	m.HandleFunc("/hub/node/kick", s.requireAuth(s.handleHubNodeKick))
-	m.HandleFunc("/hub/node/delete", s.requireAuth(s.handleHubNodeDelete))
-	m.HandleFunc("/hub/node/note", s.requireAuth(s.handleHubNodeNote))
+	m.HandleFunc("/hub/node/toggle", s.requireAuth(s.requirePost(s.handleHubNodeToggle)))
+	m.HandleFunc("/hub/node/kick", s.requireAuth(s.requirePost(s.handleHubNodeKick)))
+	m.HandleFunc("/hub/node/delete", s.requireAuth(s.requirePost(s.handleHubNodeDelete)))
+	m.HandleFunc("/hub/node/note", s.requireAuth(s.requirePost(s.handleHubNodeNote)))
 	m.HandleFunc("/hub/node/remote_config", s.requireAuth(s.handleHubNodeRemoteConfig))
 	m.HandleFunc("/hub/node/remote_config_file", s.requireAuth(s.handleHubNodeRemoteConfigFile))
 	m.HandleFunc("/hub/node/remote_runtime", s.requireAuth(s.handleHubNodeRemoteRuntime))
-	m.HandleFunc("/hub/node/remote_action", s.requireAuth(s.handleHubNodeRemoteAction))
+	m.HandleFunc("/hub/node/remote_action", s.requireAuth(s.requirePost(s.handleHubNodeRemoteAction)))
 
 	// Hub management: pairing passcodes (fixed / TOTP / one-time).
-	m.HandleFunc("/hub/auth/fixed", s.requireAuth(s.handleHubAuthFixed))
-	m.HandleFunc("/hub/auth/totp/generate", s.requireAuth(s.handleHubTOTPGenerate))
-	m.HandleFunc("/hub/auth/totp/confirm", s.requireAuth(s.handleHubTOTPConfirm))
-	m.HandleFunc("/hub/auth/totp/toggle", s.requireAuth(s.handleHubTOTPToggle))
-	m.HandleFunc("/hub/auth/totp/reset", s.requireAuth(s.handleHubTOTPReset))
-	m.HandleFunc("/hub/auth/otp/create", s.requireAuth(s.handleHubOTPCreate))
-	m.HandleFunc("/hub/auth/otp/revoke", s.requireAuth(s.handleHubOTPRevoke))
+	m.HandleFunc("/hub/auth/fixed", s.requireAuth(s.requirePost(s.handleHubAuthFixed)))
+	m.HandleFunc("/hub/auth/totp/generate", s.requireAuth(s.requirePost(s.handleHubTOTPGenerate)))
+	m.HandleFunc("/hub/auth/totp/confirm", s.requireAuth(s.requirePost(s.handleHubTOTPConfirm)))
+	m.HandleFunc("/hub/auth/totp/toggle", s.requireAuth(s.requirePost(s.handleHubTOTPToggle)))
+	m.HandleFunc("/hub/auth/totp/reset", s.requireAuth(s.requirePost(s.handleHubTOTPReset)))
+	m.HandleFunc("/hub/auth/otp/create", s.requireAuth(s.requirePost(s.handleHubOTPCreate)))
+	m.HandleFunc("/hub/auth/otp/revoke", s.requireAuth(s.requirePost(s.handleHubOTPRevoke)))
 
 	// Hub management: region lists.
-	m.HandleFunc("/hub/lists/policy", s.requireAuth(s.handleHubListsSettings))
-	m.HandleFunc("/hub/lists/settings", s.requireAuth(s.handleHubListsSettings))
-	m.HandleFunc("/hub/lists/add", s.requireAuth(s.handleHubListsAdd))
-	m.HandleFunc("/hub/lists/delete", s.requireAuth(s.handleHubListsDelete))
-	m.HandleFunc("/hub/lists/move", s.requireAuth(s.handleHubListsMove))
-	m.HandleFunc("/hub/lists/lock", s.requireAuth(s.handleHubListsLock))
-	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.handleHubListsClear))
-	m.HandleFunc("/hub/lists/clear_all", s.requireAuth(s.handleHubListsClearAll))
-	m.HandleFunc("/hub/lists/region_config", s.requireAuth(s.handleHubRegionConfigSave))
+	m.HandleFunc("/hub/lists/policy", s.requireAuth(s.requirePost(s.handleHubListsSettings)))
+	m.HandleFunc("/hub/lists/settings", s.requireAuth(s.requirePost(s.handleHubListsSettings)))
+	m.HandleFunc("/hub/lists/add", s.requireAuth(s.requirePost(s.handleHubListsAdd)))
+	m.HandleFunc("/hub/lists/delete", s.requireAuth(s.requirePost(s.handleHubListsDelete)))
+	m.HandleFunc("/hub/lists/move", s.requireAuth(s.requirePost(s.handleHubListsMove)))
+	m.HandleFunc("/hub/lists/lock", s.requireAuth(s.requirePost(s.handleHubListsLock)))
+	m.HandleFunc("/hub/lists/clear", s.requireAuth(s.requirePost(s.handleHubListsClear)))
+	m.HandleFunc("/hub/lists/clear_all", s.requireAuth(s.requirePost(s.handleHubListsClearAll)))
+	m.HandleFunc("/hub/lists/region_config", s.requireAuth(s.requirePost(s.handleHubRegionConfigSave)))
 	m.HandleFunc("/hub/lists/export", s.requireAuth(s.handleHubListsExport))
 
 	// OTA release relay & server self-update.
 	m.HandleFunc("/api/node/release", s.handleNodeReleaseDownload)
-	m.HandleFunc("/hub/ota/check", s.requireAuth(s.handleHubOTACheck))
-	m.HandleFunc("/hub/ota/push", s.requireAuth(s.handleHubOTAPush))
-	m.HandleFunc("/hub/ota/cancel_retry", s.requireAuth(s.handleHubOTACancelRetry))
-	m.HandleFunc("/hub/ota/upload", s.requireAuth(s.handleHubOTAUpload))
-	m.HandleFunc("/hub/ota/custom/delete", s.requireAuth(s.handleHubOTACustomDelete))
-	m.HandleFunc("/panel/check_update", s.requireAuth(s.handlePanelCheckUpdate))
-	m.HandleFunc("/panel/self_update", s.requireAuth(s.handlePanelSelfUpdate))
+	m.HandleFunc("/hub/ota/check", s.requireAuth(s.requirePost(s.handleHubOTACheck)))
+	m.HandleFunc("/hub/ota/push", s.requireAuth(s.requirePost(s.handleHubOTAPush)))
+	m.HandleFunc("/hub/ota/cancel_retry", s.requireAuth(s.requirePost(s.handleHubOTACancelRetry)))
+	m.HandleFunc("/hub/ota/upload", s.requireAuth(s.requirePost(s.handleHubOTAUpload)))
+	m.HandleFunc("/hub/ota/custom/delete", s.requireAuth(s.requirePost(s.handleHubOTACustomDelete)))
+	m.HandleFunc("/panel/check_update", s.requireAuth(s.requirePost(s.handlePanelCheckUpdate)))
+	m.HandleFunc("/panel/self_update", s.requireAuth(s.requirePost(s.handlePanelSelfUpdate)))
 }
 
 func (s *Server) isAuthed(r *http.Request) bool {
@@ -372,9 +375,74 @@ func listsRedirect(regionKey string) string {
 	return "/?tab=lists&open=" + url.QueryEscape(regionKey)
 }
 
+func (s *Server) requirePost(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			if isJSONAPIRequest(r) {
+				writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "请使用 POST 请求"})
+				return
+			}
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) isLoginRateLimited(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	e := s.loginFail[ip]
+	if e == nil {
+		return false
+	}
+	if time.Now().After(e.BlockedUntil) {
+		if e.Fails >= 10 {
+			delete(s.loginFail, ip)
+		}
+		return false
+	}
+	return e.Fails >= 10
+}
+
+func (s *Server) recordLoginFailure(ip string) {
+	if ip == "" {
+		return
+	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	e := s.loginFail[ip]
+	if e == nil {
+		e = &rateLimitEntry{}
+		s.loginFail[ip] = e
+	}
+	e.Fails++
+	if e.Fails >= 10 {
+		e.BlockedUntil = time.Now().Add(5 * time.Minute)
+	}
+}
+
+func (s *Server) clearLoginFailures(ip string) {
+	if ip == "" {
+		return
+	}
+	s.loginMu.Lock()
+	delete(s.loginFail, ip)
+	s.loginMu.Unlock()
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	ip := clientIPFromRequest(r)
+	if s.isLoginRateLimited(ip) {
+		s.renderLogin(w, "登录失败次数过多，请 5 分钟后再试。", http.StatusTooManyRequests)
 		return
 	}
 	_ = r.ParseForm()
@@ -382,6 +450,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.FormValue("username"))
 	password := r.FormValue("password")
 	if username == cfg.PanelUsername && VerifyPassword(password, cfg.PanelPasswordSalt, cfg.PanelPasswordHash) {
+		s.clearLoginFailures(ip)
 		sid := s.sessions.create(username)
 		http.SetCookie(w, &http.Cookie{
 			Name:     sessionCookieName,
@@ -394,6 +463,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
+	s.recordLoginFailure(ip)
 	s.renderLogin(w, "用户名或密码不正确。", http.StatusForbidden)
 }
 
@@ -518,10 +588,29 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.VerifyL3WebSocket = r.FormValue("verify_l3_websocket") == "1"
 		p.VerifyL3ExpectStatus = strings.TrimSpace(r.FormValue("verify_l3_expect_status"))
 		if pv := strings.TrimSpace(r.FormValue("provider")); pv != "" {
-			p.Provider = pv
+			oldProv := hubproto.NormalizeProvider(p.Provider)
+			newProv := hubproto.NormalizeProvider(pv)
+			p.Provider = newProv
+			if oldProv != newProv {
+				l2 := strings.TrimSpace(p.VerifyL2Host)
+				if l2 == "" || l2 == "speed.cloudflare.com" || l2 == "awscli.amazonaws.com" || l2 == "assets.gcore.pro" {
+					switch newProv {
+					case hubproto.ProviderCloudFront:
+						p.VerifyL2Host = "awscli.amazonaws.com"
+					case hubproto.ProviderGcore:
+						p.VerifyL2Host = "assets.gcore.pro"
+					default:
+						p.VerifyL2Host = "speed.cloudflare.com"
+					}
+				}
+			}
 		}
 		if st := strings.TrimSpace(r.FormValue("source_type")); st != "" {
 			p.SourceType = st
+		}
+		if strings.EqualFold(strings.TrimSpace(p.SourceType), "official_cdn") {
+			p.VerifyEnabled = false
+			p.VerifyScheduleEnabled = false
 		}
 		p.VerifyIdentityFilter = strings.TrimSpace(r.FormValue("verify_identity_filter"))
 		p.VerifyColoFilter = strings.TrimSpace(r.FormValue("verify_colo_filter"))
@@ -815,6 +904,30 @@ func (s *Server) handlePanelSettings(w http.ResponseWriter, r *http.Request) {
 		s.flashRedirect(w, r, "保存失败："+err.Error(), "/?tab=settings")
 		return
 	}
+	if newPass != "" {
+		curSID := ""
+		if c, cerr := r.Cookie(sessionCookieName); cerr == nil {
+			curSID = c.Value
+		}
+		revoked := s.sessions.deleteExcept(curSID)
+		if s.adminWS != nil && len(revoked) > 0 {
+			revSet := make(map[string]bool, len(revoked))
+			for _, id := range revoked {
+				revSet[id] = true
+			}
+			var toClose []*adminWSClient
+			s.adminWS.mu.Lock()
+			for c := range s.adminWS.clients {
+				if revSet[c.sid] {
+					toClose = append(toClose, c)
+				}
+			}
+			s.adminWS.mu.Unlock()
+			for _, c := range toClose {
+				c.close()
+			}
+		}
+	}
 	msg := "面板设置已保存。"
 	if newPort != oldCfg.PanelPort {
 		if err := s.updateServicePort(newPort); err == nil {
@@ -875,6 +988,7 @@ func (s *Server) handleHubNodeKick(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	nodeID := strings.TrimSpace(r.FormValue("node_id"))
 	s.hub.kickNode(nodeID, "kicked_by_admin")
+	s.notifyAdminState()
 	s.flashRedirect(w, r, "已断开该节点连接（节点可使用凭证自动重连）。", "/?tab=nodes")
 }
 
@@ -886,6 +1000,7 @@ func (s *Server) handleHubNodeDelete(w http.ResponseWriter, r *http.Request) {
 		s.flashRedirect(w, r, "移除失败："+err.Error(), "/?tab=nodes")
 		return
 	}
+	s.notifyAdminState()
 	s.flashRedirect(w, r, "已移除节点并吊销其凭证。", "/?tab=nodes")
 }
 
@@ -999,6 +1114,7 @@ func (s *Server) handleHubListsSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.hub.BroadcastAllRegionLists()
+	s.notifyAdminState()
 	s.flashRedirect(w, r, fmt.Sprintf("三表协同策略已更新：%s · 拉黑门槛 %d 台 · 恢复冷却 %d 分钟，已广播给所有在线节点。", conflictPolicyLabel(updated.ConflictPolicy), updated.BlacklistQuorum, updated.RecoverCooldownMinutes), "/?tab=lists")
 }
 
@@ -1011,6 +1127,7 @@ func (s *Server) handleHubListsLock(w http.ResponseWriter, r *http.Request) {
 		s.flashRedirect(w, r, "切换锁定失败："+err.Error(), listsRedirect(regionKey))
 		return
 	}
+	s.notifyAdminState()
 	if locked {
 		s.flashRedirect(w, r, fmt.Sprintf("已锁定 %s（节点自动/手动操作均不可覆盖）。", ip), listsRedirect(regionKey))
 	} else {
@@ -1030,6 +1147,7 @@ func (s *Server) handleHubListsAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
+	s.notifyAdminState()
 	s.flashRedirect(w, r, fmt.Sprintf("已向地区 %s 添加 %d 条记录并推送至同地区节点。", regionKey, n), listsRedirect(regionKey))
 }
 
@@ -1042,6 +1160,7 @@ func (s *Server) handleHubListsDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
+	s.notifyAdminState()
 	s.flashRedirect(w, r, fmt.Sprintf("已从 %s 删除 %s 并通知同地区节点（已强制同步清理，未来新测速仍可重新收集）。", regionKey, ip), listsRedirect(regionKey))
 }
 
@@ -1055,6 +1174,7 @@ func (s *Server) handleHubListsMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.hub.BroadcastRegionLists(regionKey)
+	s.notifyAdminState()
 	s.flashRedirect(w, r, fmt.Sprintf("已将 %s 移动到%s。", ip, listTypeLabel(toType)), listsRedirect(regionKey))
 }
 

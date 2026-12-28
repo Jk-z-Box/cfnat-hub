@@ -24,6 +24,7 @@ type nodeLiveWatch struct {
 	logCancels      map[string]context.CancelFunc
 	runtimeCancel   context.CancelFunc
 	leaseTimer      *time.Timer
+	leaseGen        uint64
 }
 
 func newNodeLiveWatch() *nodeLiveWatch {
@@ -34,6 +35,7 @@ func newNodeLiveWatch() *nodeLiveWatch {
 }
 
 func (w *nodeLiveWatch) stopAllLocked() {
+	w.leaseGen++
 	if w.leaseTimer != nil {
 		w.leaseTimer.Stop()
 		w.leaseTimer = nil
@@ -69,13 +71,21 @@ func (a *App) handleHubWatchControl(ctrl hubproto.NodeWatchControlPayload) {
 	if w.leaseTimer != nil {
 		w.leaseTimer.Stop()
 	}
+	w.leaseGen++
+	myGen := w.leaseGen
 	w.leaseTimer = time.AfterFunc(ttl, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		if w.leaseGen != myGen {
+			return
+		}
 		w.stopAllLocked()
 	})
 
-	baseCtx := a.runCtx
+	root := a.rootApp()
+	root.mu.Lock()
+	baseCtx := root.processCtx
+	root.mu.Unlock()
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}

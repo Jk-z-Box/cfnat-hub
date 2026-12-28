@@ -145,7 +145,7 @@ func (h *wsHub) register(c *wsClient) {
 			Action: "kick",
 			Reason: "replaced_by_new_connection",
 		})
-		old.close()
+		time.AfterFunc(80*time.Millisecond, old.close)
 	}
 }
 
@@ -170,6 +170,9 @@ func (h *wsHub) kickNode(nodeID, reason string) {
 			Reason: reason,
 		})
 		time.AfterFunc(80*time.Millisecond, c.close)
+		if h.srv != nil && h.srv.adminWS != nil {
+			h.srv.adminWS.OnNodeConnectionChanged(nodeID, false)
+		}
 	}
 }
 
@@ -249,15 +252,14 @@ func (h *wsHub) CallNodeRPCChannel(ctx context.Context, nodeID, channel, method 
 		return hubproto.NodeRPCResponsePayload{}, errors.New("发送远程指令失败（连接繁忙或已断开）")
 	}
 
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-	}
+	// Always cap node RPC wait at 10s so the server returns a real error before the browser's 15s timeout fires.
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	select {
 	case resp := <-chMap:
 		return resp, nil
+	case <-c.done:
+		return hubproto.NodeRPCResponsePayload{}, errors.New("节点连接已断开")
 	case <-waitCtx.Done():
 		return hubproto.NodeRPCResponsePayload{}, errors.New("等待节点响应超时")
 	}
@@ -318,17 +320,26 @@ func (h *wsHub) pushRegionConfigToNode(nodeID string) bool {
 	if !ok || !node.Enabled || !node.Region.IsSet() || !node.RegionConfigAllowed() || !node.HasCapability(hubproto.CapRegionConfig) {
 		return false
 	}
-	cfgPayload := h.store.exportRegionConfig(node.Region.Key())
-	if cfgPayload == nil || cfgPayload.Policy == nil || !cfgPayload.Policy.Enabled {
-		return false
-	}
 	h.mu.RLock()
 	c := h.clients[nodeID]
 	h.mu.RUnlock()
 	if c == nil {
 		return false
 	}
-	return c.sendJSON(hubproto.TypeRegionConfigSync, cfgPayload)
+	sent := false
+	for _, ch := range hubproto.AllProviders {
+		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+			continue
+		}
+		rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
+		cfgPayload := h.store.exportRegionConfig(rk)
+		if cfgPayload != nil && cfgPayload.Policy != nil && cfgPayload.Policy.Enabled {
+			if c.sendJSON(hubproto.TypeRegionConfigSync, cfgPayload) {
+				sent = true
+			}
+		}
+	}
+	return sent
 }
 
 func (h *wsHub) sharedProfilesCatalog() []hubproto.ProfileSummary {
@@ -375,6 +386,7 @@ func (h *wsHub) loadProfileIPData(requested []string) []hubproto.ProfileIPData {
 		out = append(out, hubproto.ProfileIPData{
 			Name:      name,
 			Slug:      ProfileSlug(name),
+			Provider:  hubproto.NormalizeProvider(p.Provider),
 			UpdatedAt: p.LastSuccessAt,
 			IPsText:   text,
 			Count:     count,
@@ -481,7 +493,15 @@ func (h *wsHub) pushRegionListsToNode(nodeID string) {
 	if c == nil {
 		return
 	}
-	c.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(node.Region.Key()))
+	for _, ch := range hubproto.AllProviders {
+		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+			continue
+		}
+		rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
+		if ch == hubproto.ProviderCloudflare || h.store.hasRegionKey(rk) {
+			c.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(rk))
+		}
+	}
 }
 
 func (h *wsHub) pushCatalogToNode(nodeID string) {
@@ -502,19 +522,56 @@ func (h *wsHub) pushCatalogToNode(nodeID string) {
 	}
 }
 
-func clientIPFromRequest(r *http.Request) string {
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		return cf
+var trustedProxyCIDRs = func() []*net.IPNet {
+	// Official Cloudflare IPv4/IPv6 ranges so proxied requests keep real visitor IPs while blocking direct-port spoofing.
+	raw := []string{
+		"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+		"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+		"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+		"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+		"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+		"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		if p := strings.TrimSpace(parts[0]); p != "" {
-			return p
+	out := make([]*net.IPNet, 0, len(raw))
+	for _, s := range raw {
+		if _, n, err := net.ParseCIDR(s); err == nil {
+			out = append(out, n)
 		}
 	}
+	return out
+}()
+
+func isTrustedProxyIP(rawHost string) bool {
+	ip := net.ParseIP(strings.TrimSpace(rawHost))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return true
+	}
+	for _, n := range trustedProxyCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientIPFromRequest(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if isTrustedProxyIP(host) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			if p := strings.TrimSpace(parts[0]); p != "" {
+				return p
+			}
+		}
 	}
 	return host
 }
@@ -670,8 +727,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		h.unregister(client)
 		client.close()
-		if h.srv.adminWS != nil {
-			h.srv.adminWS.OnNodeConnectionChanged(node.NodeID, false)
+		if !h.isOnline(node.NodeID) {
+			if h.srv.adminWS != nil {
+				h.srv.adminWS.OnNodeConnectionChanged(node.NodeID, false)
+			}
 		}
 		h.srv.notifyAdminState()
 	}()
@@ -788,12 +847,20 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil || updated == nil {
 				continue
 			}
-			if updated.AllowDownload && updated.Region.IsSet() && updated.Region.Key() != oldRegionKey {
-				client.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(updated.Region.Key()))
-			}
-			if updated.RegionConfigAllowed() && updated.Region.IsSet() && updated.Region.Key() != oldRegionKey && updated.HasCapability(hubproto.CapRegionConfig) {
-				if rc := h.store.exportRegionConfig(updated.Region.Key()); rc != nil && rc.Policy != nil && rc.Policy.Enabled {
-					client.sendJSON(hubproto.TypeRegionConfigSync, rc)
+			if updated.Region.IsSet() && updated.Region.Key() != oldRegionKey {
+				for _, ch := range hubproto.AllProviders {
+					if ch != hubproto.ProviderCloudflare && !updated.HasCapability(hubproto.CapMultiCDN) {
+						continue
+					}
+					rk := hubproto.RegionProviderKey(updated.Region.Key(), ch)
+					if updated.AllowDownload && (ch == hubproto.ProviderCloudflare || h.store.hasRegionKey(rk)) {
+						client.sendJSON(hubproto.TypeRegionListsSync, h.store.exportRegionLists(rk))
+					}
+					if updated.RegionConfigAllowed() && updated.HasCapability(hubproto.CapRegionConfig) {
+						if rc := h.store.exportRegionConfig(rk); rc != nil && rc.Policy != nil && rc.Policy.Enabled {
+							client.sendJSON(hubproto.TypeRegionConfigSync, rc)
+						}
+					}
 				}
 			}
 			if updated.AllowIPSources && len(updated.SubscribedProfiles) > 0 {
@@ -848,16 +915,30 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
+			ackCh := hubproto.NormalizeProvider(ack.Channel)
 			_, _ = h.store.updateNode(curNode.NodeID, func(n *NodeRecord) {
+				if n.RegionPolicyVersions == nil {
+					n.RegionPolicyVersions = make(map[string]int64)
+				}
+				if n.RegionPolicyErrors == nil {
+					n.RegionPolicyErrors = make(map[string]string)
+				}
 				if ack.Applied {
-					n.RegionPolicyVersion = ack.Version
-					n.RegionPolicyError = ""
+					n.RegionPolicyVersions[ackCh] = ack.Version
+					delete(n.RegionPolicyErrors, ackCh)
+					if ackCh == hubproto.ProviderCloudflare {
+						n.RegionPolicyVersion = ack.Version
+						n.RegionPolicyError = ""
+					}
 				} else {
-					n.RegionPolicyError = ack.Error
+					n.RegionPolicyErrors[ackCh] = ack.Error
+					if ackCh == hubproto.ProviderCloudflare {
+						n.RegionPolicyError = ack.Error
+					}
 				}
 			})
 			if !ack.Applied {
-				h.srv.emitAdminAlert("warn", "节点 "+curNode.DeviceName+" 应用地区统一配置失败："+ack.Error)
+				h.srv.emitAdminAlert("warn", "节点 "+curNode.DeviceName+" ["+hubproto.ProviderDisplayName(ackCh)+"] 应用地区统一配置失败："+ack.Error)
 			}
 			h.srv.notifyAdminState()
 

@@ -289,7 +289,7 @@ func (w *webServer) handleAPIChannelConfig(rw http.ResponseWriter, r *http.Reque
 		root.mu.Lock()
 		en := root.cfg.ChannelEnabled(ch)
 		root.mu.Unlock()
-		view := buildRemoteConfigView(cfg)
+		view := buildRemoteConfigViewOpts(cfg, true)
 		view.Enabled = en
 		view.DNSSynced = st.Synced
 		view.DNSSyncedIPs = append([]string(nil), st.SyncedIPs...)
@@ -312,7 +312,7 @@ func (w *webServer) handleAPIChannelConfig(rw http.ResponseWriter, r *http.Reque
 	root.mu.Lock()
 	en := root.cfg.ChannelEnabled(ch)
 	root.mu.Unlock()
-	view := buildRemoteConfigView(cfg)
+	view := buildRemoteConfigViewOpts(cfg, true)
 	view.Enabled = en
 	view.DNSSynced = st.Synced
 	view.DNSSyncedIPs = append([]string(nil), st.SyncedIPs...)
@@ -384,11 +384,14 @@ func (w *webServer) handleAPIChannelAction(rw http.ResponseWriter, r *http.Reque
 		}
 		writeWebJSON(rw, http.StatusOK, map[string]any{"ok": true, "message": msg, "scan_paused": paused, "channels": w.app.channelsSummarySlice()})
 	case "toggle_proxy":
-		if target.proxy == nil {
+		target.mu.Lock()
+		px := target.proxy
+		target.mu.Unlock()
+		if px == nil {
 			writeWebJSON(rw, http.StatusBadRequest, map[string]any{"ok": false, "error": "转发服务未初始化"})
 			return
 		}
-		en := target.proxy.Toggle()
+		en := px.Toggle()
 		target.broadcastState()
 		msg := "已暂停 " + label + " TCP 转发"
 		if en {
@@ -400,7 +403,10 @@ func (w *webServer) handleAPIChannelAction(rw http.ResponseWriter, r *http.Reque
 			writeWebJSON(rw, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error(), "channels": w.app.channelsSummarySlice()})
 			return
 		}
-		writeWebJSON(rw, http.StatusOK, map[string]any{"ok": true, "message": label + " Cloudflare DNS 同步已完成", "dns": target.state.DNS, "channels": w.app.channelsSummarySlice()})
+		target.mu.Lock()
+		dnsSt := target.state.DNS
+		target.mu.Unlock()
+		writeWebJSON(rw, http.StatusOK, map[string]any{"ok": true, "message": label + " Cloudflare DNS 同步已完成", "dns": dnsSt, "channels": w.app.channelsSummarySlice()})
 	case "clear_lists":
 		if err := target.clearManagedIPLists(r.Context()); err != nil {
 			writeWebJSON(rw, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -463,6 +469,9 @@ let _logES = null;
 let _latestHubStatus = null;
 let _latestStatusPayload = null;
 const _poolConfigs = {};
+const _poolListsLoaded = {};
+const _poolProfDirty = {};
+const _poolProfDraft = {};
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -842,7 +851,17 @@ function renderPoolHubProfiles(ch) {
     return pv === ch;
   });
   const cfg = _poolConfigs[ch] || {};
-  const sel = new Set(cfg.selected_profiles || []);
+  let sel;
+  if (_poolProfDirty[ch] && _poolProfDraft[ch]) {
+    sel = new Set(_poolProfDraft[ch]);
+  } else {
+    const existing = box.querySelectorAll('.pc-' + ch + '-prof-cb');
+    if (_poolProfDirty[ch] && existing.length) {
+      sel = new Set(Array.from(existing).filter(cb => cb.checked).map(cb => cb.value));
+    } else {
+      sel = new Set(cfg.selected_profiles || []);
+    }
+  }
   const cached = h.cached_profiles || {};
   if (!matching.length) {
     box.innerHTML = '<span class="hint">管理端暂无匹配 ' + esc(poolDisplay(ch)) + ' 的共享 IP 源' + (ch === 'cloudflare' ? '（请确认已连接管理端并开启配置共享）。' : '，可直接使用上方官方 JSON URL。') + '</span>';
@@ -854,6 +873,12 @@ function renderPoolHubProfiles(ch) {
     const meta = '远端 ' + (item.unique_ips_written || 0) + ' IP' + (cCnt !== undefined ? ' · 本地缓存 ' + cCnt + ' IP' : '') + (item.last_success_at ? ' · ' + item.last_success_at : '');
     return '<label class="inline-check" style="margin:4px 0"><input type="checkbox" class="pc-' + ch + '-prof-cb" value="' + esc(item.name) + '"' + checked + '> <span>' + esc(item.name) + ' <span class="hint">(' + esc(meta) + ')</span></span></label>';
   }).join('');
+  box.querySelectorAll('.pc-' + ch + '-prof-cb').forEach(cb => {
+    cb.addEventListener('change', () => {
+      _poolProfDirty[ch] = true;
+      _poolProfDraft[ch] = Array.from(box.querySelectorAll('.pc-' + ch + '-prof-cb:checked')).map(x => x.value);
+    });
+  });
 }
 
 async function loadPoolConfig(ch) {
@@ -882,6 +907,8 @@ async function loadPoolConfig(ch) {
     setV('listen', c.listen);
     setV('target-port', c.target_port || 443);
     setV('ip-sources', (c.ip_sources || []).join('\n'));
+    _poolProfDirty[ch] = false;
+    _poolProfDraft[ch] = null;
     renderPoolHubProfiles(ch);
 
     setV('max-latency', c.max_latency_ms || 800);
@@ -950,7 +977,7 @@ async function loadPoolConfig(ch) {
     setC('hedge-en', c.proxy_hedge_enabled !== false);
     setV('hedge-delay', c.proxy_hedge_delay_ms || 0);
     setV('hedge-width', c.proxy_hedge_width || 3);
-    setV('jitter-weight', c.proxy_jitter_penalty_weight || 1.5);
+    setV('jitter-weight', c.proxy_jitter_penalty_weight != null ? c.proxy_jitter_penalty_weight : 1.5);
 
     setC('dns-en', c.dns_enabled);
     setV('dns-zone', c.dns_zone_id || '');
@@ -964,9 +991,13 @@ async function loadPoolConfig(ch) {
     const di = document.getElementById(p + 'dns-ips');
     if (di) di.textContent = (c.dns_synced_ips && c.dns_synced_ips.length) ? ('已同步 IP: ' + c.dns_synced_ips.join(', ')) : '';
 
-    setV('list-bl', (c.ip_blacklist || []).join('\n'));
-    setV('list-ex', (c.exempt_list || []).join('\n'));
-    setV('list-ft', (c.force_test_list || []).join('\n'));
+    const blText = (c.ip_blacklist || []).join('\n');
+    const exText = (c.exempt_list || []).join('\n');
+    const ftText = (c.force_test_list || []).join('\n');
+    setV('list-bl', blText);
+    setV('list-ex', exText);
+    setV('list-ft', ftText);
+    _poolListsLoaded[ch] = { bl: blText, ex: exText, ft: ftText };
   } catch (e) {}
 }
 
@@ -974,13 +1005,13 @@ async function savePoolConfig(ch) {
   const p = 'pc-' + ch + '-';
   const getV = k => { const el = document.getElementById(p + k); return el ? el.value : ''; };
   const getC = k => { const el = document.getElementById(p + k); return !!(el && el.checked); };
-  const selectedProfiles = Array.from(document.querySelectorAll('.pc-' + ch + '-prof-cb:checked')).map(cb => cb.value);
+  const profCBs = document.querySelectorAll('.pc-' + ch + '-prof-cb');
+  const jitterRaw = parseFloat(getV('jitter-weight'));
   const patch = {
     enabled: getC('enabled'),
     listen: getV('listen').trim(),
     target_port: parseInt(getV('target-port'), 10) || 443,
     ip_sources: splitLinesVal(getV('ip-sources')),
-    selected_profiles: selectedProfiles,
     max_latency_ms: parseInt(getV('max-latency'), 10) || 800,
     health_latency_multiplier: parseFloat(getV('health-lat-mult')) || 1.5,
     colos: splitCSVVal(getV('colos')),
@@ -1041,7 +1072,7 @@ async function savePoolConfig(ch) {
     proxy_hedge_enabled: getC('hedge-en'),
     proxy_hedge_delay_ms: parseInt(getV('hedge-delay'), 10) || 0,
     proxy_hedge_width: parseInt(getV('hedge-width'), 10) || 3,
-    proxy_jitter_penalty_weight: parseFloat(getV('jitter-weight')) || 0,
+    proxy_jitter_penalty_weight: Number.isFinite(jitterRaw) ? jitterRaw : 0,
     dns_enabled: getC('dns-en'),
     dns_zone_id: getV('dns-zone').trim(),
     dns_record_name: getV('dns-name').trim(),
@@ -1049,10 +1080,21 @@ async function savePoolConfig(ch) {
     dns_ttl: parseInt(getV('dns-ttl'), 10) || 1,
     dns_token_env: getV('dns-token-env').trim() || 'CF_API_TOKEN',
     dns_marker: getV('dns-marker').trim(),
-    ip_blacklist: splitLinesVal(getV('list-bl')),
-    exempt_list: splitLinesVal(getV('list-ex')),
-    force_test_list: splitLinesVal(getV('list-ft')),
   };
+  // Only send selected_profiles if checkboxes are actually rendered (never wipe when Hub is disconnected).
+  if (profCBs.length > 0) {
+    patch.selected_profiles = Array.from(profCBs).filter(cb => cb.checked).map(cb => cb.value);
+  }
+  // Only send 3-lists when user explicitly changed the loaded textarea snapshot.
+  const loadedLists = _poolListsLoaded[ch];
+  if (loadedLists) {
+    const curBL = getV('list-bl');
+    const curEX = getV('list-ex');
+    const curFT = getV('list-ft');
+    if (curBL !== loadedLists.bl) patch.ip_blacklist = splitLinesVal(curBL);
+    if (curEX !== loadedLists.ex) patch.exempt_list = splitLinesVal(curEX);
+    if (curFT !== loadedLists.ft) patch.force_test_list = splitLinesVal(curFT);
+  }
   if (getC('sp-token-clear')) patch.clear_speed_token = true;
   else {
     const tok = getV('sp-token').trim();

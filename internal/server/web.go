@@ -432,12 +432,17 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
 			verifyPortVal = strconv.Itoa(p.VerifyPort)
 		}
 		l3Configured := strings.TrimSpace(p.VerifyL3Host) != ""
+		provBadge := `<span class="badge">` + esc(hubproto.ProviderDisplayName(p.Provider)) + `</span>`
+		queryDisplay := orText(q, "未设置查询语法")
+		if strings.EqualFold(strings.TrimSpace(p.SourceType), "official_cdn") {
+			queryDisplay = "official_cdn:" + hubproto.NormalizeProvider(p.Provider)
+		}
 		b.WriteString(`<div class="profile-row" data-profile-live="` + esc(name) + `">
   <div>
-    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + shareBadge + verifyBadge + `</div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;"><strong>` + esc(name) + `</strong>` + provBadge + shareBadge + verifyBadge + `</div>
     <div class="small" data-pm="meta" data-dl="` + esc(dlState) + `" style="margin-top:4px;">最新：` + esc(orDash(p.LastSuccessAt)) + ` · IP：` + esc(p.UniqueIPsWritten) + ` · Shodan：` + esc(reported) + ` · 下载：` + esc(dlState) + `</div>
     ` + verifyLine + `
-    <pre>` + esc(orText(q, "未设置查询语法")) + `</pre>
+    <pre>` + esc(queryDisplay) + `</pre>
     <div class="small">定时：` + esc(scheduleSummary(p)) + `</div>
   </div>
   <div class="row-actions">
@@ -457,6 +462,19 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
     <input type="hidden" name="profile_name" value="` + esc(name) + `">
     <div class="modal-body">
       <div class="form-block" style="margin-top:0;">
+        <div class="form-block-title">服务商与 IP 来源类型</div>
+        <div class="grid-2">
+          <div class="field"><label>CDN 服务商</label><select name="provider">` +
+			opt(hubproto.ProviderCloudflare, "Cloudflare（默认）", p.Provider) +
+			opt(hubproto.ProviderCloudFront, "AWS CloudFront", p.Provider) +
+			opt(hubproto.ProviderGcore, "Gcore CDN", p.Provider) + `</select></div>
+          <div class="field"><label>IP 来源类型</label><select name="source_type">` +
+			opt("shodan", "Shodan 搜索（默认）", p.SourceType) +
+			opt("official_cdn", "官方 CDN JSON（AWS/Gcore）", p.SourceType) + `</select><div class="field-hint">官方 JSON 为 CIDR 段，将自动关闭单 IP 预清洗</div></div>
+        </div>
+      </div>
+
+      <div class="form-block">
         <div class="form-block-title">Shodan 查询条件</div>
         <div class="field"><label>Shodan API Key</label><input name="api_key" value="` + esc(p.APIKey) + `" placeholder="例如: gaEIX..."></div>
         <div class="grid-2" style="margin-top:10px;">
@@ -510,23 +528,14 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
               <label class="checkline" style="margin:0;"><input type="checkbox" name="verify_l2_sni" value="1"` + checked(p.VerifyL2SNI) + `> 启用 L2 双域名 SNI 透传校验（筛除只能访问单站的假反代）</label>
               <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input name="verify_l2_host" value="` + esc(p.VerifyL2Host) + `" placeholder="speed.cloudflare.com"></div>
             </div>
-            <div class="grid-3" style="margin-top:10px;">
-              <div class="field"><label>CDN 服务商</label><select name="provider">` +
-			opt(hubproto.ProviderCloudflare, "Cloudflare（默认）", p.Provider) +
-			opt(hubproto.ProviderCloudFront, "AWS CloudFront", p.Provider) +
-			opt(hubproto.ProviderGcore, "Gcore CDN", p.Provider) + `</select></div>
+            <div class="grid-2" style="margin-top:10px;">
               <div class="field"><label>身份过滤（L4）</label><select name="verify_identity_filter">` +
 			opt("all", "全部保留（官方 + 第三方反代）", p.VerifyIdentityFilter) +
 			opt("proxy_only", "仅保留第三方反代（ProxyIP）", p.VerifyIdentityFilter) +
 			opt("official_only", "仅保留 Cloudflare 官方 IP", p.VerifyIdentityFilter) + `</select><div class="field-hint">仅 Cloudflare 区分官方与 ProxyIP</div></div>
               <div class="field"><label>PoP 白名单（L4，可选）</label><input name="verify_colo_filter" value="` + esc(p.VerifyColoFilter) + `" placeholder="如 HKG,SIN,NRT 或 SG1,HK2"><div class="field-hint">逗号分隔（Gcore 支持数字型 PoP）</div></div>
             </div>
-            <div class="grid-2" style="margin-top:8px;">
-              <div class="field"><label>排除 PoP（可选）</label><input name="verify_exclude_colos" value="` + esc(p.VerifyExcludeColos) + `" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY"><div class="field-hint">CloudFront 建议排除中国区 PoP</div></div>
-              <div class="field"><label>IP 来源类型</label><select name="source_type">` +
-			opt("shodan", "Shodan 搜索（默认）", p.SourceType) +
-			opt("official_cdn", "官方 CDN JSON（AWS/Gcore）", p.SourceType) + `</select></div>
-            </div>
+            <div class="field" style="margin-top:8px;"><label>排除 PoP（可选）</label><input name="verify_exclude_colos" value="` + esc(p.VerifyExcludeColos) + `" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY"><div class="field-hint">CloudFront 建议排除中国区 PoP</div></div>
           </div>
 
           <div class="form-block">
@@ -590,10 +599,12 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
         <label class="checkline" style="margin:0;"><input type="checkbox" id="ah-l2" checked> 启用 L2 双域名 SNI 透传校验</label>
         <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input id="ah-l2-host" value="speed.cloudflare.com"></div>
       </div>
-      <div class="grid-2" style="margin-top:10px;">
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="field"><label>CDN 服务商</label><select id="ah-provider"><option value="cloudflare">Cloudflare</option><option value="cloudfront">AWS CloudFront</option><option value="gcore">Gcore CDN</option></select></div>
         <div class="field"><label>身份过滤（L4）</label><select id="ah-id-filter"><option value="all">全部保留</option><option value="proxy_only">仅第三方反代</option><option value="official_only">仅官方 CF</option></select></div>
-        <div class="field"><label>Colo 机房白名单（L4，可选）</label><input id="ah-colo" placeholder="例如: HKG,SIN"><div class="field-hint">仅对第三方反代生效</div></div>
+        <div class="field"><label>PoP 机房白名单（L4，可选）</label><input id="ah-colo" placeholder="例如: HKG,SIN 或 SG1,HK2"></div>
       </div>
+      <div class="field" style="margin-top:8px;"><label>排除 PoP（可选）</label><input id="ah-exclude-colos" placeholder="例如: BJS,PEK,SHA,PVG,SZX,CAN,ZHY"></div>
     </div>
     <details class="sub-group" style="margin-top:10px;">
       <summary><span><span class="group-caret"></span>高级选项：L3 自定义业务域名探测（可选 · 慎用）</span><span class="badge">默认关闭</span></summary>
@@ -614,7 +625,7 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
   </div>
 </div></dialog>
 <script>
-function _fmtId(id){return id==='official_cf'?'官方 CF':'第三方反代';}
+function _fmtId(id){if(id==='official_cf')return '官方 CF';if(id==='official_cloudfront')return 'AWS 官方';if(id==='official_gcore')return 'Gcore 官方';return '第三方反代';}
 function _renderVerifyRows(tbody, results){
   tbody.innerHTML='';
   (results||[]).forEach(r=>{
@@ -656,6 +667,7 @@ async function runAdHocVerify(){
   try{
     const resp=await fetch('/verify_adhoc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       ips:document.getElementById('ah-ips').value,
+      provider:document.getElementById('ah-provider').value,
       port:parseInt(document.getElementById('ah-port').value,10)||443,
       concurrency:parseInt(document.getElementById('ah-conc').value,10)||15,
       timeout_sec:parseInt(document.getElementById('ah-timeout').value,10)||4,
@@ -663,6 +675,7 @@ async function runAdHocVerify(){
       l2_sni:document.getElementById('ah-l2').checked,
       l2_host:document.getElementById('ah-l2-host').value,
       colo_filter:document.getElementById('ah-colo').value,
+      exclude_colos:document.getElementById('ah-exclude-colos').value,
       l3_host:document.getElementById('ah-l3-host').value,
       l3_path:document.getElementById('ah-l3-path').value,
       l3_websocket:document.getElementById('ah-ws').checked,
@@ -905,17 +918,16 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		showCancelRetry := n.UpdateRetryState == "waiting_retry" || n.UpdateRetryState == "waiting_online"
 		cancelRetryBtn := `<form method="post" action="/hub/ota/cancel_retry" data-nm="cancel-retry" class="inline-form" style="` + condStr(showCancelRetry, "", "display:none;") + `"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">取消重试</button></form>`
 		remoteBtn := ""
-		if online[n.NodeID] && n.Enabled {
-			if n.HasCapability(hubproto.CapRemoteConfig) {
-				remoteBtn = `<button type="button" class="sec sm" data-open-remote-node="` + esc(n.NodeID) + `" data-node-name="` + esc(n.DeviceName) + `" onclick="openRemoteNodeModal(this.dataset.openRemoteNode, this.dataset.nodeName)">远程配置</button>`
-			} else {
-				remoteBtn = `<button type="button" class="ghost sm" disabled title="节点暂不支持远程配置">远程配置(不可用)</button>`
-			}
+		if n.HasCapability(hubproto.CapRemoteConfig) {
+			remoteBtn = `<button type="button" class="sec sm" data-open-remote-node="` + esc(n.NodeID) + `" data-node-name="` + esc(n.DeviceName) + `" onclick="openRemoteNodeModal(this.dataset.openRemoteNode, this.dataset.nodeName)">远程配置</button>`
+		} else {
+			remoteBtn = `<button type="button" class="ghost sm" disabled title="节点暂不支持远程配置">远程配置(不可用)</button>`
 		}
 		updateBtn := ""
-		if online[n.NodeID] && n.Enabled && n.OTAReady {
+		if n.OTAReady {
 			updateBtn = `<form method="post" action="/hub/ota/push" class="inline-form" data-confirm="确认向节点 ` + esc(n.DeviceName) + ` 下发更新（默认经管理端中转）？" onsubmit="return confirm(this.dataset.confirm);"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><input type="hidden" name="source" value="hub_proxy"><input type="hidden" name="version" value="` + esc(latestVer) + `"><input type="hidden" name="max_retries" value="2"><button class="sm" type="submit">更新</button></form>`
 		}
+		onlineActions := `<span data-nm="online-actions" style="display:` + condStr(online[n.NodeID] && n.Enabled, "inline-flex", "none") + `;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + `</span>`
 		b.WriteString(`<tr data-node-live="` + esc(n.NodeID) + `">
       <td><span data-nm="status" class="` + condStr(!n.Enabled, "badge off", condStr(online[n.NodeID], "badge on", "badge")) + `">` + condStr(!n.Enabled, "已禁用", condStr(online[n.NodeID], "在线", "离线")) + `</span></td>
       <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + esc(speedCfgText) + `</div>` + otaProgress + rpLine + `</td>
@@ -929,7 +941,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			toggleBtn(n.NodeID, "allow_region_config", "地区策略", n.RegionConfigAllowed()) + `</div></td>
       <td><div class="small">IP源：` + esc(subs) + `</div><div class="small">贡献：黑 ` + esc(n.ContributedBlacklist) + ` / 观察 ` + esc(n.ContributedForceTest) + ` / 免 ` + esc(n.ContributedExempt) + `</div></td>
       <td class="small" data-nm="seen">` + esc(fmtTime(n.LastSeenAt)) + `</td>
-      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + cancelRetryBtn + `
+      <td><div style="display:flex;gap:4px;flex-wrap:wrap;">` + onlineActions + cancelRetryBtn + `
         <form method="post" action="/hub/node/kick" class="inline-form"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">断开</button></form>
         <form method="post" action="/hub/node/delete" class="inline-form" data-confirm="确认移除节点 ` + esc(n.DeviceName) + `？将立即踢下线并吊销凭证。" onsubmit="return confirm(this.dataset.confirm);"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="danger sm" type="submit">移除</button></form>
       </div></td>
@@ -1022,7 +1034,7 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `"` + openAttr + `>
   <summary>
     <span><span class="group-caret"></span>` + chBadge + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
-    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" data-clear-scope="region" data-clear-region="` + esc(g.Key) + `" data-clear-label="` + esc(g.Region.DisplayLabel()) + `" onclick="event.preventDefault();event.stopPropagation();openClearListsModal(this.dataset.clearScope, this.dataset.clearRegion, this.dataset.clearLabel)">一键清除本区三表</button></span>
+    <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" data-clear-scope="region" data-clear-region="` + esc(g.Key) + `" data-clear-label="` + esc("["+hubproto.ProviderDisplayName(g.Channel)+"] "+g.Region.DisplayLabel()) + `" onclick="event.preventDefault();event.stopPropagation();openClearListsModal(this.dataset.clearScope, this.dataset.clearRegion, this.dataset.clearLabel)">一键清除本区三表</button></span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {
 			b.WriteString(`<div style="margin-top:10px;padding:8px 10px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;"><strong>多节点拉黑门槛待确认（未生效、暂不广播）：</strong> `)

@@ -174,9 +174,48 @@ func (a *App) acquireSpeedSlot(ctx context.Context) (func(), error) {
 }
 
 func (a *App) replaceDNSLocked(cfg config.Config) {
+	old := a.cfg.DNS
 	a.dns = cloudflare.New(cfg.DNS)
 	a.state.DNS.Enabled = cfg.DNS.Enabled
 	a.state.DNS.RecordName = cfg.DNS.RecordName
+	if old.ZoneID != cfg.DNS.ZoneID ||
+		old.RecordName != cfg.DNS.RecordName ||
+		old.RecordType != cfg.DNS.RecordType ||
+		old.SyncCount != cfg.DNS.SyncCount ||
+		!cfg.DNS.Enabled {
+		a.state.DNS.Synced = false
+		a.state.DNS.SyncedIPs = nil
+		a.state.DNS.LastError = ""
+		a.state.DNS.LastSyncedAt = nil
+	}
+}
+
+// syncNodeHubToChannels propagates shared NodeHub settings to all secondary channels
+// while preserving each channel's own SelectedProfiles and refreshing scanners.
+func (a *App) syncNodeHubToChannels(nh config.NodeHubConfig) {
+	root := a.rootApp()
+	root.mu.Lock()
+	root.replaceScannerLocked(root.cfg)
+	root.mu.Unlock()
+
+	root.channelsMu.Lock()
+	children := make([]*App, 0, len(root.channels))
+	for _, chApp := range root.channels {
+		if chApp != nil {
+			children = append(children, chApp)
+		}
+	}
+	root.channelsMu.Unlock()
+
+	for _, chApp := range children {
+		chApp.mu.Lock()
+		savedSelected := append([]string(nil), chApp.cfg.NodeHub.SelectedProfiles...)
+		chNH := nh
+		chNH.SelectedProfiles = savedSelected
+		chApp.cfg.NodeHub = chNH
+		chApp.replaceScannerLocked(chApp.cfg)
+		chApp.mu.Unlock()
+	}
 }
 
 func (a *App) saveMasterConfigLocked() config.Config {
@@ -224,10 +263,12 @@ func (a *App) startChannelRuntime(parentCtx context.Context, stagger time.Durati
 	go func() {
 		err := proxyRef.Serve(chCtx, ready)
 		a.mu.Lock()
-		a.chanRunning = false
-		if a.state.Status != "disabled" && err != nil && chCtx.Err() == nil {
-			a.state.Status = "error"
-			a.logger.Error("通道转发服务异常退出", "error", err)
+		if a.proxy == proxyRef {
+			a.chanRunning = false
+			if a.state.Status != "disabled" && err != nil && chCtx.Err() == nil {
+				a.state.Status = "error"
+				a.logger.Error("通道转发服务异常退出", "error", err)
+			}
 		}
 		a.mu.Unlock()
 		a.saveState()
@@ -289,7 +330,10 @@ func (a *App) applyChannelEnabled(ch string, enabled bool) error {
 	root.configFileMu.Lock()
 	root.mu.Lock()
 	master := root.cfg
-	parentCtx := root.runCtx
+	parentCtx := root.processCtx
+	if parentCtx == nil {
+		parentCtx = root.runCtx
+	}
 	cfgPath := root.configPath
 	root.mu.Unlock()
 
@@ -331,7 +375,10 @@ func (a *App) applyChannelEnabled(ch string, enabled bool) error {
 func (a *App) restartChannelProxy() error {
 	root := a.rootApp()
 	root.mu.Lock()
-	parentCtx := root.runCtx
+	parentCtx := root.processCtx
+	if parentCtx == nil {
+		parentCtx = root.runCtx
+	}
 	root.mu.Unlock()
 	if parentCtx == nil || parentCtx.Err() != nil {
 		return nil

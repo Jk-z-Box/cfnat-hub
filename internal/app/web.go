@@ -152,16 +152,24 @@ func (w *webServer) authed(r *http.Request) bool {
 }
 
 func (w *webServer) sessionValue() string {
-	sum := sha256.Sum256([]byte("cfnat-web:" + w.app.cfg.Web.Username + ":" + w.app.cfg.Web.PasswordSHA256))
+	w.app.mu.Lock()
+	user := w.app.cfg.Web.Username
+	hash := w.app.cfg.Web.PasswordSHA256
+	w.app.mu.Unlock()
+	sum := sha256.Sum256([]byte("cfnat-web:" + user + ":" + hash))
 	return hex.EncodeToString(sum[:])
 }
 
 func (w *webServer) passwordOK(username, password string) bool {
-	if username != w.app.cfg.Web.Username {
+	w.app.mu.Lock()
+	user := w.app.cfg.Web.Username
+	hash := w.app.cfg.Web.PasswordSHA256
+	w.app.mu.Unlock()
+	if username != user {
 		return false
 	}
 	sum := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(sum[:]) == strings.ToLower(w.app.cfg.Web.PasswordSHA256)
+	return hex.EncodeToString(sum[:]) == strings.ToLower(hash)
 }
 
 func (w *webServer) handleCFNatScan(rw http.ResponseWriter, r *http.Request) {
@@ -443,13 +451,31 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cfg, err := config.Load(w.app.configPath); err == nil {
-		w.app.mu.Lock()
-		w.app.cfg = cfg
-		w.app.replaceScannerLocked(cfg)
-		if w.app.proxy != nil {
-			w.app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
+		root := w.app.rootApp()
+		root.configFileMu.Lock()
+		root.mu.Lock()
+		root.cfg = cfg
+		root.replaceScannerLocked(cfg)
+		root.replaceDNSLocked(cfg)
+		if root.proxy != nil {
+			root.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
 		}
-		w.app.mu.Unlock()
+		root.mu.Unlock()
+		root.configFileMu.Unlock()
+		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+			child := root.channel(ch)
+			if child != nil && child != root {
+				view := cfg.ChannelView(ch)
+				child.mu.Lock()
+				child.cfg = view
+				child.replaceScannerLocked(view)
+				child.replaceDNSLocked(view)
+				if child.proxy != nil {
+					child.proxy.UpdateOptions(proxyOptionsFromConfig(view))
+				}
+				child.mu.Unlock()
+			}
+		}
 		if w.app.hubClient != nil {
 			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {
 				w.app.hubClient.NotifyProfileUpdate()
@@ -580,13 +606,31 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 		return
 	}
 	if cfg, err := config.Load(w.app.configPath); err == nil {
-		w.app.mu.Lock()
-		w.app.cfg = cfg
-		w.app.replaceScannerLocked(cfg)
-		if w.app.proxy != nil {
-			w.app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
+		root := w.app.rootApp()
+		root.configFileMu.Lock()
+		root.mu.Lock()
+		root.cfg = cfg
+		root.replaceScannerLocked(cfg)
+		root.replaceDNSLocked(cfg)
+		if root.proxy != nil {
+			root.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
 		}
-		w.app.mu.Unlock()
+		root.mu.Unlock()
+		root.configFileMu.Unlock()
+		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+			child := root.channel(ch)
+			if child != nil && child != root {
+				view := cfg.ChannelView(ch)
+				child.mu.Lock()
+				child.cfg = view
+				child.replaceScannerLocked(view)
+				child.replaceDNSLocked(view)
+				if child.proxy != nil {
+					child.proxy.UpdateOptions(proxyOptionsFromConfig(view))
+				}
+				child.mu.Unlock()
+			}
+		}
 		if w.app.hubClient != nil {
 			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {
 				w.app.hubClient.NotifyProfileUpdate()
@@ -743,7 +787,9 @@ func (w *webServer) renderLogin(rw http.ResponseWriter, msg string) {
 }
 
 func (w *webServer) render(rw http.ResponseWriter, msg string) {
+	w.app.mu.Lock()
 	cfg := w.app.cfg
+	w.app.mu.Unlock()
 	payload := w.statusPayload()
 	var shodanCfg shodan.StoreConfig
 	var shodanProfile shodan.Profile
@@ -794,7 +840,6 @@ func (w *webServer) render(rw http.ResponseWriter, msg string) {
 		"ShodanMaskKey":               shodan.MaskKey(shodanProfile.APIKey),
 		"ShodanFilePath":              shodanProfilePath,
 		"PoolConfigScript":            template.HTML(poolConfigScriptHTML),
-		"WorkerScriptJS":              template.JS(cloudflareWorkerTemplate),
 	}
 	if err := w.tmpl.Execute(rw, data); err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -802,7 +847,9 @@ func (w *webServer) render(rw http.ResponseWriter, msg string) {
 }
 
 func (w *webServer) statusPayload() map[string]any {
+	w.app.mu.Lock()
 	cfg := w.app.cfg
+	w.app.mu.Unlock()
 	var status bytes.Buffer
 	PrintStatus(&status, cfg)
 	state, _ := ReadState(cfg.StateFile)
@@ -1220,7 +1267,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
   </details>
 </section>
 
-<script>window._cfWorkerScript = {{.WorkerScriptJS}};</script>
+<script>window._cfWorkerScript = {{.WorkerScript}};</script>
 {{.PoolConfigScript}}
 <script>
 function setText(id, v) { const el = document.getElementById(id); if (el) el.textContent = v || ''; }

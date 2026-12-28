@@ -358,6 +358,9 @@ func (s *Server) execNodeRemoteSetConfigChannel(ctx context.Context, nodeID, cha
 			if f == "speed_token" {
 				delete(patch, "clear_speed_token")
 			}
+			if f == "speed_warmup_ms" {
+				delete(patch, "speed_warmup_secs")
+			}
 			if f == "probe_mode" {
 				delete(patch, "scan_probe_mode")
 				delete(patch, "health_probe_mode")
@@ -381,7 +384,15 @@ func (s *Server) execNodeRemoteGetRuntime(ctx context.Context, nodeID string) (j
 }
 
 func (s *Server) execNodeRemoteGetRuntimeChannel(ctx context.Context, nodeID, channel string) (json.RawMessage, int, error) {
-	resp, err := s.hub.CallNodeRPCChannel(ctx, strings.TrimSpace(nodeID), channel, "get_runtime", nil)
+	return s.execNodeRemoteGetRuntimeChannelLog(ctx, nodeID, channel, "")
+}
+
+func (s *Server) execNodeRemoteGetRuntimeChannelLog(ctx context.Context, nodeID, channel, logChannel string) (json.RawMessage, int, error) {
+	var params any
+	if lc := strings.ToLower(strings.TrimSpace(logChannel)); lc != "" {
+		params = map[string]string{"log_channel": lc}
+	}
+	resp, err := s.hub.CallNodeRPCChannel(ctx, strings.TrimSpace(nodeID), channel, "get_runtime", params)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -459,7 +470,8 @@ func (s *Server) handleHubNodeRemoteConfig(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleHubNodeRemoteRuntime(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
 	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
-	data, code, err := s.execNodeRemoteGetRuntimeChannel(r.Context(), nodeID, channel)
+	logChannel := strings.TrimSpace(r.URL.Query().Get("log_channel"))
+	data, code, err := s.execNodeRemoteGetRuntimeChannelLog(r.Context(), nodeID, channel, logChannel)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
