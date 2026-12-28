@@ -882,22 +882,41 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if !n.OTAReady {
 			verBadges += ` <span class="badge">未装更新器</span>`
 		}
-		otaProgress := `<div class="small" data-nm="ota" style="margin-top:4px;` + condStr(n.UpdateStage != "", "", "display:none;") + `">`
-		if n.UpdateStage != "" {
-			cls := "badge warn"
+		now := s.hub.store.now()
+		otaVisible := otaStatusVisible(n, now)
+		otaExpiresAttr := ""
+		if otaVisible && n.UpdateStage == "success" && !n.UpdateUpdatedAt.IsZero() {
+			expMS := n.UpdateUpdatedAt.Add(otaSuccessDisplayTTL).UnixMilli()
+			otaExpiresAttr = fmt.Sprintf(` data-ota-expires-at="%d"`, expMS)
+		}
+		otaProgress := `<div class="small" data-nm="ota"` + otaExpiresAttr + ` style="margin-top:4px;` + condStr(otaVisible, "", "display:none;") + `">`
+		if otaVisible {
+			dismissBtn := ` <button type="button" onclick="dismissNodeOTA('` + esc(n.NodeID) + `')" title="清除提示" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 3px;font-weight:700;">×</button>`
 			switch n.UpdateStage {
 			case "success":
-				cls = "badge on"
+				targetVer := n.UpdateTargetVersion
+				if targetVer == "" {
+					targetVer = n.Version
+				}
+				otaProgress += `<span class="badge on">OTA 成功</span> 已升级至 ` + esc(targetVer) + dismissBtn
 			case "failed":
-				cls = "badge off"
+				otaProgress += `<span class="badge off">OTA 失败` + optNote(n.UpdateTargetVersion, " ") + `</span> ` + esc(n.UpdateMessage) + dismissBtn
+			default:
+				retryTag := ""
+				if n.UpdateRetryAttempt > 0 && n.UpdateRetryMax > 0 {
+					retryTag = fmt.Sprintf(" · 重试 %d/%d", n.UpdateRetryAttempt, n.UpdateRetryMax)
+				}
+				otaProgress += `<span class="badge warn">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + esc(retryTag) + `</span> ` + esc(n.UpdateMessage)
 			}
-			retryTag := ""
-			if n.UpdateRetryAttempt > 0 && n.UpdateRetryMax > 0 {
-				retryTag = fmt.Sprintf(" · 重试 %d/%d", n.UpdateRetryAttempt, n.UpdateRetryMax)
-			}
-			otaProgress += `<span class="` + cls + `">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + esc(retryTag) + `</span> ` + esc(n.UpdateMessage)
 		}
 		otaProgress += `</div>`
+		verTip := nodeLastOTASuccessTooltip(n)
+		verHTML := ""
+		if n.Version != "" {
+			verHTML = ` · <span data-nm="ver"` + condStr(verTip != "", ` title="`+esc(verTip)+`"`, "") + `>` + esc(n.Version) + `</span>`
+		} else {
+			verHTML = `<span data-nm="ver" style="display:none;"></span>`
+		}
 		chMetaHTML := renderNodeChannelMetaHTML(n)
 		rpHTML, rpShow := renderNodeRegionPolicyHTML(n)
 		rpLine := `<div class="small" data-nm="rp" style="margin-top:2px;` + condStr(rpShow, "", "display:none;") + `">` + rpHTML + `</div>`
@@ -916,7 +935,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		onlineActions := `<span data-nm="online-actions" style="display:` + condStr(online[n.NodeID] && n.Enabled, "inline-flex", "none") + `;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + `</span>`
 		b.WriteString(`<tr data-node-live="` + esc(n.NodeID) + `">
       <td><span data-nm="status" class="` + condStr(!n.Enabled, "badge off", condStr(online[n.NodeID], "badge on", "badge")) + `">` + condStr(!n.Enabled, "已禁用", condStr(online[n.NodeID], "在线", "离线")) + `</span></td>
-      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + `</div><div data-nm="channels-meta" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">` + chMetaHTML + `</div>` + otaProgress + rpLine + `</td>
+      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + verHTML + ` · ` + esc(archText) + `</div><div data-nm="channels-meta" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">` + chMetaHTML + `</div>` + otaProgress + rpLine + `</td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +

@@ -171,6 +171,37 @@ func ConsumeStartupResult(stateDir string) *UpdateResult {
 	return &res
 }
 
+// ConsumeFreshStartupResult reads and deletes update-result.json while discarding stale ghost files
+// (older than maxAge) or success reports whose version does not match currentVersion.
+func ConsumeFreshStartupResult(stateDir, currentVersion string, maxAge time.Duration) *UpdateResult {
+	if stateDir == "" {
+		stateDir = "/var/lib/cfnat"
+	}
+	path := filepath.Join(stateDir, "update-result.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	_ = os.Remove(path)
+	if maxAge > 0 && time.Since(info.ModTime()) > maxAge {
+		return nil
+	}
+	var res UpdateResult
+	if json.Unmarshal(data, &res) != nil {
+		return nil
+	}
+	cur := NormalizeVersion(currentVersion)
+	resVer := NormalizeVersion(res.Version)
+	if res.Status != "failed" && resVer != "" && cur != "" && cur != "dev" && resVer != cur {
+		return nil
+	}
+	return &res
+}
+
 func NormalizeVersion(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" {

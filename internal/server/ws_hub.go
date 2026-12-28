@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	updatecheck "github.com/Jk-z-Box/cfnat-hub/internal/update"
 	"github.com/gorilla/websocket"
 )
 
@@ -719,6 +720,13 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				n.UpdateStage = "success"
 				n.UpdateMessage = "已成功升级至 " + authReq.Version
 				n.UpdateUpdatedAt = h.store.now()
+			} else if n.UpdateStage == "success" && n.UpdateTargetVersion != "" && normalizeVer(authReq.Version) != normalizeVer(n.UpdateTargetVersion) {
+				// Manual upgrade/downgrade superseded the previous OTA success record.
+				clearNodeOTAStatus(n)
+			} else if n.UpdateStage == "failed" && n.UpdateTargetVersion != "" &&
+				(normalizeVer(authReq.Version) == normalizeVer(n.UpdateTargetVersion) || updatecheck.IsNewer(authReq.Version, n.UpdateTargetVersion)) {
+				// Node eventually reached or surpassed the failed target version; keep failed alerts when still rolled back below target.
+				clearNodeOTAStatus(n)
 			}
 			if authReq.MinMBps > 0 {
 				n.MinMBps = authReq.MinMBps

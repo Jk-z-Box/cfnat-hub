@@ -310,36 +310,70 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 	return app
 }
 
+func (a *App) handleStartupOTAResult(res *nodeota.UpdateResult) {
+	if res == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if res.Status == "failed" {
+		a.logger.Error("上次远程 OTA 更新失败（已回滚）", "task_id", res.TaskID, "error", res.Error)
+		if a.hubClient != nil {
+			a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+				TaskID:        res.TaskID,
+				TargetVersion: res.Version,
+				Stage:         "failed",
+				Message:       "更新失败已回滚: " + res.Error,
+				UpdatedAt:     now,
+			})
+		}
+		a.broadcastState()
+		return
+	}
+	a.logger.Info("远程 OTA 更新完成", "task_id", res.TaskID, "version", res.Version)
+	if a.hubClient != nil {
+		a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+			TaskID:        res.TaskID,
+			TargetVersion: res.Version,
+			Stage:         "success",
+			Message:       "已成功升级至 " + a.version,
+			UpdatedAt:     now,
+		})
+	}
+	a.broadcastState()
+	time.AfterFunc(3*time.Minute+time.Second, a.broadcastState)
+}
+
 func (a *App) Run(ctx context.Context) error {
 	a.mu.Lock()
 	a.processCtx = ctx
 	a.runCtx = ctx
 	a.mu.Unlock()
 	a.ensureNodeIdentity()
-	if res := nodeota.ConsumeStartupResult(filepath.Dir(a.cfg.StateFile)); res != nil {
-		if res.Status == "failed" {
-			a.logger.Error("上次远程 OTA 更新失败（已回滚）", "task_id", res.TaskID, "error", res.Error)
-			if a.hubClient != nil {
-				a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
-					TaskID:        res.TaskID,
-					TargetVersion: res.Version,
-					Stage:         "failed",
-					Message:       "更新失败已回滚: " + res.Error,
-					UpdatedAt:     time.Now().UTC(),
-				})
+	stateDir := filepath.Dir(a.cfg.StateFile)
+	if res := nodeota.ConsumeFreshStartupResult(stateDir, a.version, 5*time.Minute); res != nil {
+		a.handleStartupOTAResult(res)
+	} else {
+		// Older apply-update.sh scripts sleep 3s after starting the service before writing update-result.json.
+		// Poll briefly so post-restart success/rollback results are never missed or left stale on disk.
+		go func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if res := nodeota.ConsumeFreshStartupResult(stateDir, a.version, 5*time.Minute); res != nil {
+						a.handleStartupOTAResult(res)
+						return
+					}
+					if time.Now().After(deadline) {
+						return
+					}
+				}
 			}
-		} else {
-			a.logger.Info("远程 OTA 更新完成", "task_id", res.TaskID, "version", res.Version)
-			if a.hubClient != nil {
-				a.hubClient.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
-					TaskID:        res.TaskID,
-					TargetVersion: res.Version,
-					Stage:         "success",
-					Message:       "已成功升级至 " + a.version,
-					UpdatedAt:     time.Now().UTC(),
-				})
-			}
-		}
+		}()
 	}
 	if a.hubClient != nil {
 		a.hubClient.Start(ctx)

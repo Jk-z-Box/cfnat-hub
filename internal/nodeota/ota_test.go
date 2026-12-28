@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
@@ -202,5 +203,54 @@ func TestConsumeStartupResult(t *testing.T) {
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatal("expected update-result.json to be removed after consumption")
+	}
+}
+
+func TestConsumeFreshStartupResult(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "update-result.json")
+
+	// 1. Fresh matching success is returned and deleted.
+	if err := os.WriteFile(p, []byte(`{"task_id":"t1","status":"success","version":"v1.13.5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := ConsumeFreshStartupResult(dir, "v1.13.5", 5*time.Minute)
+	if res == nil || res.TaskID != "t1" || res.Status != "success" {
+		t.Fatalf("expected fresh matching success, got %+v", res)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("expected file deleted after fresh read")
+	}
+
+	// 2. Stale ghost file (> maxAge) is discarded and deleted.
+	if err := os.WriteFile(p, []byte(`{"task_id":"t2","status":"success","version":"v1.13.5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if res := ConsumeFreshStartupResult(dir, "v1.13.5", 5*time.Minute); res != nil {
+		t.Fatalf("expected stale ghost result discarded, got %+v", res)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("expected stale ghost file removed")
+	}
+
+	// 3. Success report with mismatched version is discarded.
+	if err := os.WriteFile(p, []byte(`{"task_id":"t3","status":"success","version":"v1.4.2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := ConsumeFreshStartupResult(dir, "v1.13.5", 5*time.Minute); res != nil {
+		t.Fatalf("expected mismatched success discarded, got %+v", res)
+	}
+
+	// 4. Failure rollback report keeps reporting even when running version differs from target version.
+	if err := os.WriteFile(p, []byte(`{"task_id":"t4","status":"failed","version":"v1.13.5","error":"rollback"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res = ConsumeFreshStartupResult(dir, "v1.13.4", 5*time.Minute)
+	if res == nil || res.Status != "failed" || res.Error != "rollback" {
+		t.Fatalf("expected rollback failure preserved, got %+v", res)
 	}
 }

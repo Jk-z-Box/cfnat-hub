@@ -238,6 +238,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("/hub/ota/check", s.requireAuth(s.requirePost(s.handleHubOTACheck)))
 	m.HandleFunc("/hub/ota/push", s.requireAuth(s.requirePost(s.handleHubOTAPush)))
 	m.HandleFunc("/hub/ota/cancel_retry", s.requireAuth(s.requirePost(s.handleHubOTACancelRetry)))
+	m.HandleFunc("/hub/ota/dismiss", s.requireAuth(s.requirePost(s.handleHubOTADismiss)))
 	m.HandleFunc("/hub/ota/upload", s.requireAuth(s.requirePost(s.handleHubOTAUpload)))
 	m.HandleFunc("/hub/ota/custom/delete", s.requireAuth(s.requirePost(s.handleHubOTACustomDelete)))
 	m.HandleFunc("/panel/check_update", s.requireAuth(s.requirePost(s.handlePanelCheckUpdate)))

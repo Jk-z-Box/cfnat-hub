@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
+	updatecheck "github.com/Jk-z-Box/cfnat-hub/internal/update"
 )
 
 func testFakeELF(size int) []byte {
@@ -322,5 +324,92 @@ func TestAssetFallbackDecouplesWhenManifestMissing(t *testing.T) {
 	hasUpd, latestSrv := srv.ota.HasServerUpdate()
 	if hasUpd || latestSrv != "v1.13.3" {
 		t.Fatalf("expected server v1.13.3 NOT outdated, got has=%v latest=%s", hasUpd, latestSrv)
+	}
+}
+
+func TestOTAStatusLifecycleAndCleanup(t *testing.T) {
+	now := time.Now().UTC()
+
+	// 1. Visibility helper rules.
+	if !otaStatusVisible(&NodeRecord{Version: "v1.13.5", UpdateStage: "success", UpdateTargetVersion: "v1.13.5", UpdateUpdatedAt: now.Add(-1 * time.Minute)}, now) {
+		t.Fatal("expected fresh matching success visible")
+	}
+	if otaStatusVisible(&NodeRecord{Version: "v1.13.5", UpdateStage: "success", UpdateTargetVersion: "v1.13.5", UpdateUpdatedAt: now.Add(-4 * time.Minute)}, now) {
+		t.Fatal("expected success >3m hidden")
+	}
+	if otaStatusVisible(&NodeRecord{Version: "v1.13.4", UpdateStage: "success", UpdateTargetVersion: "v1.4.2", UpdateUpdatedAt: now}, now) {
+		t.Fatal("expected mismatched old success (v1.4.2 on v1.13.4 node) hidden")
+	}
+	if !otaStatusVisible(&NodeRecord{Version: "v1.13.4", UpdateStage: "failed", UpdateTargetVersion: "v1.13.5", UpdateUpdatedAt: now.Add(-24 * time.Hour)}, now) {
+		t.Fatal("expected failed rollback state visible until dismissed or upgraded")
+	}
+
+	// 2. Reconnect cleanup logic matches ws_hub.go.
+	srv, err := New(Options{DataDir: t.TempDir(), DisableSched: true, Version: "v1.13.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	rec, err := srv.hub.store.registerOrUpdateNode("n-life", "life-node", region.Region{Province: "广东省"}, "port", "127.0.0.1", "v1.13.4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) {
+		n.UpdateStage = "failed"
+		n.UpdateTargetVersion = "v1.13.5"
+		n.UpdateMessage = "boom"
+		n.UpdateUpdatedAt = now
+	})
+
+	// Staying below target keeps failed alert.
+	if n, _ := srv.hub.store.getNode(rec.NodeID); !(n.UpdateStage == "failed" && !updatecheck.IsNewer(n.Version, n.UpdateTargetVersion)) {
+		t.Fatalf("expected failed alert kept while below target, got %+v", n)
+	}
+
+	// 3. Dismiss endpoint rejects active stages and clears failed/success.
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) { n.UpdateStage = "restarting" })
+	req := httptest.NewRequest(http.MethodPost, "/hub/ota/dismiss", strings.NewReader("node_id="+rec.NodeID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	rr := httptest.NewRecorder()
+	srv.handleHubOTADismiss(rr, req)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when dismissing active OTA, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	_, _ = srv.hub.store.updateNode(rec.NodeID, func(n *NodeRecord) { n.UpdateStage = "failed" })
+	req = httptest.NewRequest(http.MethodPost, "/hub/ota/dismiss", strings.NewReader("node_id="+rec.NodeID))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	rr = httptest.NewRecorder()
+	srv.handleHubOTADismiss(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 when dismissing failed OTA, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if n, _ := srv.hub.store.getNode(rec.NodeID); n.UpdateStage != "" || n.UpdateTargetVersion != "" {
+		t.Fatalf("expected OTA fields cleared after dismiss, got stage=%q target=%q", n.UpdateStage, n.UpdateTargetVersion)
+	}
+
+	// 4. Duplicate success reports for the same target version are idempotent (no duplicate timestamp bump/alert).
+	t0 := now.Add(-10 * time.Second).Truncate(time.Second)
+	srv.ota.HandleNodeStatus(rec.NodeID, hubproto.NodeUpdateStatusPayload{
+		TaskID:        "task-dup",
+		TargetVersion: "v1.13.5",
+		Stage:         "success",
+		Message:       "已成功升级至 v1.13.5",
+		UpdatedAt:     t0,
+	})
+	first, _ := srv.hub.store.getNode(rec.NodeID)
+	srv.ota.HandleNodeStatus(rec.NodeID, hubproto.NodeUpdateStatusPayload{
+		TaskID:        "task-dup",
+		TargetVersion: "v1.13.5",
+		Stage:         "success",
+		Message:       "已成功升级至 v1.13.5",
+		UpdatedAt:     now,
+	})
+	second, _ := srv.hub.store.getNode(rec.NodeID)
+	if !second.UpdateUpdatedAt.Equal(first.UpdateUpdatedAt) {
+		t.Fatalf("expected duplicate same-target success to be idempotent, first=%v second=%v", first.UpdateUpdatedAt, second.UpdateUpdatedAt)
 	}
 }

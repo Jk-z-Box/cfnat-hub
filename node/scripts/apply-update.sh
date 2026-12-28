@@ -83,11 +83,11 @@ systemctl start cfnat.service >/dev/null 2>&1 || true
 sleep 3
 
 if ! systemctl is-active --quiet cfnat.service; then
+  write_result "failed" "new version failed to stay active, rolled back to previous binary" "${TARGET_VER}"
   if [ -f "${BACKUP_BIN}" ]; then
     install -m 0755 "${BACKUP_BIN}" "${INSTALL_BIN}"
     systemctl restart cfnat.service >/dev/null 2>&1 || true
   fi
-  write_result "failed" "new version failed to stay active, rolled back to previous binary" "${TARGET_VER}"
   rm -f "${STAGED}" "${REQ_JSON}"
   exit 1
 fi

@@ -36,8 +36,58 @@ var (
 	elfMagic     = []byte{0x7f, 'E', 'L', 'F'}
 	safeTagRe    = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 	validArches  = map[string]bool{"amd64": true, "arm64": true, "386": true}
-	pushSemLimit = 3
+	pushSemLimit         = 3
+	otaSuccessDisplayTTL = 3 * time.Minute
 )
+
+func clearNodeOTAStatus(n *NodeRecord) {
+	if n == nil {
+		return
+	}
+	n.UpdateTaskID = ""
+	n.UpdateTargetVersion = ""
+	n.UpdateStage = ""
+	n.UpdateMessage = ""
+	n.UpdateUpdatedAt = time.Time{}
+	n.UpdateRetryAttempt = 0
+	n.UpdateRetryMax = 0
+	n.UpdateRetryState = ""
+}
+
+func isActiveOTAStage(stage string) bool {
+	switch stage {
+	case "downloading", "verifying", "applying", "restarting":
+		return true
+	default:
+		return false
+	}
+}
+
+func otaStatusVisible(n *NodeRecord, now time.Time) bool {
+	if n == nil || n.UpdateStage == "" {
+		return false
+	}
+	if n.UpdateStage == "success" {
+		if n.UpdateTargetVersion != "" && n.Version != "" && normalizeVer(n.Version) != normalizeVer(n.UpdateTargetVersion) {
+			return false
+		}
+		if n.UpdateUpdatedAt.IsZero() || now.Sub(n.UpdateUpdatedAt) > otaSuccessDisplayTTL {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+func nodeLastOTASuccessTooltip(n *NodeRecord) string {
+	if n == nil || n.UpdateStage != "success" || n.UpdateUpdatedAt.IsZero() {
+		return ""
+	}
+	if n.UpdateTargetVersion != "" && n.Version != "" && normalizeVer(n.Version) != normalizeVer(n.UpdateTargetVersion) {
+		return ""
+	}
+	return "最近 OTA 成功: " + fmtTime(n.UpdateUpdatedAt)
+}
 
 type ghAsset struct {
 	Name               string `json:"name"`
@@ -1107,6 +1157,18 @@ func (m *otaManager) executeRetry(nodeID, expectedTask string) {
 
 // HandleNodeStatus processes live OTA progress updates reported by a node.
 func (m *otaManager) HandleNodeStatus(nodeID string, st hubproto.NodeUpdateStatusPayload) {
+	var alreadySameSuccess bool
+	if prev, ok := m.srv.hub.store.getNode(nodeID); ok && st.Stage == "success" && prev.UpdateStage == "success" {
+		if st.TargetVersion != "" && normalizeVer(prev.UpdateTargetVersion) == normalizeVer(st.TargetVersion) {
+			alreadySameSuccess = true
+		}
+	}
+	if alreadySameSuccess {
+		m.retryMu.Lock()
+		m.clearRetryLocked(nodeID)
+		m.retryMu.Unlock()
+		return
+	}
 	rec, _ := m.srv.hub.store.updateNode(nodeID, func(n *NodeRecord) {
 		if st.TaskID != "" {
 			n.UpdateTaskID = st.TaskID
@@ -1504,4 +1566,44 @@ func (s *Server) handlePanelSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.flashRedirect(w, r, fmt.Sprintf("管理端已更新至 %s，正在自动重启服务，请几秒后刷新页面。", ver), "/?tab=settings")
+}
+
+func (s *Server) handleHubOTADismiss(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	nodeID := strings.TrimSpace(r.FormValue("node_id"))
+	wantJSON := strings.Contains(r.Header.Get("Accept"), "application/json") || r.Header.Get("X-Requested-With") == "fetch"
+	if nodeID == "" {
+		if wantJSON {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少 node_id"})
+			return
+		}
+		s.flashRedirect(w, r, "缺少节点 ID。", "/?tab=nodes")
+		return
+	}
+	cur, ok := s.hub.store.getNode(nodeID)
+	if !ok {
+		if wantJSON {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "节点不存在"})
+			return
+		}
+		s.flashRedirect(w, r, "节点不存在。", "/?tab=nodes")
+		return
+	}
+	if isActiveOTAStage(cur.UpdateStage) {
+		if wantJSON {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "更新正在进行中，无法清除"})
+			return
+		}
+		s.flashRedirect(w, r, "更新正在进行中，无法清除状态。", "/?tab=nodes")
+		return
+	}
+	_, _ = s.hub.store.updateNode(nodeID, func(n *NodeRecord) {
+		clearNodeOTAStatus(n)
+	})
+	s.notifyAdminState()
+	if wantJSON {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	s.flashRedirect(w, r, "已清除节点 OTA 状态提示。", "/?tab=nodes")
 }

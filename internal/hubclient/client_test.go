@@ -3,6 +3,7 @@ package hubclient
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
@@ -110,5 +111,56 @@ func TestStatusChannelRemoteListsAndLastSync(t *testing.T) {
 	}
 	if got := st.ChannelRemoteLists[hubproto.ProviderGcore]; got.Blacklist != 0 || got.ForceTest != 2 || got.Exempt != 0 {
 		t.Fatalf("unexpected gcore counts: %+v", got)
+	}
+}
+
+func TestStatusOTASuccessTTLAndDismiss(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	c := New(nil, "v1.13.5", Callbacks{
+		GetConfig: func() config.Config { return cfg },
+	})
+
+	// Fresh success is visible with UpdateUpdatedAt.
+	c.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+		TaskID:        "t1",
+		TargetVersion: "v1.13.5",
+		Stage:         "success",
+		Message:       "已成功升级至 v1.13.5",
+		UpdatedAt:     time.Now().UTC(),
+	})
+	st := c.Status()
+	if st.UpdateStage != "success" || st.UpdateTargetVersion != "v1.13.5" || st.UpdateUpdatedAt == "" {
+		t.Fatalf("expected fresh success visible, got %+v", st)
+	}
+
+	// Success older than 3 minutes auto-hides.
+	c.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+		TaskID:        "t1",
+		TargetVersion: "v1.13.5",
+		Stage:         "success",
+		Message:       "已成功升级至 v1.13.5",
+		UpdatedAt:     time.Now().UTC().Add(-4 * time.Minute),
+	})
+	st = c.Status()
+	if st.UpdateStage != "" || st.UpdateTargetVersion != "" || st.UpdateUpdatedAt != "" {
+		t.Fatalf("expected expired success hidden, got stage=%q target=%q at=%q", st.UpdateStage, st.UpdateTargetVersion, st.UpdateUpdatedAt)
+	}
+
+	// Failed state stays visible even after TTL until dismissed.
+	c.SetStartupUpdateResult(hubproto.NodeUpdateStatusPayload{
+		TaskID:        "t2",
+		TargetVersion: "v1.13.5",
+		Stage:         "failed",
+		Message:       "rollback",
+		UpdatedAt:     time.Now().UTC().Add(-2 * time.Hour),
+	})
+	if st = c.Status(); st.UpdateStage != "failed" {
+		t.Fatalf("expected failed state retained past TTL, got %q", st.UpdateStage)
+	}
+
+	c.DismissUpdateStatus()
+	if st = c.Status(); st.UpdateStage != "" || st.UpdateMessage != "" {
+		t.Fatalf("expected dismissed state cleared, got stage=%q msg=%q", st.UpdateStage, st.UpdateMessage)
 	}
 }

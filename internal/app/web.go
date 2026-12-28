@@ -57,6 +57,7 @@ func (a *App) serveWeb(ctx context.Context, ready chan<- error) error {
 	mux.HandleFunc("/cfnat/hub/config", ws.requireAuth(ws.handleHubConfig))
 	mux.HandleFunc("/cfnat/hub/ip-sources", ws.requireAuth(ws.handleHubIPSources))
 	mux.HandleFunc("/cfnat/hub/sync", ws.requireAuth(ws.handleHubSync))
+	mux.HandleFunc("/cfnat/hub/ota-dismiss", ws.requireAuth(ws.handleHubOTADismiss))
 	mux.HandleFunc("/cfnat/hub/disconnect", ws.requireAuth(ws.handleHubDisconnect))
 	mux.HandleFunc("/shodan/save", ws.requireAuth(ws.handleShodanSave))
 	mux.HandleFunc("/shodan/fetch", ws.requireAuth(ws.handleShodanFetch))
@@ -1322,6 +1323,13 @@ function toggleHubMode() {
   if (tw) tw.style.display = cdn ? 'none' : '';
   if (hl) hl.textContent = cdn ? '管理端域名（不含 https）' : '管理端 IP / 域名';
 }
+let _nodeOTAHideTimer = null;
+async function dismissNodeOTAPill() {
+  if (_nodeOTAHideTimer) { clearTimeout(_nodeOTAHideTimer); _nodeOTAHideTimer = null; }
+  const otaPill = document.getElementById('hub-ota-pill');
+  if (otaPill) otaPill.style.display = 'none';
+  try { await fetch('/cfnat/hub/ota-dismiss', { method: 'POST', headers: { 'Accept': 'application/json' } }); } catch (e) {}
+}
 function renderHubStatus(h) {
   if (!h) return;
   const stMap = { disabled: '未启用', unpaired: '待口令对接', connecting: '连接中', connected: '已连接', reconnecting: '重连中', auth_failed: '认证失败', disconnected: '已断开', error: '错误' };
@@ -1349,10 +1357,39 @@ function renderHubStatus(h) {
   }
   const otaPill = document.getElementById('hub-ota-pill');
   if (otaPill) {
+    if (_nodeOTAHideTimer) { clearTimeout(_nodeOTAHideTimer); _nodeOTAHideTimer = null; }
     const otaMap = { downloading: '更新下载中', verifying: '校验安装包', applying: '正在替换', restarting: '重启升级中', success: '更新完成', failed: '更新失败' };
-    if (h.update_stage) {
+    let showOTA = !!h.update_stage;
+    if (showOTA && h.update_stage === 'success' && h.update_updated_at) {
+      const ts = Date.parse(h.update_updated_at);
+      if (!Number.isNaN(ts)) {
+        const remain = ts + 180000 - Date.now();
+        if (remain <= 0) {
+          showOTA = false;
+        } else {
+          _nodeOTAHideTimer = setTimeout(() => {
+            _nodeOTAHideTimer = null;
+            const el = document.getElementById('hub-ota-pill');
+            if (el) el.style.display = 'none';
+          }, remain);
+        }
+      }
+    }
+    if (showOTA) {
       otaPill.style.display = '';
-      otaPill.textContent = (otaMap[h.update_stage] || h.update_stage) + (h.update_target_version ? (' ' + h.update_target_version) : '');
+      otaPill.textContent = '';
+      const label = document.createElement('span');
+      label.textContent = (otaMap[h.update_stage] || h.update_stage) + (h.update_target_version ? (' ' + h.update_target_version) : '');
+      otaPill.appendChild(label);
+      if (h.update_stage === 'success' || h.update_stage === 'failed') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = '×';
+        btn.title = '关闭提示';
+        btn.style.cssText = 'border:0;background:transparent;color:inherit;padding:0 0 0 6px;font-size:14px;line-height:1;cursor:pointer;font-weight:700';
+        btn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); dismissNodeOTAPill(); });
+        otaPill.appendChild(btn);
+      }
       otaPill.title = h.update_message || '';
       otaPill.className = 'pill ' + (h.update_stage === 'failed' ? 'pill-err' : (h.update_stage === 'success' ? 'pill-ok' : 'pill-warn'));
     } else {

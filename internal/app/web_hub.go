@@ -260,6 +260,18 @@ func (w *webServer) handleHubSync(rw http.ResponseWriter, r *http.Request) {
 	w.redirect(rw, "已向管理端发起立即同步请求。")
 }
 
+func (w *webServer) handleHubOTADismiss(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeWebJSON(rw, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if w.app.hubClient != nil {
+		w.app.hubClient.DismissUpdateStatus()
+	}
+	w.app.broadcastState()
+	writeWebJSON(rw, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (w *webServer) handleHubDisconnect(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.redirect(rw, "请求方法无效。")

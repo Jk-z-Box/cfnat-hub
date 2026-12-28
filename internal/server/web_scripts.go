@@ -1506,6 +1506,90 @@ async function rnAction(action) {
     showRNBanner('err', '操作请求失败：' + e);
   }
 }
+const _otaAutoHideTimers = {};
+function clearNodeOTATimer(nodeID) {
+  if (_otaAutoHideTimers[nodeID]) {
+    clearTimeout(_otaAutoHideTimers[nodeID]);
+    delete _otaAutoHideTimers[nodeID];
+  }
+}
+function scheduleNodeOTAAutoHide(otaEl, nodeID, expMS) {
+  clearNodeOTATimer(nodeID);
+  const remain = expMS - Date.now();
+  if (remain <= 0) {
+    otaEl.style.display = 'none';
+    otaEl.removeAttribute('data-ota-expires-at');
+    return false;
+  }
+  otaEl.setAttribute('data-ota-expires-at', String(expMS));
+  _otaAutoHideTimers[nodeID] = setTimeout(() => {
+    delete _otaAutoHideTimers[nodeID];
+    otaEl.style.display = 'none';
+    otaEl.removeAttribute('data-ota-expires-at');
+  }, remain);
+  return true;
+}
+async function dismissNodeOTA(nodeID) {
+  clearNodeOTATimer(nodeID);
+  const row = document.querySelector('[data-node-live="' + CSS.escape(nodeID) + '"]');
+  const ota = row ? row.querySelector('[data-nm="ota"]') : null;
+  try {
+    const resp = await fetch('/hub/ota/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json', 'X-Requested-With': 'fetch' },
+      body: 'node_id=' + encodeURIComponent(nodeID)
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) {
+      showToast('error', (d && d.error) || '清除 OTA 提示失败');
+      return;
+    }
+    if (ota) {
+      ota.style.display = 'none';
+      ota.innerHTML = '';
+      ota.removeAttribute('data-ota-expires-at');
+    }
+  } catch (e) {
+    showToast('error', '清除 OTA 提示失败：' + e);
+  }
+}
+function renderNodeOTAEl(ota, nodeID, n) {
+  if (!ota) return;
+  clearNodeOTATimer(nodeID);
+  if (!n.update_stage) {
+    ota.style.display = 'none';
+    ota.innerHTML = '';
+    ota.removeAttribute('data-ota-expires-at');
+    return;
+  }
+  const dismissHTML = ' <button type="button" onclick="dismissNodeOTA(' + escHTML(JSON.stringify(nodeID)) + ')" title="清除提示" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 3px;font-weight:700;">×</button>';
+  if (n.update_stage === 'success') {
+    const expMS = n.update_updated_at_unix ? (n.update_updated_at_unix * 1000 + 180000) : 0;
+    if (expMS && !scheduleNodeOTAAutoHide(ota, nodeID, expMS)) return;
+    const tv = n.update_target_version || n.version || '';
+    ota.style.display = '';
+    ota.innerHTML = '<span class="badge on">OTA 成功</span> 已升级至 ' + escHTML(tv) + dismissHTML;
+    return;
+  }
+  ota.removeAttribute('data-ota-expires-at');
+  if (n.update_stage === 'failed') {
+    ota.style.display = '';
+    ota.innerHTML = '<span class="badge off">OTA 失败' + (n.update_target_version ? ' ' + escHTML(n.update_target_version) : '') + '</span> ' + escHTML(n.update_message || '') + dismissHTML;
+    return;
+  }
+  const retryTag = (n.update_retry_attempt > 0 && n.update_retry_max > 0) ? ' · 重试 ' + n.update_retry_attempt + '/' + n.update_retry_max : '';
+  ota.style.display = '';
+  ota.innerHTML = '<span class="badge warn">OTA:' + escHTML(n.update_stage_label || n.update_stage) + (n.update_target_version ? ' ' + escHTML(n.update_target_version) : '') + escHTML(retryTag) + '</span> ' + escHTML(n.update_message || '');
+}
+function initOTAAutoHideTimers() {
+  document.querySelectorAll('[data-node-live]').forEach(row => {
+    const nodeID = row.getAttribute('data-node-live');
+    const ota = row.querySelector('[data-nm="ota"][data-ota-expires-at]');
+    if (!nodeID || !ota) return;
+    const expMS = parseInt(ota.getAttribute('data-ota-expires-at') || '0', 10);
+    if (expMS > 0) scheduleNodeOTAAutoHide(ota, nodeID, expMS);
+  });
+}
 function escHTML(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -1605,19 +1689,17 @@ function applyAdminSnapshot(s) {
     }
     const ls = row.querySelector('[data-nm="seen"]');
     if (ls) ls.textContent = n.last_seen_at || '-';
-    const ota = row.querySelector('[data-nm="ota"]');
-    if (ota) {
-      if (n.update_stage) {
-        let cls = 'badge warn';
-        if (n.update_stage === 'success') cls = 'badge on';
-        else if (n.update_stage === 'failed') cls = 'badge off';
-        const retryTag = (n.update_retry_attempt > 0 && n.update_retry_max > 0) ? ' · 重试 ' + n.update_retry_attempt + '/' + n.update_retry_max : '';
-        ota.style.display = '';
-        ota.innerHTML = '<span class="' + cls + '">OTA:' + escHTML(n.update_stage_label || n.update_stage) + (n.update_target_version ? ' ' + escHTML(n.update_target_version) : '') + escHTML(retryTag) + '</span> ' + escHTML(n.update_message || '');
-      } else {
-        ota.style.display = 'none';
+    const verEl = row.querySelector('[data-nm="ver"]');
+    if (verEl) {
+      if (n.version) {
+        verEl.textContent = n.version;
+        verEl.style.display = '';
       }
+      if (n.last_ota_success_tooltip) verEl.title = n.last_ota_success_tooltip;
+      else verEl.removeAttribute('title');
     }
+    const ota = row.querySelector('[data-nm="ota"]');
+    if (ota) renderNodeOTAEl(ota, n.node_id, n);
     const cancelBtn = row.querySelector('[data-nm="cancel-retry"]');
     if (cancelBtn) {
       cancelBtn.style.display = (n.update_retry_state === 'waiting_retry' || n.update_retry_state === 'waiting_online') ? 'inline-block' : 'none';
@@ -1846,6 +1928,7 @@ function renderNodeRegionPolicyJS(n) {
     setTimeout(connect, retryDelay);
     retryDelay = Math.min(retryDelay * 2, 15000);
   }
+  initOTAAutoHideTimers();
   connect();
 })();
 </script>`)

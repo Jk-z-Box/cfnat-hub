@@ -530,9 +530,11 @@ type adminNodeLive struct {
 	UpdateStageLabel     string  `json:"update_stage_label"`
 	UpdateTargetVersion  string  `json:"update_target_version"`
 	UpdateMessage        string  `json:"update_message"`
-	UpdateRetryAttempt   int     `json:"update_retry_attempt"`
-	UpdateRetryMax       int     `json:"update_retry_max"`
-	UpdateRetryState     string  `json:"update_retry_state"`
+	UpdateRetryAttempt    int                                    `json:"update_retry_attempt"`
+	UpdateRetryMax        int                                    `json:"update_retry_max"`
+	UpdateRetryState      string                                 `json:"update_retry_state"`
+	UpdateUpdatedAtUnix   int64                                  `json:"update_updated_at_unix,omitempty"`
+	LastOTASuccessTooltip string                                 `json:"last_ota_success_tooltip,omitempty"`
 	RegionPolicyVersion  int64                                  `json:"region_policy_version"`
 	RegionPolicyError    string                                 `json:"region_policy_error"`
 	RegionPolicyVersions map[string]int64                       `json:"region_policy_versions,omitempty"`
@@ -617,24 +619,38 @@ func (h *adminWSHub) buildSnapshot() adminSnapshot {
 		}
 	}
 
+	now := s.hub.store.now()
 	nodeLives := make([]adminNodeLive, 0, len(nodes))
 	for _, n := range nodes {
+		updStage, updLabel, updTarget, updMsg := "", "", "", ""
+		var updAtUnix int64
+		if otaStatusVisible(n, now) {
+			updStage = n.UpdateStage
+			updLabel = otaStageLabel(n.UpdateStage)
+			updTarget = n.UpdateTargetVersion
+			updMsg = n.UpdateMessage
+			if !n.UpdateUpdatedAt.IsZero() {
+				updAtUnix = n.UpdateUpdatedAt.Unix()
+			}
+		}
 		nodeLives = append(nodeLives, adminNodeLive{
-			NodeID:               n.NodeID,
-			DeviceName:           n.DeviceName,
-			Online:               onlineMap[n.NodeID],
-			Enabled:              n.Enabled,
-			Version:              n.Version,
-			RegionLabel:          n.Region.DisplayLabel(),
-			RegionKey:            n.Region.Key(),
-			LastSeenAt:           fmtTime(n.LastSeenAt),
-			UpdateStage:          n.UpdateStage,
-			UpdateStageLabel:     otaStageLabel(n.UpdateStage),
-			UpdateTargetVersion:  n.UpdateTargetVersion,
-			UpdateMessage:        n.UpdateMessage,
-			UpdateRetryAttempt:   n.UpdateRetryAttempt,
-			UpdateRetryMax:       n.UpdateRetryMax,
-			UpdateRetryState:     n.UpdateRetryState,
+			NodeID:                n.NodeID,
+			DeviceName:            n.DeviceName,
+			Online:                onlineMap[n.NodeID],
+			Enabled:               n.Enabled,
+			Version:               n.Version,
+			RegionLabel:           n.Region.DisplayLabel(),
+			RegionKey:             n.Region.Key(),
+			LastSeenAt:            fmtTime(n.LastSeenAt),
+			UpdateStage:           updStage,
+			UpdateStageLabel:      updLabel,
+			UpdateTargetVersion:   updTarget,
+			UpdateMessage:         updMsg,
+			UpdateRetryAttempt:    n.UpdateRetryAttempt,
+			UpdateRetryMax:        n.UpdateRetryMax,
+			UpdateRetryState:      n.UpdateRetryState,
+			UpdateUpdatedAtUnix:   updAtUnix,
+			LastOTASuccessTooltip: nodeLastOTASuccessTooltip(n),
 			RegionPolicyVersion:  n.RegionPolicyVersion,
 			RegionPolicyError:    n.RegionPolicyError,
 			RegionPolicyVersions: n.RegionPolicyVersions,

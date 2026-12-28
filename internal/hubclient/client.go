@@ -28,6 +28,8 @@ const (
 	writeWait    = 10 * time.Second
 )
 
+const otaSuccessDisplayTTL = 3 * time.Minute
+
 var nonSlugRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
 
 func profileSlug(name string) string {
@@ -99,6 +101,7 @@ type Status struct {
 	UpdateStage          string                    `json:"update_stage,omitempty"`
 	UpdateTargetVersion  string                    `json:"update_target_version,omitempty"`
 	UpdateMessage        string                    `json:"update_message,omitempty"`
+	UpdateUpdatedAt      string                    `json:"update_updated_at,omitempty"`
 }
 
 // Callbacks connects hubclient to the node App.
@@ -146,6 +149,7 @@ type Client struct {
 	updateStage          string
 	updateTargetVersion  string
 	updateMessage        string
+	updateUpdatedAt      time.Time
 	pendingStartupUpdate *hubproto.NodeUpdateStatusPayload
 }
 
@@ -403,6 +407,15 @@ func (c *Client) Status() Status {
 			Exempt:    len(src.RemoteExempt),
 		}
 	}
+	updStage := c.updateStage
+	updTarget := c.updateTargetVersion
+	updMsg := c.updateMessage
+	updAt := ""
+	if updStage == "success" && !c.updateUpdatedAt.IsZero() && time.Since(c.updateUpdatedAt) > otaSuccessDisplayTTL {
+		updStage, updTarget, updMsg = "", "", ""
+	} else if !c.updateUpdatedAt.IsZero() {
+		updAt = c.updateUpdatedAt.UTC().Format(time.RFC3339)
+	}
 	return Status{
 		Enabled:              cfg.Enabled,
 		Paired:               strings.TrimSpace(cfg.NodeToken) != "",
@@ -435,22 +448,24 @@ func (c *Client) Status() Status {
 		Arch:                 rt.Arch,
 		InitSystem:           rt.InitSystem,
 		OTAReady:             rt.OTAReady,
-		UpdateStage:          c.updateStage,
-		UpdateTargetVersion:  c.updateTargetVersion,
-		UpdateMessage:        c.updateMessage,
+		UpdateStage:          updStage,
+		UpdateTargetVersion:  updTarget,
+		UpdateMessage:        updMsg,
+		UpdateUpdatedAt:      updAt,
 	}
 }
 
 // ReportUpdateStatus sends OTA progress to the management server and caches it locally for Web UI.
 func (c *Client) ReportUpdateStatus(st hubproto.NodeUpdateStatusPayload) {
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now().UTC()
+	}
 	c.mu.Lock()
 	c.updateStage = st.Stage
 	c.updateTargetVersion = st.TargetVersion
 	c.updateMessage = st.Message
+	c.updateUpdatedAt = st.UpdatedAt
 	c.mu.Unlock()
-	if st.UpdatedAt.IsZero() {
-		st.UpdatedAt = time.Now().UTC()
-	}
 	c.sendEnvelope(hubproto.TypeNodeUpdateStatus, st)
 }
 
@@ -464,6 +479,7 @@ func (c *Client) SetStartupUpdateResult(st hubproto.NodeUpdateStatusPayload) {
 	c.updateStage = st.Stage
 	c.updateTargetVersion = st.TargetVersion
 	c.updateMessage = st.Message
+	c.updateUpdatedAt = st.UpdatedAt
 	connected := c.connected
 	if !connected {
 		cp := st
@@ -475,6 +491,16 @@ func (c *Client) SetStartupUpdateResult(st hubproto.NodeUpdateStatusPayload) {
 	if connected {
 		c.sendEnvelope(hubproto.TypeNodeUpdateStatus, st)
 	}
+}
+
+// DismissUpdateStatus clears the cached OTA status pill shown in the node Web UI.
+func (c *Client) DismissUpdateStatus() {
+	c.mu.Lock()
+	c.updateStage = ""
+	c.updateTargetVersion = ""
+	c.updateMessage = ""
+	c.updateUpdatedAt = time.Time{}
+	c.mu.Unlock()
 }
 
 // AllSelectedProfiles returns the deduplicated union of SelectedProfiles across all CDN channels.
