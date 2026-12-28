@@ -116,12 +116,12 @@ func TestValidateRegionNodePolicyAlignedBounds(t *testing.T) {
 		BlacklistFailThreshold:   &thr5,
 		BlacklistFailWindowHours: &win0,
 	}
-	if err := validateRegionNodePolicy(p); err != nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudflare, p); err != nil {
 		t.Fatalf("expected aligned policy bounds to pass: %v", err)
 	}
 	thr6 := 6
 	p.BlacklistFailThreshold = &thr6
-	if err := validateRegionNodePolicy(p); err == nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudflare, p); err == nil {
 		t.Fatalf("expected blacklist_fail_threshold=6 to fail")
 	}
 
@@ -147,7 +147,7 @@ func TestValidateRegionNodePolicyAlignedBounds(t *testing.T) {
 		ExemptMaxPoolSize:            &exMaxPool,
 		ExemptStandbyRefreshInterval: &standbyIv,
 	}
-	if err := validateRegionNodePolicy(p9); err != nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFront, p9); err != nil {
 		t.Fatalf("expected 9 new policy fields valid, got: %v", err)
 	}
 	if *p9.IPSampleMode != "per_subnet" || *p9.ExemptStandbyRefreshInterval != "0s" {
@@ -158,18 +158,43 @@ func TestValidateRegionNodePolicyAlignedBounds(t *testing.T) {
 	}
 	badMode := "bogus"
 	pBad := &hubproto.RegionNodePolicy{IPSampleMode: &badMode}
-	if err := validateRegionNodePolicy(pBad); err == nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFront, pBad); err == nil {
 		t.Fatal("expected invalid ip_sample_mode rejected")
 	}
 	badCap := 1001
 	pBad = &hubproto.RegionNodePolicy{ExemptMaxPoolSize: &badCap}
-	if err := validateRegionNodePolicy(pBad); err == nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFront, pBad); err == nil {
 		t.Fatal("expected exempt_max_pool_size=1001 rejected")
 	}
 	badIv := "30s"
 	pBad = &hubproto.RegionNodePolicy{ExemptStandbyRefreshInterval: &badIv}
-	if err := validateRegionNodePolicy(pBad); err == nil {
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFront, pBad); err == nil {
 		t.Fatal("expected exempt_standby_refresh_interval=30s rejected")
+	}
+
+	// Verify IPv6 channel policy validates SampleSubnetBits in 32..64.
+	bits48 := 48
+	pV6 := &hubproto.RegionNodePolicy{SampleSubnetBits: &bits48}
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFrontV6, pV6); err != nil {
+		t.Fatalf("expected cloudfront_v6 sample_subnet_bits=48 valid, got: %v", err)
+	}
+	bits24 := 24
+	pV6Bad := &hubproto.RegionNodePolicy{SampleSubnetBits: &bits24}
+	if err := validateRegionNodePolicy(hubproto.ProviderCloudFrontV6, pV6Bad); err == nil {
+		t.Fatal("expected cloudfront_v6 sample_subnet_bits=24 rejected")
+	}
+
+	// Verify old-node isolation gate for cloudfront_v6.
+	oldMulti := &NodeRecord{Capabilities: []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapMultiCDN}}
+	if nodeSupportsChannel(oldMulti, hubproto.ProviderCloudFrontV6) {
+		t.Fatal("CapMultiCDN-only node must NOT receive cloudfront_v6")
+	}
+	if !nodeSupportsChannel(oldMulti, hubproto.ProviderCloudFront) || !nodeSupportsChannel(oldMulti, hubproto.ProviderGcore) {
+		t.Fatal("CapMultiCDN node must continue supporting cloudfront and gcore")
+	}
+	newV6 := &NodeRecord{Capabilities: []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapMultiCDN, hubproto.CapCloudFrontV6}}
+	if !nodeSupportsChannel(newV6, hubproto.ProviderCloudFrontV6) {
+		t.Fatal("CapCloudFrontV6 node must support cloudfront_v6")
 	}
 }
 

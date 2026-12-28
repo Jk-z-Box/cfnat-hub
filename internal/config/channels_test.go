@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -197,5 +198,62 @@ func TestExemptTwoTierPoolConfigRoundTripAndValidation(t *testing.T) {
 	bad.PostPoolSpeedTest.ExemptStandbyRefreshInterval = Duration(30 * 1e9)
 	if err := bad.Validate(); err == nil {
 		t.Fatal("expected error when exempt_standby_refresh_interval < 1m")
+	}
+}
+
+func TestCloudFrontV6ChannelDefaultsAndDualStackDNS(t *testing.T) {
+	cfg := Defaults()
+	cfg.EnsureChannels()
+	v6 := cfg.ChannelView(hubproto.ProviderCloudFrontV6)
+	if v6.IPVersion != 6 || v6.Listen != "0.0.0.0:1237" || v6.SampleSubnetBits != 48 || v6.IPSampleMode != "per_subnet" {
+		t.Fatalf("unexpected cloudfront_v6 defaults: v=%d listen=%s bits=%d mode=%s", v6.IPVersion, v6.Listen, v6.SampleSubnetBits, v6.IPSampleMode)
+	}
+	if cfg.ChannelEnabled(hubproto.ProviderCloudFrontV6) {
+		t.Fatal("cloudfront_v6 must default to disabled for IPv4-only nodes")
+	}
+
+	// Same subdomain allowed for dual-stack A (cloudfront) + AAAA (cloudfront_v6).
+	v4 := cfg.ChannelView(hubproto.ProviderCloudFront)
+	v4.DNS.Enabled = true
+	v4.DNS.ZoneID = "0123456789abcdef0123456789abcdef"
+	v4.DNS.RecordName = "aws.example.com"
+	v4.DNS.RecordType = "auto"
+	v6.DNS.Enabled = true
+	v6.DNS.ZoneID = "0123456789abcdef0123456789abcdef"
+	v6.DNS.RecordName = "aws.example.com"
+	v6.DNS.RecordType = "auto"
+	cfg.SetChannelFromView(hubproto.ProviderCloudFront, v4)
+	cfg.SetChannelFromView(hubproto.ProviderCloudFrontV6, v6)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected dual-stack A + AAAA on same subdomain valid, got: %v", err)
+	}
+
+	// IPv6 SampleSubnetBits=24 must be rejected; 48 and 64 valid.
+	v6.SampleSubnetBits = 24
+	cfg.SetChannelFromView(hubproto.ProviderCloudFrontV6, v6)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected IPv6 sample_subnet_bits=24 rejected")
+	}
+	v6.SampleSubnetBits = 64
+	cfg.SetChannelFromView(hubproto.ProviderCloudFrontV6, v6)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected IPv6 sample_subnet_bits=64 valid, got: %v", err)
+	}
+
+	// Partial JSON stub {"channels":{"cloudfront_v6":{"enabled":true}}} must inherit ALL optimal defaults.
+	stubPath := filepath.Join(t.TempDir(), "stub.json")
+	if err := os.WriteFile(stubPath, []byte(`{"channels":{"cloudfront_v6":{"enabled":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubCfg, err := Load(stubPath)
+	if err != nil {
+		t.Fatalf("load stub: %v", err)
+	}
+	sv := stubCfg.ChannelView(hubproto.ProviderCloudFrontV6)
+	if !stubCfg.ChannelEnabled(hubproto.ProviderCloudFrontV6) || !sv.RandomIPs || !sv.ScanUnlimitedCandidates ||
+		sv.SampleSubnetBits != 48 || sv.ScanTCPTimeoutMS != 800 || sv.MaxIPsPerSubnet != 1 ||
+		sv.PoolSize != 15 || sv.Concurrency != 200 || sv.PostPoolSpeedTest.MinMBps != 5 ||
+		sv.PostPoolSpeedTest.ExemptMaxPoolSize != 15 || len(sv.IPSources) != 3 {
+		t.Fatalf("partial stub did not inherit full cloudfront_v6 defaults: %+v", sv)
 	}
 }

@@ -201,6 +201,21 @@ func (h *wsHub) CallNodeRPC(ctx context.Context, nodeID, method string, params a
 	return h.CallNodeRPCChannel(ctx, nodeID, "", method, params)
 }
 
+func nodeSupportsChannel(node *NodeRecord, ch string) bool {
+	if node == nil {
+		return false
+	}
+	p := hubproto.NormalizeProvider(ch)
+	switch p {
+	case hubproto.ProviderCloudflare:
+		return true
+	case hubproto.ProviderCloudFrontV6:
+		return node.HasCapability(hubproto.CapCloudFrontV6)
+	default:
+		return node.HasCapability(hubproto.CapMultiCDN)
+	}
+}
+
 func (h *wsHub) CallNodeRPCChannel(ctx context.Context, nodeID, channel, method string, params any) (hubproto.NodeRPCResponsePayload, error) {
 	h.mu.RLock()
 	c := h.clients[nodeID]
@@ -216,7 +231,10 @@ func (h *wsHub) CallNodeRPCChannel(ctx context.Context, nodeID, channel, method 
 		return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本较旧，请先升级节点至 v1.5.0")
 	}
 	ch := hubproto.NormalizeProvider(channel)
-	if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+	if !nodeSupportsChannel(node, ch) {
+		if ch == hubproto.ProviderCloudFrontV6 {
+			return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本不支持 CloudFront IPv6 通道，请先升级节点至 v1.13.9+")
+		}
 		return hubproto.NodeRPCResponsePayload{}, errors.New("该节点版本不支持多 CDN 通道，请先升级节点")
 	}
 	reqID, err := hubproto.RandomHex(8)
@@ -306,7 +324,7 @@ func (h *wsHub) BroadcastRegionConfig(regionKey string) int {
 		if !node.RegionConfigAllowed() || !node.HasCapability(hubproto.CapRegionConfig) {
 			continue
 		}
-		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+		if !nodeSupportsChannel(node, ch) {
 			continue
 		}
 		if c.enqueue(data) {
@@ -329,7 +347,7 @@ func (h *wsHub) pushRegionConfigToNode(nodeID string) bool {
 	}
 	sent := false
 	for _, ch := range hubproto.AllProviders {
-		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+		if !nodeSupportsChannel(node, ch) {
 			continue
 		}
 		rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
@@ -467,7 +485,7 @@ func (h *wsHub) BroadcastRegionLists(regionKey string) {
 		if !node.Region.IsSet() || node.Region.Key() != baseKey {
 			continue
 		}
-		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+		if !nodeSupportsChannel(node, ch) {
 			continue
 		}
 		c.enqueue(msg)
@@ -495,7 +513,7 @@ func (h *wsHub) pushRegionListsToNode(nodeID string) {
 		return
 	}
 	for _, ch := range hubproto.AllProviders {
-		if ch != hubproto.ProviderCloudflare && !node.HasCapability(hubproto.CapMultiCDN) {
+		if !nodeSupportsChannel(node, ch) {
 			continue
 		}
 		rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
@@ -812,9 +830,12 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	client.sendJSON(hubproto.TypeAuthOK, okPayload)
 
-	// Push secondary CDN channel lists & enabled policies ONLY to multi_cdn-capable nodes.
-	if node.Region.IsSet() && node.HasCapability(hubproto.CapMultiCDN) {
-		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	// Push secondary CDN channel lists & enabled policies ONLY to capable nodes.
+	if node.Region.IsSet() {
+		for _, ch := range hubproto.SecondaryProviders {
+			if !nodeSupportsChannel(node, ch) {
+				continue
+			}
 			rk := hubproto.RegionProviderKey(node.Region.Key(), ch)
 			if node.AllowDownload {
 				if h.store.hasRegionKey(rk) {
@@ -885,7 +906,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if updated.Region.IsSet() && updated.Region.Key() != oldRegionKey {
 				for _, ch := range hubproto.AllProviders {
-					if ch != hubproto.ProviderCloudflare && !updated.HasCapability(hubproto.CapMultiCDN) {
+					if !nodeSupportsChannel(updated, ch) {
 						continue
 					}
 					rk := hubproto.RegionProviderKey(updated.Region.Key(), ch)

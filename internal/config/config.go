@@ -1593,7 +1593,7 @@ func (c *Config) normalizeProbeModes() {
 	c.HealthProbeMode = normalizeProbeMode(c.HealthProbeMode)
 	c.RecoveryProbeMode = normalizeProbeMode(c.RecoveryProbeMode)
 	c.PostPoolSpeedTest.ExemptProbeMode = normalizeProbeMode(c.PostPoolSpeedTest.ExemptProbeMode)
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		if c.Channels == nil || c.Channels[ch] == nil {
 			continue
 		}
@@ -1696,7 +1696,7 @@ func (c *Config) Validate() error {
 	// Only validate secondary channels and cross-channel conflicts on top-level master Config.
 	if c.Provider == hubproto.ProviderCloudflare && len(c.Channels) > 0 {
 		c.EnsureChannels()
-		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		for _, ch := range hubproto.SecondaryProviders {
 			view := c.ChannelView(ch)
 			if err := validateChannelConfig(ch, &view); err != nil {
 				return err

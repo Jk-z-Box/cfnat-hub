@@ -55,12 +55,14 @@ const (
 	CapRegionConfig = "region_config"
 	CapLiveStream   = "live_stream"
 	CapMultiCDN     = "multi_cdn"
+	CapCloudFrontV6 = "cloudfront_v6"
 
 	// CDN provider / channel identifiers.
-	ProviderCloudflare = "cloudflare"
-	ProviderCloudFront = "cloudfront"
-	ProviderGcore      = "gcore"
-	ChannelSystem      = "system"
+	ProviderCloudflare   = "cloudflare"
+	ProviderCloudFront   = "cloudfront"
+	ProviderCloudFrontV6 = "cloudfront_v6"
+	ProviderGcore        = "gcore"
+	ChannelSystem        = "system"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -174,11 +176,16 @@ func CleanHost(raw string) string {
 }
 
 // AllProviders lists all supported CDN providers in display order.
-var AllProviders = []string{ProviderCloudflare, ProviderCloudFront, ProviderGcore}
+var AllProviders = []string{ProviderCloudflare, ProviderCloudFront, ProviderCloudFrontV6, ProviderGcore}
+
+// SecondaryProviders lists non-primary CDN channels stored under Config.Channels.
+var SecondaryProviders = []string{ProviderCloudFront, ProviderCloudFrontV6, ProviderGcore}
 
 // NormalizeProvider maps aliases and empty values to a canonical provider name.
 func NormalizeProvider(p string) string {
 	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "cloudfront_v6", "cloudfront6", "aws_v6", "aws6", "aws_cloudfront_v6", "cft6", "cft_v6":
+		return ProviderCloudFrontV6
 	case "cloudfront", "aws", "aws_cloudfront", "cft":
 		return ProviderCloudFront
 	case "gcore", "gcore_cdn", "gcdn":
@@ -191,11 +198,24 @@ func NormalizeProvider(p string) string {
 // IsValidProvider reports whether p is a recognized canonical or alias provider name.
 func IsValidProvider(p string) bool {
 	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "cloudflare", "cf", "cloudfront", "aws", "aws_cloudfront", "cft", "gcore", "gcore_cdn", "gcdn":
+	case "cloudflare", "cf", "cloudfront", "aws", "aws_cloudfront", "cft",
+		"cloudfront_v6", "cloudfront6", "aws_v6", "aws6", "aws_cloudfront_v6", "cft6", "cft_v6",
+		"gcore", "gcore_cdn", "gcdn":
 		return true
 	default:
 		return false
 	}
+}
+
+// IsCloudFrontProvider reports whether p is either the IPv4 or IPv6 AWS CloudFront channel.
+func IsCloudFrontProvider(p string) bool {
+	n := NormalizeProvider(p)
+	return n == ProviderCloudFront || n == ProviderCloudFrontV6
+}
+
+// IsIPv6Provider reports whether p is an IPv6-only CDN channel.
+func IsIPv6Provider(p string) bool {
+	return NormalizeProvider(p) == ProviderCloudFrontV6
 }
 
 // RegionProviderKey isolates region lists/policies per CDN provider while keeping
@@ -228,6 +248,8 @@ func SplitRegionProviderKey(fullKey string) (string, string) {
 // ProviderDisplayName returns a human-readable label for a provider.
 func ProviderDisplayName(p string) string {
 	switch NormalizeProvider(p) {
+	case ProviderCloudFrontV6:
+		return "AWS CloudFront v6"
 	case ProviderCloudFront:
 		return "AWS CloudFront"
 	case ProviderGcore:

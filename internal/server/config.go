@@ -214,7 +214,7 @@ func normalizeProfile(name string, p *Profile) *Profile {
 	out.VerifyL2Host = strings.TrimSpace(out.VerifyL2Host)
 	if out.VerifyL2Host == "" {
 		switch out.Provider {
-		case hubproto.ProviderCloudFront:
+		case hubproto.ProviderCloudFront, hubproto.ProviderCloudFrontV6:
 			out.VerifyL2Host = "awscli.amazonaws.com"
 		case hubproto.ProviderGcore:
 			out.VerifyL2Host = "assets.gcore.pro"

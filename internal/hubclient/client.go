@@ -521,7 +521,7 @@ func AllSelectedProfiles(cfg config.Config) []string {
 		}
 	}
 	add(cfg.NodeHub.SelectedProfiles)
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		if cfg.Channels != nil && cfg.Channels[ch] != nil {
 			add(cfg.Channels[ch].SelectedProfiles)
 		}
@@ -533,7 +533,7 @@ func channelSelectedProfilesMap(cfg config.Config) map[string][]string {
 	out := map[string][]string{
 		hubproto.ProviderCloudflare: append([]string(nil), cfg.NodeHub.SelectedProfiles...),
 	}
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		if cfg.Channels != nil && cfg.Channels[ch] != nil {
 			out[ch] = append([]string(nil), cfg.Channels[ch].SelectedProfiles...)
 		} else {
@@ -1097,7 +1097,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		LastBlacklistResetAt:    syncSt.BlacklistResetAt,
 		LastForceTestResetAt:    syncSt.ForceTestResetAt,
 		LastExemptResetAt:       syncSt.ExemptResetAt,
-		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream, hubproto.CapMultiCDN},
+		Capabilities:            []string{hubproto.CapRemoteConfig, hubproto.CapRegionConfig, hubproto.CapLiveStream, hubproto.CapMultiCDN, hubproto.CapCloudFrontV6},
 		LastRegionPolicyVersion: syncSt.LastRegionPolicyVersion,
 	})
 	if err != nil {

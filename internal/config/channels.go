@@ -73,11 +73,21 @@ type ChannelConfig struct {
 }
 
 const (
-	DefaultCloudFrontIPSource = "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips"
-	DefaultCloudFrontCheckURL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
-	DefaultGcoreIPSource      = "https://api.gcore.com/cdn/public-ip-list"
-	DefaultGcoreCheckURL      = "https://assets.gcore.pro/assets/icons/shield-lock.svg"
+	DefaultCloudFrontIPSource   = "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips"
+	DefaultCloudFrontV6IPSource = "2600:9000:2000::/36"
+	DefaultCloudFrontCheckURL   = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
+	DefaultGcoreIPSource        = "https://api.gcore.com/cdn/public-ip-list"
+	DefaultGcoreCheckURL        = "https://assets.gcore.pro/assets/icons/shield-lock.svg"
 )
+
+// DefaultCloudFrontV6IPSources lists the empirically active global CloudFront IPv6 prefixes.
+// Scanning 2600:9000:2000::/36 (4,096 /48s) finishes in ~15s and captures NRT/KIX/TPE/SFO/FRA
+// without exhausting Linux nf_conntrack with ~25k unannounced IPv6 /48s from ip-ranges.json.
+var DefaultCloudFrontV6IPSources = []string{
+	"2600:9000:2000::/36",
+	"2600:f0f0:602::/47",
+	"2600:f0f0:9::/48",
+}
 
 // DefaultCloudFrontExcludeColos lists mainland China CloudFront PoP codes excluded by default.
 var DefaultCloudFrontExcludeColos = []string{"BJS", "PEK", "SHA", "PVG", "SZX", "CAN", "ZHY"}
@@ -97,7 +107,7 @@ func NormalizeSampleMode(mode, provider string) string {
 	case "prefix_balanced":
 		return "prefix_balanced"
 	}
-	if hubproto.NormalizeProvider(provider) == hubproto.ProviderCloudFront {
+	if hubproto.IsCloudFrontProvider(provider) {
 		return "per_subnet"
 	}
 	return "prefix_balanced"
@@ -166,7 +176,7 @@ func DefaultCloudFrontChannel() *ChannelConfig {
 			MinMBps: 5, Timeout: Duration(8 * time.Second), MaxCandidates: 30, Concurrency: 2,
 		},
 		PostPoolSpeedTest: PostPoolSpeedTestConfig{
-			Enabled: true, MinMBps: 3, Timeout: Duration(5 * time.Second), AutoBlacklist: false,
+			Enabled: true, MinMBps: 5, Timeout: Duration(5 * time.Second), AutoBlacklist: false,
 			BlacklistFailThreshold: 2, BlacklistFailWindow: Duration(24 * time.Hour),
 			ExemptEnabled: true, ExemptList: []string{}, ForceTestList: []string{},
 			ExemptDirectPoolEnabled: true, ExemptLatencyFilterEnabled: true, ExemptMaxLatency: Duration(800 * time.Millisecond),
@@ -261,11 +271,92 @@ func DefaultGcoreChannel() *ChannelConfig {
 	}
 }
 
+// DefaultCloudFrontV6Channel returns the default disabled configuration for AWS CloudFront IPv6.
+func DefaultCloudFrontV6Channel() *ChannelConfig {
+	return &ChannelConfig{
+		Enabled:                    false,
+		Listen:                     "0.0.0.0:1237",
+		IPVersion:                  6,
+		IPSources:                  append([]string(nil), DefaultCloudFrontV6IPSources...),
+		SelectedProfiles:           []string{},
+		IPBlacklist:                []string{},
+		RandomIPs:                  true,
+		IPSampleMode:               "per_subnet",
+		SampleSubnetBits:           48,
+		SubnetSampleCount:          1,
+		ScanUnlimitedCandidates:    true,
+		ScanTCPTimeoutMS:           800,
+		ScanFullProbe:              false,
+		MaxIPsPerSubnet:            1,
+		MaxCandidates:              2000,
+		ValidIPCount:               25,
+		PoolSize:                   15,
+		MinHealthyCount:            5,
+		Concurrency:                200,
+		ScanProbeConcurrency:       25,
+		HealthConcurrencyEnabled:   true,
+		HealthConcurrency:          20,
+		HealthLatencyMultiplier:    1.5,
+		RecoveryConcurrencyEnabled: true,
+		RecoveryConcurrency:        10,
+		TargetPort:                 443,
+		TLS:                        true,
+		AvailabilityCheckEnabled:   true,
+		CheckURL:                   DefaultCloudFrontCheckURL,
+		ExpectedStatus:             200,
+		ProbeMode:                  "http",
+		ScanProbeMode:              "http",
+		HealthProbeMode:            "http",
+		RecoveryProbeMode:          "http",
+		MaxLatency:                 Duration(300 * time.Millisecond),
+		DialTimeout:                Duration(3 * time.Second),
+		Colos:                      []string{},
+		ExcludeColos:               append([]string(nil), DefaultCloudFrontExcludeColos...),
+		ScanIntervalEnabled:        true,
+		ScanInterval:               Duration(6 * time.Hour),
+		LatencyMonitorInterval:     Duration(2 * time.Second),
+		HealthInterval:             Duration(60 * time.Second),
+		HealthFailures:             3,
+		RecoveryCooldown:           Duration(5 * time.Minute),
+		RecoverySuccesses:          2,
+		DNS: DNSConfig{
+			RecordType: "auto", SyncCount: 1, TTL: 1, TokenEnv: "CF_API_TOKEN",
+			Marker: "managed-by:cfnat-linux:cloudfront_v6", LatencySyncEnabled: false, LatencySyncInterval: Duration(5 * time.Minute),
+		},
+		SpeedTest: SpeedTestConfig{
+			Enabled: false, Mode: "http", URL: DefaultCloudFrontCheckURL,
+			MaxBytes: 20 << 20, Streams: 1, Warmup: Duration(1500 * time.Millisecond), EarlyStop: true,
+			MinMBps: 5, Timeout: Duration(8 * time.Second), MaxCandidates: 30, Concurrency: 2,
+		},
+		PostPoolSpeedTest: PostPoolSpeedTestConfig{
+			Enabled: true, MinMBps: 5, Timeout: Duration(5 * time.Second), AutoBlacklist: false,
+			BlacklistFailThreshold: 2, BlacklistFailWindow: Duration(24 * time.Hour),
+			ExemptEnabled: true, ExemptList: []string{}, ForceTestList: []string{},
+			ExemptDirectPoolEnabled: true, ExemptLatencyFilterEnabled: true, ExemptMaxLatency: Duration(300 * time.Millisecond),
+			ExemptProbeMode: "tcp", ExemptLatencyConcurrency: 20,
+			ExemptRecoveryEvictEnabled: true, ExemptRecoveryWindow: Duration(24 * time.Hour),
+			ExemptRecoveryMaxRatio: 0.6, ExemptRecoveryMinSamples: 20,
+			ExemptMaxPoolSize: 15, ExemptStandbyRefreshInterval: Duration(15 * time.Minute),
+		},
+		BlacklistSpeedTest: BlacklistSpeedTestConfig{
+			Enabled: false, Interval: Duration(24 * time.Hour), Timeout: Duration(5 * time.Second), Concurrency: 2,
+		},
+		Proxy: ProxyConfig{
+			HedgeEnabled:        true,
+			HedgeDelayMS:        0,
+			HedgeWidth:          3,
+			JitterPenaltyWeight: 1.5,
+		},
+	}
+}
+
 // DefaultChannelConfig returns the default ChannelConfig for a secondary provider.
 func DefaultChannelConfig(ch string) *ChannelConfig {
 	switch hubproto.NormalizeProvider(ch) {
 	case hubproto.ProviderCloudFront:
 		return DefaultCloudFrontChannel()
+	case hubproto.ProviderCloudFrontV6:
+		return DefaultCloudFrontV6Channel()
 	case hubproto.ProviderGcore:
 		return DefaultGcoreChannel()
 	default:
@@ -357,14 +448,25 @@ func (c *Config) EnsureChannels() {
 	if c.Channels[hubproto.ProviderCloudFront] == nil {
 		c.Channels[hubproto.ProviderCloudFront] = DefaultCloudFrontChannel()
 	}
+	if c.Channels[hubproto.ProviderCloudFrontV6] == nil {
+		c.Channels[hubproto.ProviderCloudFrontV6] = DefaultCloudFrontV6Channel()
+	}
 	if c.Channels[hubproto.ProviderGcore] == nil {
 		c.Channels[hubproto.ProviderGcore] = DefaultGcoreChannel()
 	}
 	// Backfill zero-value fields on partial channel entries without clobbering user choices.
-	for _, p := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, p := range hubproto.SecondaryProviders {
 		def := DefaultChannelConfig(p)
 		cc := c.Channels[p]
 		if cc == nil || def == nil {
+			continue
+		}
+		// Partial stub (e.g. {"enabled": true} written manually): inherit full defaults preserving Enabled.
+		if cc.IPSources == nil && strings.TrimSpace(cc.Listen) == "" && cc.MaxCandidates == 0 && cc.PoolSize == 0 && cc.IPVersion == 0 {
+			en := cc.Enabled
+			cp := cloneChannelConfig(def)
+			cp.Enabled = en
+			c.Channels[p] = cp
 			continue
 		}
 		if strings.TrimSpace(cc.Listen) == "" {
@@ -391,7 +493,7 @@ func (c *Config) EnsureChannels() {
 		if cc.MaxCandidates == 0 {
 			cc.MaxCandidates = def.MaxCandidates
 		}
-		if cc.IPSampleMode == "" && p == hubproto.ProviderCloudFront {
+		if cc.IPSampleMode == "" && hubproto.IsCloudFrontProvider(p) {
 			cc.IPSampleMode = def.IPSampleMode
 		}
 		if cc.SampleSubnetBits == 0 {
@@ -830,8 +932,16 @@ func validateChannelConfig(ch string, view *Config) error {
 	if m := strings.ToLower(strings.TrimSpace(view.IPSampleMode)); m != "" && m != "per_subnet" && m != "all" && m != "prefix_balanced" {
 		return fmt.Errorf("%sip_sample_mode 只能是 per_subnet、all 或 prefix_balanced", prefix)
 	}
-	if view.SampleSubnetBits != 0 && (view.SampleSubnetBits < 16 || view.SampleSubnetBits > 32) {
-		return fmt.Errorf("%ssample_subnet_bits 必须在 16 到 32 之间", prefix)
+	if view.SampleSubnetBits != 0 {
+		if view.IPVersion == 6 {
+			if view.SampleSubnetBits < 32 || view.SampleSubnetBits > 64 {
+				return fmt.Errorf("%ssample_subnet_bits 在 IPv6 模式下必须在 32 到 64 之间", prefix)
+			}
+		} else {
+			if view.SampleSubnetBits < 16 || view.SampleSubnetBits > 32 {
+				return fmt.Errorf("%ssample_subnet_bits 必须在 16 到 32 之间", prefix)
+			}
+		}
 	}
 	if view.SubnetSampleCount != 0 && (view.SubnetSampleCount < 1 || view.SubnetSampleCount > 16) {
 		return fmt.Errorf("%ssubnet_sample_count 必须在 1 到 16 之间", prefix)

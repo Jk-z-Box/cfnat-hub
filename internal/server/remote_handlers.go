@@ -361,8 +361,9 @@ func (s *Server) execNodeRemoteGetConfigChannel(ctx context.Context, nodeID, cha
 		"allow_region_config": node.RegionConfigAllowed(),
 		"managed_fields":      managed,
 		"available_profiles":  availableProfiles,
-		"multi_cdn_capable":   node.HasCapability(hubproto.CapMultiCDN),
-		"config":              json.RawMessage(resp.Data),
+		"multi_cdn_capable":     node.HasCapability(hubproto.CapMultiCDN),
+		"cloudfront_v6_capable": node.HasCapability(hubproto.CapCloudFrontV6),
+		"config":                json.RawMessage(resp.Data),
 	}, http.StatusOK, nil
 }
 

@@ -35,8 +35,8 @@ func TestBuildChannelProfileMeta(t *testing.T) {
 	gc.PostPoolSpeedTest.MinMBps = 2
 
 	meta := buildChannelProfileMeta(cfg)
-	if len(meta) != 3 {
-		t.Fatalf("expected 3 channels, got %d", len(meta))
+	if len(meta) != 4 {
+		t.Fatalf("expected 4 channels, got %d", len(meta))
 	}
 	if m := meta[hubproto.ProviderCloudflare]; !m.Enabled || !m.PostPoolEnabled || m.MinMBps != 16 || m.SpeedMode != "http" || m.SpeedStreams != 4 {
 		t.Fatalf("unexpected cloudflare meta: %+v", m)

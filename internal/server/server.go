@@ -596,7 +596,7 @@ func (s *Server) handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 				l2 := strings.TrimSpace(p.VerifyL2Host)
 				if l2 == "" || l2 == "speed.cloudflare.com" || l2 == "awscli.amazonaws.com" || l2 == "assets.gcore.pro" {
 					switch newProv {
-					case hubproto.ProviderCloudFront:
+					case hubproto.ProviderCloudFront, hubproto.ProviderCloudFrontV6:
 						p.VerifyL2Host = "awscli.amazonaws.com"
 					case hubproto.ProviderGcore:
 						p.VerifyL2Host = "assets.gcore.pro"

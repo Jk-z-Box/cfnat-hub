@@ -1410,7 +1410,7 @@ func (h *hubStore) clearGroupLocked(g *RegionGroup, listType string, includeLock
 	return cleared
 }
 
-func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
+func validateRegionNodePolicy(ch string, p *hubproto.RegionNodePolicy) error {
 	if p.MaxLatencyMS != nil && (*p.MaxLatencyMS < 20 || *p.MaxLatencyMS > 10000) {
 		return errors.New("最大延迟必须在 20–10000 ms 之间。")
 	}
@@ -1490,8 +1490,16 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 		}
 		p.IPSampleMode = &m
 	}
-	if p.SampleSubnetBits != nil && (*p.SampleSubnetBits < 16 || *p.SampleSubnetBits > 32) {
-		return errors.New("子网拆分粒度必须在 16–32 之间。")
+	if p.SampleSubnetBits != nil {
+		if hubproto.IsIPv6Provider(ch) {
+			if *p.SampleSubnetBits < 32 || *p.SampleSubnetBits > 64 {
+				return errors.New("IPv6 子网拆分粒度必须在 32–64 之间。")
+			}
+		} else {
+			if *p.SampleSubnetBits < 16 || *p.SampleSubnetBits > 32 {
+				return errors.New("子网拆分粒度必须在 16–32 之间。")
+			}
+		}
 	}
 	if p.SubnetSampleCount != nil && (*p.SubnetSampleCount < 1 || *p.SubnetSampleCount > 16) {
 		return errors.New("每子网抽样 IP 数必须在 1–16 之间。")
@@ -1531,7 +1539,7 @@ func (h *hubStore) setRegionPolicy(regionKey string, incoming hubproto.RegionNod
 	if !reg.IsSet() {
 		return hubproto.RegionConfigSyncPayload{}, errors.New("无效的地区分组。")
 	}
-	if err := validateRegionNodePolicy(&incoming); err != nil {
+	if err := validateRegionNodePolicy(ch, &incoming); err != nil {
 		return hubproto.RegionConfigSyncPayload{}, err
 	}
 	h.mu.Lock()
@@ -1691,8 +1699,10 @@ func providerSortOrder(ch string) int {
 	switch hubproto.NormalizeProvider(ch) {
 	case hubproto.ProviderCloudFront:
 		return 1
-	case hubproto.ProviderGcore:
+	case hubproto.ProviderCloudFrontV6:
 		return 2
+	case hubproto.ProviderGcore:
+		return 3
 	default:
 		return 0
 	}
@@ -1708,6 +1718,7 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 	// a multi_cdn-capable node OR already has persisted non-Cloudflare data (never writes to disk).
 	baseRegs := make(map[string]region.Region)
 	multiCDNBase := make(map[string]bool)
+	cfV6Base := make(map[string]bool)
 	for k, g := range h.regions {
 		if g == nil {
 			continue
@@ -1723,7 +1734,9 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 				baseRegs[baseKey] = region.ParseKey(baseKey)
 			}
 		}
-		if ch != hubproto.ProviderCloudflare {
+		if ch == hubproto.ProviderCloudFrontV6 {
+			cfV6Base[baseKey] = true
+		} else if ch != hubproto.ProviderCloudflare {
 			multiCDNBase[baseKey] = true
 		}
 	}
@@ -1738,9 +1751,12 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 		if n.HasCapability(hubproto.CapMultiCDN) {
 			multiCDNBase[baseKey] = true
 		}
+		if n.HasCapability(hubproto.CapCloudFrontV6) {
+			cfV6Base[baseKey] = true
+		}
 	}
 
-	candidateKeys := make(map[string]struct{}, len(h.regions)+len(baseRegs)*2)
+	candidateKeys := make(map[string]struct{}, len(h.regions)+len(baseRegs)*3)
 	for k := range h.regions {
 		if h.regions[k] != nil {
 			candidateKeys[k] = struct{}{}
@@ -1751,6 +1767,9 @@ func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 		if multiCDNBase[baseKey] {
 			candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderCloudFront)] = struct{}{}
 			candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderGcore)] = struct{}{}
+		}
+		if cfV6Base[baseKey] {
+			candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderCloudFrontV6)] = struct{}{}
 		}
 	}
 

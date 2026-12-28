@@ -116,10 +116,12 @@ func extractJSONCIDRs(data []byte, provider string, ipVersion int) []string {
 		Prefixes []struct {
 			IPPrefix string `json:"ip_prefix"`
 			Service  string `json:"service"`
+			Region   string `json:"region"`
 		} `json:"prefixes"`
 		IPv6Prefixes []struct {
 			IPv6Prefix string `json:"ipv6_prefix"`
 			Service    string `json:"service"`
+			Region     string `json:"region"`
 		} `json:"ipv6_prefixes"`
 	}
 	if err := json.Unmarshal(data, &obj); err != nil {
@@ -139,11 +141,14 @@ func extractJSONCIDRs(data []byte, provider string, ipVersion int) []string {
 	}
 	// 3. AWS ip-ranges.json
 	if len(obj.Prefixes) > 0 || len(obj.IPv6Prefixes) > 0 {
-		wantCF := hubproto.NormalizeProvider(provider) == hubproto.ProviderCloudFront
+		wantCF := hubproto.IsCloudFrontProvider(provider)
 		var out []string
 		if ipVersion == 6 {
 			for _, item := range obj.IPv6Prefixes {
 				if item.IPv6Prefix == "" {
+					continue
+				}
+				if wantCF && strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Region)), "eusc-") {
 					continue
 				}
 				if !wantCF || strings.EqualFold(item.Service, "CLOUDFRONT") {
@@ -153,6 +158,9 @@ func extractJSONCIDRs(data []byte, provider string, ipVersion int) []string {
 		} else {
 			for _, item := range obj.Prefixes {
 				if item.IPPrefix == "" {
+					continue
+				}
+				if wantCF && strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Region)), "eusc-") {
 					continue
 				}
 				if !wantCF || strings.EqualFold(item.Service, "CLOUDFRONT") {
@@ -190,8 +198,14 @@ func generateCandidatesWithOptions(prefixes []netip.Prefix, cfg config.Config, l
 	}
 	mode := config.NormalizeSampleMode(cfg.IPSampleMode, cfg.Provider)
 	subnetBits := cfg.SampleSubnetBits
-	if subnetBits < 16 || subnetBits > 32 {
-		subnetBits = 24
+	if cfg.IPVersion == 6 {
+		if subnetBits < 32 || subnetBits > 64 {
+			subnetBits = 48
+		}
+	} else {
+		if subnetBits < 16 || subnetBits > 32 {
+			subnetBits = 24
+		}
 	}
 	perSubnet := cfg.SubnetSampleCount
 	if perSubnet < 1 {
@@ -213,9 +227,13 @@ func generateCandidatesWithOptions(prefixes []netip.Prefix, cfg config.Config, l
 			return enumerateAllHosts(prefixes, cfg.RandomIPs, capLimit), nil
 		}
 		if unlimited && logger != nil {
-			logger.Warn("完整 IP 展开超过安全上限，已按 /24 子网均匀采样截断；超大网段建议使用 per_subnet 模式", "cap", maxAllModeExpandedIPs)
+			logger.Warn("完整 IP 展开超过安全上限，已按子网均匀采样截断；超大网段建议使用 per_subnet 模式", "cap", maxAllModeExpandedIPs)
 		}
-		return generateSubnetCandidates(prefixes, 24, 1, capLimit, false, cfg.RandomIPs)
+		fallbackBits := 24
+		if cfg.IPVersion == 6 {
+			fallbackBits = 48
+		}
+		return generateSubnetCandidates(prefixes, fallbackBits, 1, capLimit, false, cfg.RandomIPs)
 
 	case "per_subnet":
 		return generateSubnetCandidates(prefixes, subnetBits, perSubnet, limit, unlimited, cfg.RandomIPs)
@@ -230,9 +248,13 @@ func generateCandidatesWithOptions(prefixes []netip.Prefix, cfg config.Config, l
 		}
 		if unlimited {
 			if logger != nil {
-				logger.Warn("prefix_balanced 不限上限展开超过安全上限，已回退为按 /24 均匀采样", "cap", maxAllModeExpandedIPs)
+				logger.Warn("prefix_balanced 不限上限展开超过安全上限，已回退为按子网均匀采样", "cap", maxAllModeExpandedIPs)
 			}
-			return generateSubnetCandidates(prefixes, 24, 1, maxAllModeExpandedIPs, false, cfg.RandomIPs)
+			fallbackBits := 24
+			if cfg.IPVersion == 6 {
+				fallbackBits = 48
+			}
+			return generateSubnetCandidates(prefixes, fallbackBits, 1, maxAllModeExpandedIPs, false, cfg.RandomIPs)
 		}
 		return generateCandidates(prefixes, cfg.RandomIPs, limit)
 	}
@@ -267,14 +289,19 @@ done:
 }
 
 // generateSubnetCandidates splits IPv4 prefixes larger than /subnetBits into unique /subnetBits blocks
-// (leaving smaller IPv4 prefixes and all IPv6 prefixes intact to avoid overflow), optionally shuffles them,
-// and samples up to perSubnet unique IPs per block.
+// and IPv6 prefixes larger than /ipv6Bits (default /48, valid /32–/64) into unique /ipv6Bits blocks
+// using overflow-safe 128-bit arithmetic, optionally shuffles them, and samples up to perSubnet unique IPs per block.
 func generateSubnetCandidates(prefixes []netip.Prefix, subnetBits, perSubnet, limit int, unlimited, random bool) ([]netip.Addr, error) {
 	if len(prefixes) == 0 {
 		return nil, errors.New("无候选网段")
 	}
-	if subnetBits < 16 || subnetBits > 32 {
-		subnetBits = 24
+	v4Bits := subnetBits
+	if v4Bits < 16 || v4Bits > 32 {
+		v4Bits = 24
+	}
+	v6Bits := subnetBits
+	if v6Bits < 32 || v6Bits > 64 {
+		v6Bits = 48
 	}
 	if perSubnet < 1 {
 		perSubnet = 1
@@ -286,26 +313,75 @@ func generateSubnetCandidates(prefixes []netip.Prefix, subnetBits, perSubnet, li
 		capLimit = 2000
 	}
 
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	seenSub := make(map[netip.Prefix]struct{}, len(prefixes))
 	subnets := make([]netip.Prefix, 0, len(prefixes))
 	for _, raw := range prefixes {
 		p := raw.Masked()
-		if p.Addr().Is4() && p.Bits() < subnetBits {
-			shift := subnetBits - p.Bits()
+		if p.Addr().Is4() && p.Bits() < v4Bits {
+			shift := v4Bits - p.Bits()
 			count := uint64(1) << shift
 			base4 := p.Addr().As4()
 			baseU32 := binary.BigEndian.Uint32(base4[:])
-			step := uint32(1) << (32 - subnetBits)
+			step := uint32(1) << (32 - v4Bits)
 			for k := uint64(0); k < count; k++ {
 				var b [4]byte
 				binary.BigEndian.PutUint32(b[:], baseU32+uint32(k)*step)
-				sub := netip.PrefixFrom(netip.AddrFrom4(b), subnetBits)
+				sub := netip.PrefixFrom(netip.AddrFrom4(b), v4Bits)
 				if _, ok := seenSub[sub]; !ok {
 					seenSub[sub] = struct{}{}
 					subnets = append(subnets, sub)
 					if len(subnets) >= maxAllModeExpandedIPs {
 						break
 					}
+				}
+			}
+		} else if p.Addr().Is6() && p.Bits() < v6Bits {
+			shift := v6Bits - p.Bits()
+			b16 := p.Addr().As16()
+			hi := binary.BigEndian.Uint64(b16[:8])
+			lo := binary.BigEndian.Uint64(b16[8:])
+			stepShift := 64 - v6Bits // v6Bits is in 32..64, so stepShift is 0..32
+			stepHi := uint64(1) << stepShift
+			if shift <= 18 && len(subnets)+(1<<shift) <= maxAllModeExpandedIPs {
+				count := uint64(1) << shift
+				for k := uint64(0); k < count; k++ {
+					var out [16]byte
+					binary.BigEndian.PutUint64(out[:8], hi+k*stepHi)
+					binary.BigEndian.PutUint64(out[8:], lo)
+					sub := netip.PrefixFrom(netip.AddrFrom16(out), v6Bits)
+					if _, ok := seenSub[sub]; !ok {
+						seenSub[sub] = struct{}{}
+						subnets = append(subnets, sub)
+						if len(subnets) >= maxAllModeExpandedIPs {
+							break
+						}
+					}
+				}
+			} else {
+				// Huge IPv6 prefix: sample unique /v6Bits blocks safely without exhausting memory.
+				budget := min(capLimit, maxAllModeExpandedIPs-len(subnets))
+				if budget < 1 {
+					break
+				}
+				var maxIdxHi uint64
+				if shift >= 64 {
+					maxIdxHi = ^uint64(0)
+				} else {
+					maxIdxHi = (uint64(1) << shift) - 1
+				}
+				for added := 0; added < budget; {
+					k := rng.Uint64() & maxIdxHi
+					var out [16]byte
+					binary.BigEndian.PutUint64(out[:8], hi+k*stepHi)
+					binary.BigEndian.PutUint64(out[8:], lo)
+					sub := netip.PrefixFrom(netip.AddrFrom16(out), v6Bits)
+					if _, ok := seenSub[sub]; ok {
+						continue
+					}
+					seenSub[sub] = struct{}{}
+					subnets = append(subnets, sub)
+					added++
 				}
 			}
 		} else {
@@ -323,7 +399,6 @@ func generateSubnetCandidates(prefixes []netip.Prefix, subnetBits, perSubnet, li
 		return nil, errors.New("无候选子网")
 	}
 
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	if random && len(subnets) > 1 {
 		rng.Shuffle(len(subnets), func(i, j int) {
 			subnets[i], subnets[j] = subnets[j], subnets[i]
@@ -400,6 +475,11 @@ func nthAddrInPrefix(p netip.Prefix, idx int) (netip.Addr, error) {
 		return netip.AddrFrom4(b), nil
 	}
 	ip := p.Addr()
+	if p.Bits() <= 126 {
+		if next := ip.Next(); next.IsValid() && p.Contains(next) {
+			ip = next
+		}
+	}
 	for i := 0; i < idx; i++ {
 		next := ip.Next()
 		if !next.IsValid() || !p.Contains(next) {
@@ -444,7 +524,7 @@ func generateCandidatesSmart(prefixes []netip.Prefix, random bool, limit int, pr
 	}
 
 	// Stratified /24 weighted sampling for AWS CloudFront so /15 & /16 blocks get fair /24 spread.
-	if random && hubproto.NormalizeProvider(provider) == hubproto.ProviderCloudFront {
+	if random && hubproto.IsCloudFrontProvider(provider) {
 		return generateWeightedCandidates(prefixes, limit)
 	}
 
@@ -506,7 +586,7 @@ func preferredProbeMethod(provider string, u *url.URL) string {
 	if u == nil {
 		return http.MethodGet
 	}
-	if hubproto.NormalizeProvider(provider) == hubproto.ProviderCloudFront {
+	if hubproto.IsCloudFrontProvider(provider) {
 		lp := strings.ToLower(u.Path)
 		if strings.HasSuffix(lp, ".zip") || strings.HasSuffix(lp, ".bin") || strings.HasSuffix(lp, ".test") ||
 			strings.HasSuffix(lp, ".tar.gz") || strings.EqualFold(u.Hostname(), "awscli.amazonaws.com") {
@@ -521,7 +601,7 @@ func preferredProbeMethod(provider string, u *url.URL) string {
 func extractPopFromResponse(provider string, headers http.Header, body string) string {
 	p := hubproto.NormalizeProvider(provider)
 	switch p {
-	case hubproto.ProviderCloudFront:
+	case hubproto.ProviderCloudFront, hubproto.ProviderCloudFrontV6:
 		vals := headers.Values("X-Amz-Cf-Pop")
 		for i := len(vals) - 1; i >= 0; i-- {
 			v := strings.ToUpper(strings.TrimSpace(vals[i]))
@@ -563,7 +643,7 @@ func extractPopFromResponse(provider string, headers http.Header, body string) s
 // verifyCDNIdentity enforces provider response header checks so hijacked/non-CDN/isolated IPs are rejected.
 func verifyCDNIdentity(provider string, headers http.Header) error {
 	switch hubproto.NormalizeProvider(provider) {
-	case hubproto.ProviderCloudFront:
+	case hubproto.ProviderCloudFront, hubproto.ProviderCloudFrontV6:
 		if len(headers.Values("X-Amz-Cf-Pop")) > 0 || headers.Get("X-Amz-Cf-Id") != "" {
 			return nil
 		}
@@ -618,17 +698,27 @@ func (s *Scanner) TestSpeedURL(ctx context.Context, rawURL string, sampleIP neti
 			res.Error = "无法读取 IP 源用于校验: " + perr.Error()
 			return res
 		}
-		cands, cerr := generateCandidatesSmart(prefixes, true, min(30, max(10, s.cfg.MaxCandidates)), provider)
+		sampleLimit := min(30, max(10, s.cfg.MaxCandidates))
+		if hubproto.IsIPv6Provider(provider) {
+			sampleLimit = 120
+		}
+		cands, cerr := generateCandidatesSmart(prefixes, true, sampleLimit, provider)
 		if cerr != nil || len(cands) == 0 {
 			res.Error = "IP 源中没有可用候选 IP"
 			return res
 		}
 		ranked, _ := s.rankTCP(ctx, cands)
-		if len(ranked) == 0 {
+		if len(ranked) > 0 {
+			sampleIP = ranked[0].IP
+		} else if hubproto.IsIPv6Provider(provider) {
+			if addrs, derr := net.DefaultResolver.LookupNetIP(ctx, "ip6", u.Hostname()); derr == nil && len(addrs) > 0 {
+				sampleIP = addrs[0]
+			}
+		}
+		if !sampleIP.IsValid() {
 			res.Error = "候选 IP 均无法建立 TCP 连接"
 			return res
 		}
-		sampleIP = ranked[0].IP
 	}
 	res.TestedIP = sampleIP.String()
 
@@ -685,8 +775,8 @@ func (s *Scanner) TestSpeedURL(ctx context.Context, rawURL string, sampleIP neti
 			} else if cf := resp.Header.Get("CF-Cache-Status"); cf != "" {
 				res.CacheHeader = cf
 			}
-			switch provider {
-			case hubproto.ProviderCloudFront, hubproto.ProviderGcore:
+			switch {
+			case hubproto.IsCloudFrontProvider(provider), provider == hubproto.ProviderGcore:
 				res.ProviderMatched = verifyCDNIdentity(provider, resp.Header) == nil
 			default:
 				res.ProviderMatched = resp.Header.Get("CF-Ray") != "" || strings.Contains(strings.ToLower(resp.Header.Get("Server")), "cloudflare")
@@ -802,10 +892,8 @@ func (s *Scanner) TestSpeedURL(ctx context.Context, rawURL string, sampleIP neti
 		res.ContentLength = resp.ContentLength
 	}
 
-	switch provider {
-	case hubproto.ProviderCloudFront:
-		res.ProviderMatched = verifyCDNIdentity(provider, resp.Header) == nil
-	case hubproto.ProviderGcore:
+	switch {
+	case hubproto.IsCloudFrontProvider(provider), provider == hubproto.ProviderGcore:
 		res.ProviderMatched = verifyCDNIdentity(provider, resp.Header) == nil
 	default:
 		res.ProviderMatched = resp.Header.Get("CF-Ray") != "" || strings.Contains(strings.ToLower(resp.Header.Get("Server")), "cloudflare")

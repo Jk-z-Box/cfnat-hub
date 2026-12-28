@@ -293,3 +293,64 @@ func TestRankTCPLatencyPruningAndICMPBypass(t *testing.T) {
 		t.Fatalf("expected icmp mode to bypass tcp_latency pruning, ranked=%v fails=%v", ranked, fails)
 	}
 }
+
+func TestCloudFrontV6ParsingSplittingAndHelpers(t *testing.T) {
+	// 1. eusc-* region filtered out while GLOBAL CLOUDFRONT IPv6 retained.
+	raw := `{"ipv6_prefixes":[
+		{"ipv6_prefix":"2600:9000:2000::/36","service":"CLOUDFRONT","region":"GLOBAL"},
+		{"ipv6_prefix":"2001:3fc6:20::/43","service":"CLOUDFRONT","region":"eusc-de-east-1"},
+		{"ipv6_prefix":"2400:6500::/32","service":"EC2","region":"us-east-1"}
+	]}`
+	got, _ := parsePrefixesFromSource([]byte(raw), hubproto.ProviderCloudFrontV6, 6)
+	if len(got) != 1 || got[0].String() != "2600:9000:2000::/36" {
+		t.Fatalf("expected only global CLOUDFRONT /36, got %v", got)
+	}
+
+	// 2. per_subnet splits 2600:9000:2000::/36 into 4096 distinct /48 subnets.
+	cands, err := generateSubnetCandidates(got, 48, 1, 2000, true, false)
+	if err != nil || len(cands) != 4096 {
+		t.Fatalf("expected 4096 /48 candidates from /36, got %d err=%v", len(cands), err)
+	}
+	seen48 := make(map[netip.Prefix]struct{}, 4096)
+	for _, ip := range cands {
+		if ip.As16()[15] == 0 {
+			t.Fatalf("nthAddrInPrefix must skip ::0, got %s", ip)
+		}
+		seen48[netip.PrefixFrom(ip, 48).Masked()] = struct{}{}
+	}
+	if len(seen48) != 4096 {
+		t.Fatalf("expected 4096 unique /48s, got %d", len(seen48))
+	}
+
+	// 3. Huge IPv6 prefix (/16 -> /64, shift=48) is capped safely without OOM.
+	huge := []netip.Prefix{netip.MustParsePrefix("2001:db8::/16")}
+	hugeCands, err := generateSubnetCandidates(huge, 64, 1, 50, false, true)
+	if err != nil || len(hugeCands) != 50 {
+		t.Fatalf("expected capped 50 candidates from huge /16, got %d err=%v", len(hugeCands), err)
+	}
+
+	// 4. Provider helpers recognize cloudfront_v6.
+	if !hubproto.IsCloudFrontProvider(hubproto.ProviderCloudFrontV6) || !hubproto.IsIPv6Provider(hubproto.ProviderCloudFrontV6) {
+		t.Fatal("IsCloudFrontProvider/IsIPv6Provider must match cloudfront_v6")
+	}
+	h := http.Header{}
+	h.Set("X-Amz-Cf-Pop", "KIX82-P5")
+	if pop := extractPopFromResponse(hubproto.ProviderCloudFrontV6, h, ""); pop != "KIX" {
+		t.Fatalf("expected KIX PoP, got %q", pop)
+	}
+	if err := verifyCDNIdentity(hubproto.ProviderCloudFrontV6, h); err != nil {
+		t.Fatalf("expected valid cloudfront_v6 identity, got %v", err)
+	}
+	if m := preferredProbeMethod(hubproto.ProviderCloudFrontV6, mustParseURL(t, config.DefaultCloudFrontCheckURL)); m != http.MethodHead {
+		t.Fatalf("expected HEAD probe method for awscli zip, got %s", m)
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}

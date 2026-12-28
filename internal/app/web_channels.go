@@ -427,7 +427,7 @@ func (w *webServer) handleAPIChannelAction(rw http.ResponseWriter, r *http.Reque
 	case "reset_defaults":
 		def := config.DefaultChannelConfig(ch)
 		if def == nil {
-			writeWebJSON(rw, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持重置 cloudfront / gcore 通道默认源"})
+			writeWebJSON(rw, http.StatusBadRequest, map[string]any{"ok": false, "error": "仅支持重置 cloudfront / cloudfront_v6 / gcore 通道默认源"})
 			return
 		}
 		patch := RemoteConfigPatch{
@@ -468,6 +468,7 @@ const poolConfigScriptHTML = `<script>
 const POOL_LIST = [
   { id: 'cloudflare', label: 'Cloudflare' },
   { id: 'cloudfront', label: 'AWS CloudFront' },
+  { id: 'cloudfront_v6', label: 'AWS CloudFront v6' },
   { id: 'gcore', label: 'Gcore CDN' },
 ];
 let _curOvPool = 'cloudflare';
@@ -742,7 +743,7 @@ function buildPoolPanelHTML(ch, label) {
 
         '<details class="config-group" open><summary>2. IP 源设置（含管理端共享 IP 源）</summary>' +
           '<label>自定义 IP 源（每行一个 URL / 本地文件 / CIDR，自动识别 AWS / Gcore 官方 JSON）</label>' +
-          '<textarea id="' + p + 'ip-sources" placeholder="' + (isCF ? 'https://www.cloudflare.com/ips-v4' : (ch === 'cloudfront' ? 'https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips' : 'https://api.gcore.com/cdn/public-ip-list')) + '"></textarea>' +
+          '<textarea id="' + p + 'ip-sources" placeholder="' + (isCF ? 'https://www.cloudflare.com/ips-v4' : (ch === 'cloudfront' ? 'https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips' : (ch === 'cloudfront_v6' ? '2600:9000:2000::/36（默认 15s 全扫；也可填 https://ip-ranges.amazonaws.com/ip-ranges.json）' : 'https://api.gcore.com/cdn/public-ip-list'))) + '"></textarea>' +
           '<div class="sub-box">' +
             '<label style="margin-top:0">从管理端获取本池共享 IP 源（仅匹配 ' + esc(label) + '）</label>' +
             '<div id="' + p + 'hub-profiles" class="hint">连接管理端后自动加载本池可用的共享 IP 源...</div>' +
@@ -753,8 +754,8 @@ function buildPoolPanelHTML(ch, label) {
           '<div class="grid">' +
             '<div><label>最大优选延迟 ms</label><input id="' + p + 'max-latency" type="number" min="20"></div>' +
             '<div><label>健康延迟宽出倍率 (1.0–3.0)</label><input id="' + p + 'health-lat-mult" type="number" step="0.1" min="1" max="3"></div>' +
-            '<div><label>允许 PoP / 机房码（逗号分隔，留空不限）</label><input id="' + p + 'colos" placeholder="' + (isCF ? '如 HKG,SIN,NRT' : (ch === 'cloudfront' ? '如 NRT,SIN,HKG' : '如 DMK,SG1,TY2')) + '"></div>' +
-            '<div><label>排除 PoP / 机房码（逗号分隔）</label><input id="' + p + 'exclude-colos" placeholder="' + (ch === 'cloudfront' ? 'BJS,PEK,SHA,PVG,SZX,CAN,ZHY' : '留空不排除') + '"></div>' +
+            '<div><label>允许 PoP / 机房码（逗号分隔，留空不限）</label><input id="' + p + 'colos" placeholder="' + (isCF ? '如 HKG,SIN,NRT' : (ch === 'cloudfront' ? '如 NRT,SIN,HKG' : (ch === 'cloudfront_v6' ? '如 NRT,KIX,SIN' : '如 DMK,SG1,TY2'))) + '"></div>' +
+            '<div><label>排除 PoP / 机房码（逗号分隔）</label><input id="' + p + 'exclude-colos" placeholder="' + ((ch === 'cloudfront' || ch === 'cloudfront_v6') ? 'BJS,PEK,SHA,PVG,SZX,CAN,ZHY' : '留空不排除') + '"></div>' +
           '</div>' +
           '<label class="inline-check"><input type="checkbox" id="' + p + 'avail-en"> 启用独立 HTTP/TLS 可用性验证</label>' +
           '<div class="grid">' +
@@ -778,10 +779,10 @@ function buildPoolPanelHTML(ch, label) {
           '<h4>网段采样与扫描策略</h4>' +
           '<div class="grid">' +
             '<div><label>网段采样模式</label><select id="' + p + 'sample-mode" onchange="syncPoolSampleUI(\'' + ch + '\')"><option value="per_subnet">按子网分层采样（推荐 AWS/CF）</option><option value="all">完整展开全部 IP（Gcore/小列表）</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>' +
-            '<div><label>子网拆分粒度（IPv4 /16–/32）</label><input id="' + p + 'subnet-bits" type="number" min="16" max="32" value="24"></div>' +
+            '<div><label>子网拆分粒度（' + (ch === 'cloudfront_v6' ? 'IPv6 /32–/64' : 'IPv4 /16–/32') + '）</label><input id="' + p + 'subnet-bits" type="number" min="' + (ch === 'cloudfront_v6' ? '32' : '16') + '" max="' + (ch === 'cloudfront_v6' ? '64' : '32') + '" value="' + (ch === 'cloudfront_v6' ? '48' : '24') + '"></div>' +
             '<div><label>每子网抽样 IP 数（1–16）</label><input id="' + p + 'subnet-cnt" type="number" min="1" max="16" value="1"></div>' +
             '<div><label>TCP 初筛超时 ms（0=跟随拨号超时）</label><input id="' + p + 'tcp-timeout" type="number" min="0" max="10000" value="0"></div>' +
-            '<div><label>单 /24 最多入池数（0=不限）</label><input id="' + p + 'max-per-sub" type="number" min="0" max="16" value="0"></div>' +
+            '<div><label>' + (ch === 'cloudfront_v6' ? '单 /48 最多入池数（0=不限）' : '单 /24 最多入池数（0=不限）') + '</label><input id="' + p + 'max-per-sub" type="number" min="0" max="16" value="0"></div>' +
             '<div><label class="inline-check" style="margin-top:16px"><input type="checkbox" id="' + p + 'unlim-cand" onchange="syncPoolSampleUI(\'' + ch + '\')"> 不限候选上限（扫描完整列表，忽略 TCP 初筛最大值）</label>' +
             '<label class="inline-check" style="margin-top:4px"><input type="checkbox" id="' + p + 'full-probe"> 完整复筛（关闭早停，扫完所有低延迟段）</label></div>' +
           '</div>' +
@@ -857,7 +858,7 @@ function buildPoolPanelHTML(ch, label) {
             '<div><label class="inline-check" style="margin-top:16px"><input type="checkbox" id="' + p + 'dns-en"> 启用本池 Cloudflare DNS 同步</label></div>' +
             '<div style="display:flex;align-items:center;gap:10px;justify-content:flex-end"><span class="hint" id="' + p + 'dns-state">-</span><button type="button" class="secondary" onclick="syncPoolDNS(\'' + ch + '\')">立即同步本池 DNS</button></div>' +
             '<div><label>Cloudflare Zone ID</label><input id="' + p + 'dns-zone" placeholder="32 位十六进制"></div>' +
-            '<div><label>专属解析子域名（各池不得重复）</label><input id="' + p + 'dns-name" placeholder="如 ' + (isCF ? 'cfnat.example.com' : (ch === 'cloudfront' ? 'aws-yx.example.com' : 'gcore-yx.example.com')) + '"></div>' +
+            '<div><label>专属解析子域名（各池不得重复）</label><input id="' + p + 'dns-name" placeholder="如 ' + (isCF ? 'cfnat.example.com' : (ch === 'cloudfront' ? 'aws-yx.example.com' : (ch === 'cloudfront_v6' ? 'aws6-yx.example.com' : 'gcore-yx.example.com'))) + '"></div>' +
             '<div><label>同步 IP 数量</label><input id="' + p + 'dns-count" type="number" min="1" value="1"></div>' +
             '<div><label>TTL（1=自动，或 ≥60）</label><input id="' + p + 'dns-ttl" type="number" min="1" value="1"></div>' +
             '<div><label>API Token 环境变量名</label><input id="' + p + 'dns-token-env" placeholder="CF_API_TOKEN"></div>' +
@@ -1031,8 +1032,8 @@ async function loadPoolConfig(ch) {
     setV('dial-timeout', c.dial_timeout_ms || 3000);
     setC('scan-en', c.scan_interval_enabled);
     setV('scan-interval', c.scan_interval || '6h');
-    setV('sample-mode', c.ip_sample_mode || (ch === 'cloudfront' ? 'per_subnet' : 'prefix_balanced'));
-    setV('subnet-bits', c.sample_subnet_bits || 24);
+    setV('sample-mode', c.ip_sample_mode || ((ch === 'cloudfront' || ch === 'cloudfront_v6') ? 'per_subnet' : 'prefix_balanced'));
+    setV('subnet-bits', c.sample_subnet_bits || (ch === 'cloudfront_v6' ? 48 : 24));
     setV('subnet-cnt', c.subnet_sample_count || 1);
     setC('unlim-cand', c.scan_unlimited_candidates);
     setV('tcp-timeout', c.scan_tcp_timeout_ms != null ? c.scan_tcp_timeout_ms : 0);

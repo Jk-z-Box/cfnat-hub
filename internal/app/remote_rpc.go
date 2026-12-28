@@ -273,6 +273,12 @@ func buildRemoteConfigViewOpts(cfg config.Config, includeSyncedLists bool) Remot
 		LatencyMonitorIntervalSecs: int(cfg.LatencyMonitorInterval.Value() / time.Second),
 		IPSampleMode:               config.NormalizeSampleMode(cfg.IPSampleMode, cfg.Provider),
 		SampleSubnetBits: func() int {
+			if cfg.IPVersion == 6 {
+				if cfg.SampleSubnetBits >= 32 && cfg.SampleSubnetBits <= 64 {
+					return cfg.SampleSubnetBits
+				}
+				return 48
+			}
 			if cfg.SampleSubnetBits >= 16 && cfg.SampleSubnetBits <= 32 {
 				return cfg.SampleSubnetBits
 			}
@@ -1115,7 +1121,7 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	root.mu.Unlock()
 	root.configFileMu.Unlock()
 
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		child := root.channel(ch)
 		if child != nil && child != root {
 			view := parsed.ChannelView(ch)

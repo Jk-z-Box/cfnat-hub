@@ -460,7 +460,7 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 		}
 		root.mu.Unlock()
 		root.configFileMu.Unlock()
-		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		for _, ch := range hubproto.SecondaryProviders {
 			child := root.channel(ch)
 			if child != nil && child != root {
 				view := cfg.ChannelView(ch)
@@ -610,7 +610,7 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 		}
 		root.mu.Unlock()
 		root.configFileMu.Unlock()
-		for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		for _, ch := range hubproto.SecondaryProviders {
 			child := root.channel(ch)
 			if child != nil && child != root {
 				view := cfg.ChannelView(ch)
@@ -1168,13 +1168,14 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
       <div class="hint" style="margin-bottom:8px">整台设备全局共用（三池复用同一条管理端 WebSocket 通道）。共享 IP 源已迁移至上方各池「2. IP 源设置」中按 CDN 独立选择。</div>
       <div class="summary-grid" style="margin:12px 0">
         <div class="card"><b>对接状态</b><div class="value" id="hub-state-text">未启用</div><div class="card-sub" id="hub-last-sync"></div></div>
-        <div class="card"><b>节点地区分组</b><div class="value" id="hub-region-text">{{if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}}{{else}}未设置地区{{end}}</div><div class="card-sub">三池按 地区::通道 独立协同</div></div>
+        <div class="card"><b>节点地区分组</b><div class="value" id="hub-region-text">{{if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}}{{else}}未设置地区{{end}}</div><div class="card-sub">四池按 地区::通道 独立协同</div></div>
         <div class="card">
           <b>管理端协同三表（黑 / 观察 / 免）</b>
           <div id="hub-lists-off" class="value" style="display:none;color:var(--muted);font-size:15px">未开启三表协同</div>
           <div id="hub-lists-rows" style="font-size:13px;font-weight:680;line-height:1.65;color:var(--text)">
             <div>CF: <span id="hub-bl-cnt">0</span> / <span id="hub-ft-cnt">0</span> / <span id="hub-ex-cnt">0</span></div>
             <div>AWS: <span id="hub-aws-bl-cnt">0</span> / <span id="hub-aws-ft-cnt">0</span> / <span id="hub-aws-ex-cnt">0</span></div>
+            <div>AWS v6: <span id="hub-aws6-bl-cnt">0</span> / <span id="hub-aws6-ft-cnt">0</span> / <span id="hub-aws6-ex-cnt">0</span></div>
             <div>Gcore: <span id="hub-gc-bl-cnt">0</span> / <span id="hub-gc-ft-cnt">0</span> / <span id="hub-gc-ex-cnt">0</span></div>
           </div>
           <div class="card-sub" id="hub-policy-text">策略: -</div>
@@ -1410,6 +1411,7 @@ function renderHubStatus(h) {
     const crl = h.channel_remote_lists || {};
     const cf = crl.cloudflare || {};
     const aws = crl.cloudfront || {};
+    const aws6 = crl.cloudfront_v6 || {};
     const gc = crl.gcore || {};
     setText('hub-bl-cnt', crl.cloudflare ? (cf.blacklist || 0) : (h.remote_blacklist_count || 0));
     setText('hub-ft-cnt', crl.cloudflare ? (cf.force_test || 0) : (h.remote_force_test_count || 0));
@@ -1417,6 +1419,9 @@ function renderHubStatus(h) {
     setText('hub-aws-bl-cnt', aws.blacklist || 0);
     setText('hub-aws-ft-cnt', aws.force_test || 0);
     setText('hub-aws-ex-cnt', aws.exempt || 0);
+    setText('hub-aws6-bl-cnt', aws6.blacklist || 0);
+    setText('hub-aws6-ft-cnt', aws6.force_test || 0);
+    setText('hub-aws6-ex-cnt', aws6.exempt || 0);
     setText('hub-gc-bl-cnt', gc.blacklist || 0);
     setText('hub-gc-ft-cnt', gc.force_test || 0);
     setText('hub-gc-ex-cnt', gc.exempt || 0);

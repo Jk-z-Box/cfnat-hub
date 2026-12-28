@@ -467,6 +467,7 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
           <div class="field"><label>CDN 服务商</label><select name="provider">` +
 			opt(hubproto.ProviderCloudflare, "Cloudflare（默认）", p.Provider) +
 			opt(hubproto.ProviderCloudFront, "AWS CloudFront", p.Provider) +
+			opt(hubproto.ProviderCloudFrontV6, "AWS CloudFront v6", p.Provider) +
 			opt(hubproto.ProviderGcore, "Gcore CDN", p.Provider) + `</select></div>
           <div class="field"><label>IP 来源类型</label><select name="source_type">` +
 			opt("shodan", "Shodan 搜索（默认）", p.SourceType) +
@@ -600,7 +601,7 @@ func (s *Server) writeProfilesTab(b *strings.Builder, cfg Config, names []string
         <div class="field" style="margin-top:6px;"><label>L2 第二验证域名</label><input id="ah-l2-host" value="speed.cloudflare.com"></div>
       </div>
       <div class="grid-3" style="margin-top:10px;">
-        <div class="field"><label>CDN 服务商</label><select id="ah-provider"><option value="cloudflare">Cloudflare</option><option value="cloudfront">AWS CloudFront</option><option value="gcore">Gcore CDN</option></select></div>
+        <div class="field"><label>CDN 服务商</label><select id="ah-provider"><option value="cloudflare">Cloudflare</option><option value="cloudfront">AWS CloudFront</option><option value="cloudfront_v6">AWS CloudFront v6</option><option value="gcore">Gcore CDN</option></select></div>
         <div class="field"><label>身份过滤（L4）</label><select id="ah-id-filter"><option value="all">全部保留</option><option value="proxy_only">仅第三方反代</option><option value="official_only">仅官方 CF</option></select></div>
         <div class="field"><label>PoP 机房白名单（L4，可选）</label><input id="ah-colo" placeholder="例如: HKG,SIN 或 SG1,HK2"></div>
       </div>
@@ -989,6 +990,8 @@ func shortChannelLabel(ch string) string {
 	switch hubproto.NormalizeProvider(ch) {
 	case hubproto.ProviderCloudFront:
 		return "AWS"
+	case hubproto.ProviderCloudFrontV6:
+		return "AWS6"
 	case hubproto.ProviderGcore:
 		return "Gcore"
 	default:
@@ -1080,10 +1083,11 @@ func renderNodeRegionPolicyHTML(n *NodeRecord) (string, bool) {
 
 func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search, openRegion string) {
 	chCounts := map[string]int{
-		"all":                       0,
-		hubproto.ProviderCloudflare: 0,
-		hubproto.ProviderCloudFront: 0,
-		hubproto.ProviderGcore:      0,
+		"all":                         0,
+		hubproto.ProviderCloudflare:   0,
+		hubproto.ProviderCloudFront:   0,
+		hubproto.ProviderCloudFrontV6: 0,
+		hubproto.ProviderGcore:        0,
 	}
 	for _, g := range groups {
 		cnt := len(g.Blacklist) + len(g.ForceTest) + len(g.Exempt)
@@ -1126,6 +1130,7 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
     <button type="button" class="ghost sm" data-lists-ch="all">全部 <span class="badge" data-lc="all">` + esc(chCounts["all"]) + `</span></button>
     <button type="button" class="ghost sm" data-lists-ch="cloudflare">Cloudflare <span class="badge" data-lc="cloudflare">` + esc(chCounts[hubproto.ProviderCloudflare]) + `</span></button>
     <button type="button" class="ghost sm" data-lists-ch="cloudfront">AWS CloudFront <span class="badge" data-lc="cloudfront">` + esc(chCounts[hubproto.ProviderCloudFront]) + `</span></button>
+    <button type="button" class="ghost sm" data-lists-ch="cloudfront_v6">AWS CloudFront v6 <span class="badge" data-lc="cloudfront_v6">` + esc(chCounts[hubproto.ProviderCloudFrontV6]) + `</span></button>
     <button type="button" class="ghost sm" data-lists-ch="gcore">Gcore CDN <span class="badge" data-lc="gcore">` + esc(chCounts[hubproto.ProviderGcore]) + `</span></button>
   </div>
   <p class="hint">三表互斥状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。三个 CDN 池平级展示，未产生数据的分组可直接配置「统一节点配置」或手动添加 IP。</p>

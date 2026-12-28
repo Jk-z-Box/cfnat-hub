@@ -74,7 +74,7 @@ func (a *App) allChannelApps() []*App {
 	out := make([]*App, 0, len(hubproto.AllProviders))
 	out = append(out, root)
 	root.channelsMu.Lock()
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		if child := root.channels[ch]; child != nil {
 			out = append(out, child)
 		}
@@ -535,7 +535,7 @@ func (a *App) initSecondaryChannels() {
 	if a.channels == nil {
 		a.channels = make(map[string]*App)
 	}
-	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+	for _, ch := range hubproto.SecondaryProviders {
 		if a.channels[ch] == nil {
 			a.channels[ch] = newSecondaryChannel(a, ch, a.cfg)
 		}

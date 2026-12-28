@@ -82,14 +82,19 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	mExStandbyIv := p != nil && p.ExemptStandbyRefreshInterval != nil
 
 	_, rpCh := hubproto.SplitRegionProviderKey(regionKey)
+	isCFV6 := hubproto.IsIPv6Provider(rpCh)
 	defSampleMode := "prefix_balanced"
-	if rpCh == hubproto.ProviderCloudFront {
+	if hubproto.IsCloudFrontProvider(rpCh) {
 		defSampleMode = "per_subnet"
+	}
+	defSubnetBits, minSubnetBits, maxSubnetBits, subnetBitsLabel, maxPerSubLabel := 24, 16, 32, "子网拆分粒度 (/16–/32)", "单 /24 最多入池数"
+	if isCFV6 {
+		defSubnetBits, minSubnetBits, maxSubnetBits, subnetBitsLabel, maxPerSubLabel = 48, 32, 64, "子网拆分粒度 (/32–/64)", "单 /48 最多入池数"
 	}
 	defCheckURL := "https://cloudflare.com/cdn-cgi/trace"
 	defSpeedURL := "https://speed.cloudflare.com/__down?bytes=50000000"
 	switch rpCh {
-	case hubproto.ProviderCloudFront:
+	case hubproto.ProviderCloudFront, hubproto.ProviderCloudFrontV6:
 		defCheckURL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
 		defSpeedURL = "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
 	case hubproto.ProviderGcore:
@@ -163,9 +168,9 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-hint">AWS 建议按子网分层采样</div>
         </div>
         <div class="field">
-          <div class="field-top"><label>子网拆分粒度 (/16–/32)</label><label class="mini-check"><input type="checkbox" name="m_sample_subnet_bits" value="1"` + chk(mSubnetBits) + `>托管</label></div>
-          <input name="sample_subnet_bits" type="number" min="16" max="32" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SampleSubnetBits }), 24)) + `">
-          <div class="field-hint">仅分层采样模式生效（默认 24）</div>
+          <div class="field-top"><label>` + esc(subnetBitsLabel) + `</label><label class="mini-check"><input type="checkbox" name="m_sample_subnet_bits" value="1"` + chk(mSubnetBits) + `>托管</label></div>
+          <input name="sample_subnet_bits" type="number" min="` + esc(minSubnetBits) + `" max="` + esc(maxSubnetBits) + `" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SampleSubnetBits }), defSubnetBits)) + `">
+          <div class="field-hint">仅分层采样模式生效（默认 ` + esc(defSubnetBits) + `）</div>
         </div>
         <div class="field">
           <div class="field-top"><label>每子网抽样 IP 数</label><label class="mini-check"><input type="checkbox" name="m_subnet_sample_count" value="1"` + chk(mSubnetCnt) + `>托管</label></div>
@@ -186,7 +191,7 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <select name="scan_full_probe">` + opt("0", "关闭（凑够即停）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanFullProbe }), false), "1", "0")) + opt("1", "开启（扫完低延迟段）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanFullProbe }), false), "1", "0")) + `</select>
         </div>
         <div class="field">
-          <div class="field-top"><label>单 /24 最多入池数</label><label class="mini-check"><input type="checkbox" name="m_max_ips_per_subnet" value="1"` + chk(mMaxPerSub) + `>托管</label></div>
+          <div class="field-top"><label>` + esc(maxPerSubLabel) + `</label><label class="mini-check"><input type="checkbox" name="m_max_ips_per_subnet" value="1"` + chk(mMaxPerSub) + `>托管</label></div>
           <input name="max_ips_per_subnet" type="number" min="0" max="16" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxIPsPerSubnet }), 0)) + `">
           <div class="field-hint">0=不限，范围 0–16</div>
         </div>
@@ -378,6 +383,7 @@ func writeRemoteNodeModal(b *strings.Builder) {
     <span class="small" style="font-weight:600;">CDN 通道：</span>
     <button type="button" class="subtab active" data-rn-ch="cloudflare" onclick="switchRNChannel('cloudflare')">Cloudflare</button>
     <button type="button" class="subtab" data-rn-ch="cloudfront" onclick="switchRNChannel('cloudfront')">AWS CloudFront</button>
+    <button type="button" class="subtab" data-rn-ch="cloudfront_v6" onclick="switchRNChannel('cloudfront_v6')">AWS CloudFront v6</button>
     <button type="button" class="subtab" data-rn-ch="gcore" onclick="switchRNChannel('gcore')">Gcore CDN</button>
     <button type="button" class="ghost sm" id="rn-btn-ch-enable" onclick="rnToggleChannelEnabled()" style="margin-left:auto;">启用/停用本通道</button>
     <button type="button" class="ghost sm" onclick="rnAction('sync_dns')">同步本通道 DNS</button>
@@ -820,7 +826,7 @@ let _rnConfigLoadedChannel = '';
 let _rnConfigReqSeq = 0;
 
 function rnChannelLabel(ch) {
-  return ch === 'cloudfront' ? 'AWS CloudFront' : (ch === 'gcore' ? 'Gcore CDN' : 'Cloudflare');
+  return ch === 'cloudfront_v6' ? 'AWS CloudFront v6' : (ch === 'cloudfront' ? 'AWS CloudFront' : (ch === 'gcore' ? 'Gcore CDN' : 'Cloudflare'));
 }
 function renderRNChannelPills(chMap) {
   if (!chMap) return;
@@ -1049,13 +1055,16 @@ async function loadRNConfig() {
     }
     if (reqSeq !== _rnConfigReqSeq || reqCh !== _rnChannel) return;
     if (!d.ok) { showRNBanner('err', '读取节点配置失败：' + (d.error || '未知错误')); document.getElementById('rn-cfg-loading').textContent = '无法加载配置。'; return; }
-    if (d.multi_cdn_capable === false) {
-      document.querySelectorAll('[data-rn-ch]').forEach(b => {
-        if (b.dataset.rnCh !== 'cloudflare') { b.disabled = true; b.title = '节点版本不支持多 CDN 通道'; }
-      });
-    } else {
-      document.querySelectorAll('[data-rn-ch]').forEach(b => { b.disabled = false; b.title = ''; });
-    }
+    document.querySelectorAll('[data-rn-ch]').forEach(b => {
+      const ch = b.dataset.rnCh;
+      if (ch !== 'cloudflare' && d.multi_cdn_capable === false) {
+        b.disabled = true; b.title = '节点版本不支持多 CDN 通道';
+      } else if (ch === 'cloudfront_v6' && d.cloudfront_v6_capable === false) {
+        b.disabled = true; b.title = '节点版本不支持 CloudFront IPv6 通道（需 v1.13.9+）';
+      } else {
+        b.disabled = false; b.title = '';
+      }
+    });
     _rnConfigLoadedChannel = reqCh;
     const c = d.config || {};
     _rnSchemaVer = c.schema_version || 1;
@@ -1125,8 +1134,21 @@ async function loadRNConfig() {
     document.getElementById('rn-dial-timeout').value = c.dial_timeout_ms ?? '';
     document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
     document.getElementById('rn-scan-interval').value = c.scan_interval || '';
-    document.getElementById('rn-sample-mode').value = c.ip_sample_mode || (_rnChannel === 'cloudfront' ? 'per_subnet' : 'prefix_balanced');
-    document.getElementById('rn-subnet-bits').value = c.sample_subnet_bits ?? 24;
+    const isV6Ch = _rnChannel === 'cloudfront_v6';
+    const rnBitsEl = document.getElementById('rn-subnet-bits');
+    if (rnBitsEl) {
+      rnBitsEl.min = isV6Ch ? '32' : '16';
+      rnBitsEl.max = isV6Ch ? '64' : '32';
+      const lbl = rnBitsEl.closest('.field') && rnBitsEl.closest('.field').querySelector('label');
+      if (lbl) lbl.textContent = isV6Ch ? '子网拆分粒度 (/32–/64)' : '子网拆分粒度 (/16–/32)';
+    }
+    const rnPerSubEl = document.getElementById('rn-max-per-sub');
+    if (rnPerSubEl) {
+      const lbl = rnPerSubEl.closest('.field') && rnPerSubEl.closest('.field').querySelector('label');
+      if (lbl) lbl.textContent = isV6Ch ? '单 /48 最多入池数 (0=不限)' : '单 /24 最多入池数 (0=不限)';
+    }
+    document.getElementById('rn-sample-mode').value = c.ip_sample_mode || ((_rnChannel === 'cloudfront' || isV6Ch) ? 'per_subnet' : 'prefix_balanced');
+    document.getElementById('rn-subnet-bits').value = c.sample_subnet_bits ?? (isV6Ch ? 48 : 24);
     document.getElementById('rn-subnet-cnt').value = c.subnet_sample_count ?? 1;
     document.getElementById('rn-unlim-cand').value = c.scan_unlimited_candidates ? '1' : '0';
     document.getElementById('rn-tcp-timeout').value = c.scan_tcp_timeout_ms ?? 0;
@@ -1819,9 +1841,9 @@ function applyAdminSnapshot(s) {
   });
 
   // Regions live summary badges & channel filter totals
-  const chTotals = { all: 0, cloudflare: 0, cloudfront: 0, gcore: 0 };
+  const chTotals = { all: 0, cloudflare: 0, cloudfront: 0, cloudfront_v6: 0, gcore: 0 };
   (s.regions || []).forEach(r => {
-    const ch = r.channel || (r.key && r.key.endsWith('::cloudfront') ? 'cloudfront' : (r.key && r.key.endsWith('::gcore') ? 'gcore' : 'cloudflare'));
+    const ch = r.channel || (r.key && r.key.endsWith('::cloudfront_v6') ? 'cloudfront_v6' : (r.key && r.key.endsWith('::cloudfront') ? 'cloudfront' : (r.key && r.key.endsWith('::gcore') ? 'gcore' : 'cloudflare')));
     const total = (r.bl || 0) + (r.ft || 0) + (r.ex || 0);
     chTotals.all += total;
     if (chTotals[ch] !== undefined) chTotals[ch] += total;
@@ -1843,11 +1865,11 @@ function fmtMBpsJS(v) {
   return String(Math.round(v * 100) / 100) + ' MB/s';
 }
 function shortChLabelJS(ch) {
-  return ch === 'cloudfront' ? 'AWS' : (ch === 'gcore' ? 'Gcore' : 'CF');
+  return ch === 'cloudfront_v6' ? 'AWS6' : (ch === 'cloudfront' ? 'AWS' : (ch === 'gcore' ? 'Gcore' : 'CF'));
 }
 function renderNodeChannelMetaJS(n) {
   const cm = n.channel_meta || null;
-  const order = ['cloudflare', 'cloudfront', 'gcore'];
+  const order = ['cloudflare', 'cloudfront', 'cloudfront_v6', 'gcore'];
   const pills = [];
   order.forEach(ch => {
     let meta = cm && cm[ch];
@@ -1886,7 +1908,7 @@ function renderNodeChannelMetaJS(n) {
   return pills.join('');
 }
 function renderNodeRegionPolicyJS(n) {
-  const order = ['cloudflare', 'cloudfront', 'gcore'];
+  const order = ['cloudflare', 'cloudfront', 'cloudfront_v6', 'gcore'];
   const okParts = [];
   const errParts = [];
   order.forEach(ch => {
@@ -1914,6 +1936,7 @@ function renderNodeRegionPolicyJS(n) {
   const hasSearch = bar.dataset.searchActive === '1';
   const emptyHint = document.getElementById('lists-ch-empty');
   const chFromKey = (k) => {
+    if (k.endsWith('::cloudfront_v6')) return 'cloudfront_v6';
     if (k.endsWith('::cloudfront')) return 'cloudfront';
     if (k.endsWith('::gcore')) return 'gcore';
     return 'cloudflare';
@@ -1926,7 +1949,7 @@ function renderNodeRegionPolicyJS(n) {
   } else {
     try { cur = localStorage.getItem('cfnat_lists_ch') || 'all'; } catch {}
   }
-  if (!['all', 'cloudflare', 'cloudfront', 'gcore'].includes(cur)) cur = 'all';
+  if (!['all', 'cloudflare', 'cloudfront', 'cloudfront_v6', 'gcore'].includes(cur)) cur = 'all';
 
   function apply(ch, persist) {
     cur = ch;
