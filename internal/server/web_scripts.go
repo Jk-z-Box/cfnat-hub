@@ -449,6 +449,8 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>冷却统计窗口 (小时)</label><input id="rn-ex-win" data-v2="1" type="number" min="1" max="720"></div>
                 <div class="field"><label>冷却占比门槛 (0–1)</label><input id="rn-ex-ratio" data-v2="1" type="number" step="0.05" min="0" max="1"></div>
                 <div class="field"><label>最小观察样本</label><input id="rn-ex-samples" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>免测在池上限 (0=不限, ≤池目标数量)</label><input id="rn-ex-max-pool" data-v2="1" type="number" min="0"></div>
+                <div class="field"><label>热备轮巡间隔 (如 15m, 0s=关闭)</label><input id="rn-ex-standby-iv" data-v2="1" placeholder="15m"></div>
               </div>
             </div>
 
@@ -1117,6 +1119,8 @@ async function loadRNConfig() {
     document.getElementById('rn-ex-win').value = c.exempt_recovery_window_hours ?? 24;
     document.getElementById('rn-ex-ratio').value = c.exempt_recovery_max_ratio ?? 0.8;
     document.getElementById('rn-ex-samples').value = c.exempt_recovery_min_samples ?? 10;
+    document.getElementById('rn-ex-max-pool').value = c.exempt_max_pool_size ?? 0;
+    document.getElementById('rn-ex-standby-iv').value = c.exempt_standby_refresh_interval ?? '15m';
 
     document.getElementById('rn-blr-en').value = c.blacklist_retest_enabled ? '1' : '0';
     document.getElementById('rn-blr-h').value = c.blacklist_retest_interval_hours ?? 6;
@@ -1278,6 +1282,8 @@ async function saveRNConfig() {
     patch.exempt_recovery_window_hours = Number(document.getElementById('rn-ex-win').value);
     patch.exempt_recovery_max_ratio = Number(document.getElementById('rn-ex-ratio').value);
     patch.exempt_recovery_min_samples = Number(document.getElementById('rn-ex-samples').value);
+    patch.exempt_max_pool_size = Number(document.getElementById('rn-ex-max-pool').value) || 0;
+    patch.exempt_standby_refresh_interval = (document.getElementById('rn-ex-standby-iv').value || '').trim() || '0s';
     patch.blacklist_retest_concurrency = Number(document.getElementById('rn-blr-conc').value);
     patch.blacklist_retest_timeout_secs = Number(document.getElementById('rn-blr-timeout').value);
     if (_rnStandaloneLists) {

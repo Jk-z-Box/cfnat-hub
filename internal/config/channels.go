@@ -173,6 +173,7 @@ func DefaultCloudFrontChannel() *ChannelConfig {
 			ExemptProbeMode: "tcp", ExemptLatencyConcurrency: 20,
 			ExemptRecoveryEvictEnabled: true, ExemptRecoveryWindow: Duration(24 * time.Hour),
 			ExemptRecoveryMaxRatio: 0.6, ExemptRecoveryMinSamples: 20,
+			ExemptMaxPoolSize: 0, ExemptStandbyRefreshInterval: Duration(15 * time.Minute),
 		},
 		BlacklistSpeedTest: BlacklistSpeedTestConfig{
 			Enabled: false, Interval: Duration(24 * time.Hour), Timeout: Duration(5 * time.Second), Concurrency: 2,
@@ -246,6 +247,7 @@ func DefaultGcoreChannel() *ChannelConfig {
 			ExemptProbeMode: "tcp", ExemptLatencyConcurrency: 20,
 			ExemptRecoveryEvictEnabled: true, ExemptRecoveryWindow: Duration(24 * time.Hour),
 			ExemptRecoveryMaxRatio: 0.6, ExemptRecoveryMinSamples: 20,
+			ExemptMaxPoolSize: 0, ExemptStandbyRefreshInterval: Duration(15 * time.Minute),
 		},
 		BlacklistSpeedTest: BlacklistSpeedTestConfig{
 			Enabled: false, Interval: Duration(24 * time.Hour), Timeout: Duration(4 * time.Second), Concurrency: 2,
@@ -765,8 +767,10 @@ func (c *Config) SetChannelFromView(ch string, view Config) {
 			ExemptLatencyConcurrency:   view.PostPoolSpeedTest.ExemptLatencyConcurrency,
 			ExemptRecoveryEvictEnabled: view.PostPoolSpeedTest.ExemptRecoveryEvictEnabled,
 			ExemptRecoveryWindow:       view.PostPoolSpeedTest.ExemptRecoveryWindow,
-			ExemptRecoveryMaxRatio:     view.PostPoolSpeedTest.ExemptRecoveryMaxRatio,
-			ExemptRecoveryMinSamples:   view.PostPoolSpeedTest.ExemptRecoveryMinSamples,
+			ExemptRecoveryMaxRatio:       view.PostPoolSpeedTest.ExemptRecoveryMaxRatio,
+			ExemptRecoveryMinSamples:     view.PostPoolSpeedTest.ExemptRecoveryMinSamples,
+			ExemptMaxPoolSize:            view.PostPoolSpeedTest.ExemptMaxPoolSize,
+			ExemptStandbyRefreshInterval: view.PostPoolSpeedTest.ExemptStandbyRefreshInterval,
 		},
 		BlacklistSpeedTest: view.BlacklistSpeedTest,
 		Proxy:              view.Proxy,
@@ -837,6 +841,15 @@ func validateChannelConfig(ch string, view *Config) error {
 	}
 	if view.MaxIPsPerSubnet < 0 || view.MaxIPsPerSubnet > 16 {
 		return fmt.Errorf("%smax_ips_per_subnet 必须在 0 到 16 之间", prefix)
+	}
+	if view.PostPoolSpeedTest.ExemptMaxPoolSize < 0 {
+		return fmt.Errorf("%spost_pool_speed_test.exempt_max_pool_size 不能为负数", prefix)
+	}
+	if view.PostPoolSpeedTest.ExemptMaxPoolSize > 0 && view.PostPoolSpeedTest.ExemptMaxPoolSize > view.PoolSize {
+		return fmt.Errorf("%spost_pool_speed_test.exempt_max_pool_size 不能大于 pool_size", prefix)
+	}
+	if iv := view.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value(); iv < 0 || (iv > 0 && (iv < time.Minute || iv > 24*time.Hour)) {
+		return fmt.Errorf("%spost_pool_speed_test.exempt_standby_refresh_interval 必须为 0s（关闭）或在 1m 到 24h 之间", prefix)
 	}
 	if view.HealthLatencyMultiplier == 0 {
 		view.HealthLatencyMultiplier = 1.5

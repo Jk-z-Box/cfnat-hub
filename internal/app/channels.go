@@ -148,6 +148,7 @@ func newSecondaryChannel(parent *App, ch string, masterCfg config.Config) *App {
 		lastHedgePenaltyAt: make(map[netip.Addr]time.Time),
 		lowSpeedStrikes:    make(map[netip.Addr]lowSpeedStrike),
 		pinnedEligible:     make(map[netip.Addr]scanner.Result),
+		pinnedStandbyFails: make(map[netip.Addr]int),
 		state:              state,
 	}
 	child.eventCond = sync.NewCond(&child.eventMu)

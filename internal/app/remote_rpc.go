@@ -95,7 +95,9 @@ type RemoteConfigView struct {
 	ExemptRecoveryEvictEnabled bool    `json:"exempt_recovery_evict_enabled"`
 	ExemptRecoveryWindowHours  int     `json:"exempt_recovery_window_hours"`
 	ExemptRecoveryMaxRatio     float64 `json:"exempt_recovery_max_ratio"`
-	ExemptRecoveryMinSamples   int     `json:"exempt_recovery_min_samples"`
+	ExemptRecoveryMinSamples     int     `json:"exempt_recovery_min_samples"`
+	ExemptMaxPoolSize            int     `json:"exempt_max_pool_size"`
+	ExemptStandbyRefreshInterval string  `json:"exempt_standby_refresh_interval"`
 
 	BlacklistRetestEnabled       bool `json:"blacklist_retest_enabled"`
 	BlacklistRetestIntervalHours int  `json:"blacklist_retest_interval_hours"`
@@ -203,7 +205,9 @@ type RemoteConfigPatch struct {
 	ExemptRecoveryEvictEnabled *bool    `json:"exempt_recovery_evict_enabled,omitempty"`
 	ExemptRecoveryWindowHours  *int     `json:"exempt_recovery_window_hours,omitempty"`
 	ExemptRecoveryMaxRatio     *float64 `json:"exempt_recovery_max_ratio,omitempty"`
-	ExemptRecoveryMinSamples   *int     `json:"exempt_recovery_min_samples,omitempty"`
+	ExemptRecoveryMinSamples     *int     `json:"exempt_recovery_min_samples,omitempty"`
+	ExemptMaxPoolSize            *int     `json:"exempt_max_pool_size,omitempty"`
+	ExemptStandbyRefreshInterval *string  `json:"exempt_standby_refresh_interval,omitempty"`
 
 	BlacklistRetestEnabled       *bool `json:"blacklist_retest_enabled,omitempty"`
 	BlacklistRetestIntervalHours *int  `json:"blacklist_retest_interval_hours,omitempty"`
@@ -324,7 +328,15 @@ func buildRemoteConfigViewOpts(cfg config.Config, includeSyncedLists bool) Remot
 		ExemptRecoveryEvictEnabled: cfg.PostPoolSpeedTest.ExemptRecoveryEvictEnabled,
 		ExemptRecoveryWindowHours:  int(cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value() / time.Hour),
 		ExemptRecoveryMaxRatio:     cfg.PostPoolSpeedTest.ExemptRecoveryMaxRatio,
-		ExemptRecoveryMinSamples:   cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples,
+		ExemptRecoveryMinSamples:     cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples,
+		ExemptMaxPoolSize:            cfg.PostPoolSpeedTest.ExemptMaxPoolSize,
+		ExemptStandbyRefreshInterval: func() string {
+			iv := cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
+			if iv <= 0 {
+				return "0s"
+			}
+			return iv.String()
+		}(),
 
 		BlacklistRetestEnabled:       cfg.BlacklistSpeedTest.Enabled,
 		BlacklistRetestIntervalHours: int(cfg.BlacklistSpeedTest.Interval.Value() / time.Hour),
@@ -734,6 +746,21 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	}
 	if patch.ExemptRecoveryMinSamples != nil {
 		next.PostPoolSpeedTest.ExemptRecoveryMinSamples = *patch.ExemptRecoveryMinSamples
+	}
+	if patch.ExemptMaxPoolSize != nil {
+		next.PostPoolSpeedTest.ExemptMaxPoolSize = *patch.ExemptMaxPoolSize
+	}
+	if patch.ExemptStandbyRefreshInterval != nil {
+		raw := strings.TrimSpace(*patch.ExemptStandbyRefreshInterval)
+		if raw == "" || raw == "0" {
+			next.PostPoolSpeedTest.ExemptStandbyRefreshInterval = 0
+		} else {
+			dur, err := time.ParseDuration(raw)
+			if err != nil {
+				return fmt.Errorf("无效的免测热备轮巡间隔: %w", err)
+			}
+			next.PostPoolSpeedTest.ExemptStandbyRefreshInterval = config.Duration(dur)
+		}
 	}
 	if patch.BlacklistRetestEnabled != nil {
 		next.BlacklistSpeedTest.Enabled = *patch.BlacklistRetestEnabled

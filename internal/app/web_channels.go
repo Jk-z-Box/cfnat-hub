@@ -164,7 +164,11 @@ func (w *webServer) channelDetailSnapshot(ch string) map[string]any {
 			pinnedSub = "暂无固定免测 IP"
 		} else {
 			pinnedMain = fmt.Sprintf("%d 个", state.PinnedPool.Total)
-			pinnedSub = fmt.Sprintf("健康 %d · 冷却 %d", state.PinnedPool.Active, state.PinnedPool.Cooling)
+			if state.PinnedPool.ActiveLimit > 0 || state.PinnedPool.Standby > 0 {
+				pinnedSub = fmt.Sprintf("在池 %d · 热备 %d · 冷却 %d", state.PinnedPool.Active, state.PinnedPool.Standby, state.PinnedPool.Cooling)
+			} else {
+				pinnedSub = fmt.Sprintf("健康 %d · 冷却 %d", state.PinnedPool.Active, state.PinnedPool.Cooling)
+			}
 		}
 	}
 
@@ -827,6 +831,8 @@ function buildPoolPanelHTML(ch, label) {
             '<div><label>冷却统计窗口 小时</label><input id="' + p + 'ex-win" type="number" min="1" max="720"></div>' +
             '<div><label>冷却占比门槛 (0–1)</label><input id="' + p + 'ex-ratio" type="number" step="0.05" min="0" max="1"></div>' +
             '<div><label>最小观察样本</label><input id="' + p + 'ex-samples" type="number" min="1"></div>' +
+            '<div><label>免测在池上限（0=不限，≤池目标数量）</label><input id="' + p + 'ex-max-pool" type="number" min="0"></div>' +
+            '<div><label>免测热备轮巡间隔（如 15m，0s=关闭）</label><input id="' + p + 'ex-standby-iv" placeholder="15m"></div>' +
           '</div>' +
           '<h4>黑名单 IP 定时重测</h4>' +
           '<label class="inline-check"><input type="checkbox" id="' + p + 'blr-en"> 启用黑名单 IP 定时测速</label>' +
@@ -1066,6 +1072,8 @@ async function loadPoolConfig(ch) {
     setV('ex-win', c.exempt_recovery_window_hours || 24);
     setV('ex-ratio', c.exempt_recovery_max_ratio || 0.6);
     setV('ex-samples', c.exempt_recovery_min_samples || 20);
+    setV('ex-max-pool', c.exempt_max_pool_size != null ? c.exempt_max_pool_size : 0);
+    setV('ex-standby-iv', c.exempt_standby_refresh_interval || '15m');
 
     setC('blr-en', c.blacklist_retest_enabled);
     setV('blr-h', c.blacklist_retest_interval_hours || 24);
@@ -1170,6 +1178,8 @@ async function savePoolConfig(ch) {
     exempt_recovery_window_hours: parseInt(getV('ex-win'), 10) || 24,
     exempt_recovery_max_ratio: parseFloat(getV('ex-ratio')) || 0.6,
     exempt_recovery_min_samples: parseInt(getV('ex-samples'), 10) || 20,
+    exempt_max_pool_size: Number.isNaN(parseInt(getV('ex-max-pool'), 10)) ? 0 : parseInt(getV('ex-max-pool'), 10),
+    exempt_standby_refresh_interval: getV('ex-standby-iv').trim() || '0s',
     blacklist_retest_enabled: getC('blr-en'),
     blacklist_retest_interval_hours: parseInt(getV('blr-h'), 10) || 24,
     blacklist_retest_concurrency: parseInt(getV('blr-conc'), 10) || 2,

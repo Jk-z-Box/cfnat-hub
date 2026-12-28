@@ -139,3 +139,50 @@ func TestScanStrategyOptionsRoundTripAndValidation(t *testing.T) {
 		t.Fatal("expected error for max_ips_per_subnet > 16")
 	}
 }
+
+func TestExemptTwoTierPoolConfigRoundTripAndValidation(t *testing.T) {
+	cfg := Defaults()
+	cfg.EnsureChannels()
+	aws := cfg.ChannelView(hubproto.ProviderCloudFront)
+	aws.PoolSize = 30
+	aws.ValidIPCount = 30
+	aws.PostPoolSpeedTest.ExemptMaxPoolSize = 20
+	aws.PostPoolSpeedTest.ExemptStandbyRefreshInterval = Duration(10 * 60 * 1e9) // 10m
+	cfg.SetChannelFromView(hubproto.ProviderCloudFront, aws)
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := loaded.ChannelView(hubproto.ProviderCloudFront)
+	if got.PostPoolSpeedTest.ExemptMaxPoolSize != 20 || got.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value().String() != "10m0s" {
+		t.Fatalf("two-tier exempt options did not round-trip: max=%d iv=%s", got.PostPoolSpeedTest.ExemptMaxPoolSize, got.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value())
+	}
+
+	// 0s disables standby refresh cleanly.
+	got.PostPoolSpeedTest.ExemptStandbyRefreshInterval = 0
+	cfg.SetChannelFromView(hubproto.ProviderCloudFront, got)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected 0s standby refresh valid, got: %v", err)
+	}
+
+	// ExemptMaxPoolSize > PoolSize rejected.
+	bad := Defaults()
+	bad.PoolSize = 10
+	bad.ValidIPCount = 10
+	bad.PostPoolSpeedTest.ExemptMaxPoolSize = 11
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error when exempt_max_pool_size > pool_size")
+	}
+
+	// Standby interval too small (30s) rejected.
+	bad = Defaults()
+	bad.PostPoolSpeedTest.ExemptStandbyRefreshInterval = Duration(30 * 1e9)
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error when exempt_standby_refresh_interval < 1m")
+	}
+}

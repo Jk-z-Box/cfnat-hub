@@ -87,8 +87,10 @@ type PostPoolSpeedTestConfig struct {
 	ExemptLatencyConcurrency   int      `json:"exempt_latency_concurrency"`
 	ExemptRecoveryEvictEnabled bool     `json:"exempt_recovery_evict_enabled"`
 	ExemptRecoveryWindow       Duration `json:"exempt_recovery_window"`
-	ExemptRecoveryMaxRatio     float64  `json:"exempt_recovery_max_ratio"`
-	ExemptRecoveryMinSamples   int      `json:"exempt_recovery_min_samples"`
+	ExemptRecoveryMaxRatio       float64  `json:"exempt_recovery_max_ratio"`
+	ExemptRecoveryMinSamples     int      `json:"exempt_recovery_min_samples"`
+	ExemptMaxPoolSize            int      `json:"exempt_max_pool_size,omitempty"`
+	ExemptStandbyRefreshInterval Duration `json:"exempt_standby_refresh_interval,omitempty"`
 }
 
 type BlacklistSpeedTestConfig struct {
@@ -282,6 +284,7 @@ func Defaults() Config {
 			ExemptProbeMode: "tcp", ExemptLatencyConcurrency: 20,
 			ExemptRecoveryEvictEnabled: true, ExemptRecoveryWindow: Duration(24 * time.Hour),
 			ExemptRecoveryMaxRatio: 0.6, ExemptRecoveryMinSamples: 20,
+			ExemptMaxPoolSize: 0, ExemptStandbyRefreshInterval: Duration(15 * time.Minute),
 		},
 		BlacklistSpeedTest: BlacklistSpeedTestConfig{
 			Enabled: false, Interval: Duration(24 * time.Hour), Timeout: Duration(5 * time.Second), Concurrency: 3,
@@ -1231,6 +1234,23 @@ func applyKey(cfg *Config, key, value string) error {
 			return errors.New("post_pool_speed_test.exempt_recovery_min_samples 必须是整数")
 		}
 		cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples = parsed
+	case "post_pool_speed_test_exempt_max_pool_size":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("post_pool_speed_test.exempt_max_pool_size 必须是整数")
+		}
+		cfg.PostPoolSpeedTest.ExemptMaxPoolSize = parsed
+	case "post_pool_speed_test_exempt_standby_refresh_interval":
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "0" || trimmed == "" {
+			cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval = 0
+		} else {
+			parsed, err := time.ParseDuration(trimmed)
+			if err != nil {
+				return errors.New("post_pool_speed_test.exempt_standby_refresh_interval 格式无效，请使用 15m、1h 或 0s")
+			}
+			cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval = Duration(parsed)
+		}
 	case "blacklist_speed_test_enabled":
 		parsed, err := strconv.ParseBool(value)
 		if err != nil {

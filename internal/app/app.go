@@ -98,12 +98,14 @@ type PinnedPoolState struct {
 	Enabled      bool     `json:"enabled"`
 	Total        int      `json:"total"`
 	Active       int      `json:"active"`
+	Standby      int      `json:"standby"`
 	Cooling      int      `json:"cooling"`
 	Evicted      int      `json:"evicted"`
 	LastEvicted  []string `json:"last_evicted,omitempty"`
 	Window       string   `json:"window,omitempty"`
 	MaxRatio     float64  `json:"max_ratio,omitempty"`
 	MinSamples   int      `json:"min_samples,omitempty"`
+	ActiveLimit  int      `json:"active_limit,omitempty"`
 	DynamicLimit int      `json:"dynamic_limit"`
 }
 
@@ -180,6 +182,7 @@ type App struct {
 	consecutiveBreakers    int
 	lowSpeedStrikes        map[netip.Addr]lowSpeedStrike
 	pinnedEligible         map[netip.Addr]scanner.Result
+	pinnedStandbyFails     map[netip.Addr]int
 	scanPaused             bool
 	nextBlacklistSpeedTest time.Time
 	state                  RuntimeState
@@ -236,6 +239,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		lastHedgePenaltyAt: make(map[netip.Addr]time.Time),
 		lowSpeedStrikes:    make(map[netip.Addr]lowSpeedStrike),
 		pinnedEligible:     make(map[netip.Addr]scanner.Result),
+		pinnedStandbyFails: make(map[netip.Addr]int),
 		state:              state,
 	}
 	app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
@@ -457,13 +461,31 @@ func (a *App) maintain(ctx context.Context) {
 	monitorTimer := time.NewTimer(monitorInterval)
 	retryTicker := time.NewTicker(healthInterval)
 	blacklistSpeedTicker := time.NewTicker(time.Minute)
+	a.mu.Lock()
+	standbyInit := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
+	a.mu.Unlock()
+	if standbyInit <= 0 {
+		standbyInit = time.Minute
+	}
+	standbyTimer := time.NewTimer(standbyInit)
 	defer monitorTimer.Stop()
 	defer retryTicker.Stop()
 	defer blacklistSpeedTicker.Stop()
+	defer standbyTimer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-standbyTimer.C:
+			a.mu.Lock()
+			siv := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
+			a.mu.Unlock()
+			if siv > 0 {
+				a.refreshStandbyPinnedPool(ctx)
+				standbyTimer.Reset(siv)
+			} else {
+				standbyTimer.Reset(time.Minute)
+			}
 		case <-scanC:
 			if a.scansPaused() {
 				continue
@@ -879,23 +901,107 @@ func (a *App) activePinnedResultsLocked() []scanner.Result {
 	return results
 }
 
+const standbyEvictFailThreshold = 5
+
+func selectPinnedForActivePool(avail []scanner.Result, maxPerSubnet, capLimit int) []scanner.Result {
+	if capLimit <= 0 || len(avail) <= capLimit {
+		return avail
+	}
+	if maxPerSubnet <= 0 {
+		return avail[:capLimit]
+	}
+	picked := make([]scanner.Result, 0, capLimit)
+	overflow := make([]scanner.Result, 0)
+	bucketCnt := make(map[netip.Prefix]int)
+	for _, r := range avail {
+		var b netip.Prefix
+		if r.IP.Is4() {
+			b = netip.PrefixFrom(r.IP, 24).Masked()
+		} else {
+			b = netip.PrefixFrom(r.IP, 48).Masked()
+		}
+		if bucketCnt[b] < maxPerSubnet {
+			bucketCnt[b]++
+			if len(picked) < capLimit {
+				picked = append(picked, r)
+			}
+		} else {
+			overflow = append(overflow, r)
+		}
+	}
+	if len(picked) < capLimit && len(overflow) > 0 {
+		for _, r := range overflow {
+			if len(picked) >= capLimit {
+				break
+			}
+			picked = append(picked, r)
+		}
+		sortResults(picked)
+	}
+	return picked
+}
+
 func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Result {
-	pinned := a.activePinnedResultsLocked()
+	allPinned := a.activePinnedResultsLocked()
 	recovering := make(map[netip.Addr]struct{}, len(a.recovery))
 	for _, result := range a.recovery {
 		recovering[result.IP] = struct{}{}
 	}
-	merged := make([]scanner.Result, 0, len(dynamic)+len(pinned))
-	seen := map[netip.Addr]struct{}{}
-	for _, result := range pinned {
+	availPinned := make([]scanner.Result, 0, len(allPinned))
+	allPinnedSet := make(map[netip.Addr]struct{}, len(allPinned))
+	for _, result := range allPinned {
+		allPinnedSet[result.IP] = struct{}{}
 		if _, ok := recovering[result.IP]; ok {
 			continue
 		}
-		seen[result.IP] = struct{}{}
-		merged = append(merged, result)
+		availPinned = append(availPinned, result)
 	}
+	pinLimit := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+	if pinLimit <= 0 {
+		// Legacy unlimited pinned behavior.
+		merged := make([]scanner.Result, 0, len(dynamic)+len(availPinned))
+		seen := map[netip.Addr]struct{}{}
+		for _, result := range availPinned {
+			seen[result.IP] = struct{}{}
+			merged = append(merged, result)
+		}
+		for _, result := range dynamic {
+			if _, ok := seen[result.IP]; ok {
+				continue
+			}
+			if _, ok := recovering[result.IP]; ok {
+				continue
+			}
+			if blacklistedAddr(result.IP, a.cfg.IPBlacklist) {
+				continue
+			}
+			seen[result.IP] = struct{}{}
+			merged = append(merged, result)
+		}
+		sortResults(merged)
+		a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
+		return merged
+	}
+
+	// Option A: unified total pool cap (<= pool_size); pinned takes up to min(pinLimit, pool_size).
+	effPinCap := min(pinLimit, a.cfg.PoolSize)
+	chosenPinned := selectPinnedForActivePool(availPinned, a.cfg.MaxIPsPerSubnet, effPinCap)
+	dynCap := max(0, a.cfg.PoolSize-len(chosenPinned))
+
+	filteredDyn := make([]scanner.Result, 0, len(dynamic))
+	seen := make(map[netip.Addr]struct{}, len(chosenPinned)+dynCap)
+	for _, result := range chosenPinned {
+		seen[result.IP] = struct{}{}
+	}
+	configuredSet := a.configuredPinnedExactSetLocked()
 	for _, result := range dynamic {
 		if _, ok := seen[result.IP]; ok {
+			continue
+		}
+		if _, ok := allPinnedSet[result.IP]; ok {
+			continue
+		}
+		if _, ok := configuredSet[result.IP]; ok {
 			continue
 		}
 		if _, ok := recovering[result.IP]; ok {
@@ -905,10 +1011,18 @@ func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Resul
 			continue
 		}
 		seen[result.IP] = struct{}{}
-		merged = append(merged, result)
+		filteredDyn = append(filteredDyn, result)
 	}
+	sortResults(filteredDyn)
+	if len(filteredDyn) > dynCap {
+		filteredDyn = filteredDyn[:dynCap]
+	}
+
+	merged := make([]scanner.Result, 0, len(chosenPinned)+len(filteredDyn))
+	merged = append(merged, chosenPinned...)
+	merged = append(merged, filteredDyn...)
 	sortResults(merged)
-	a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
+	a.updatePinnedPoolStateLocked(configuredSet)
 	return merged
 }
 
@@ -929,26 +1043,51 @@ func (a *App) updatePinnedPoolStateLocked(pinnedSet map[netip.Addr]struct{}) {
 	if pinnedSet == nil {
 		pinnedSet = map[netip.Addr]struct{}{}
 	}
+	activeSet := make(map[netip.Addr]struct{}, len(a.pool))
 	active := 0
 	for _, result := range a.pool {
+		activeSet[result.IP] = struct{}{}
 		if _, ok := pinnedSet[result.IP]; ok {
 			active++
 		}
 	}
+	coolingSet := make(map[netip.Addr]struct{}, len(a.recovery))
 	cooling := 0
 	for _, result := range a.recovery {
+		coolingSet[result.IP] = struct{}{}
 		if _, ok := pinnedSet[result.IP]; ok {
 			cooling++
 		}
 	}
+	standby := 0
+	if a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize > 0 {
+		for ip := range pinnedSet {
+			if _, ok := activeSet[ip]; ok {
+				continue
+			}
+			if _, ok := coolingSet[ip]; ok {
+				continue
+			}
+			if _, ok := a.pinnedEligible[ip]; ok || !a.cfg.PostPoolSpeedTest.ExemptLatencyFilterEnabled {
+				standby++
+			}
+		}
+	}
+	pinLimit := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+	dynLimit := a.cfg.PoolSize
+	if pinLimit > 0 {
+		dynLimit = max(0, a.cfg.PoolSize-min(pinLimit, a.cfg.PoolSize))
+	}
 	a.state.PinnedPool.Enabled = a.cfg.PostPoolSpeedTest.ExemptEnabled && a.cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled
 	a.state.PinnedPool.Total = len(pinnedSet)
 	a.state.PinnedPool.Active = active
+	a.state.PinnedPool.Standby = standby
 	a.state.PinnedPool.Cooling = cooling
+	a.state.PinnedPool.ActiveLimit = pinLimit
 	a.state.PinnedPool.Window = a.cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value().String()
 	a.state.PinnedPool.MaxRatio = a.cfg.PostPoolSpeedTest.ExemptRecoveryMaxRatio
 	a.state.PinnedPool.MinSamples = a.cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples
-	a.state.PinnedPool.DynamicLimit = a.cfg.PoolSize
+	a.state.PinnedPool.DynamicLimit = dynLimit
 }
 
 func (a *App) refreshPinnedEligibility(ctx context.Context, reason string) {
@@ -2363,6 +2502,14 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	if len(removed) > 0 || reordered || len(evictedPinned) > 0 {
 		a.proxy.Update(pool)
 	}
+	if len(removed) > 0 && a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize > 0 {
+		if promoted := a.promoteStandbyPinned(ctx, len(removed)); promoted > 0 {
+			a.mu.Lock()
+			pool = append([]scanner.Result(nil), a.pool...)
+			healthyCount = len(pool)
+			a.mu.Unlock()
+		}
+	}
 	if len(removed) > 0 {
 		a.logger.Warn("不健康 IP 已从转发池剔除并进入冷却恢复池", "removed", len(removed), "remaining", len(pool), "recovery", len(a.recoverySnapshot()))
 	}
@@ -2469,26 +2616,37 @@ func (a *App) addRecoveryLocked(result scanner.Result) {
 func (a *App) observePinnedCoolingLocked(now time.Time) map[netip.Addr]struct{} {
 	pinned := a.configuredPinnedExactSetLocked()
 	if len(pinned) == 0 {
-		a.state.PinnedPool = PinnedPoolState{Enabled: a.cfg.PostPoolSpeedTest.ExemptEnabled && a.cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled, DynamicLimit: a.cfg.PoolSize}
+		a.state.PinnedPool = PinnedPoolState{Enabled: a.cfg.PostPoolSpeedTest.ExemptEnabled && a.cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled, ActiveLimit: a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize, DynamicLimit: a.cfg.PoolSize}
 		return nil
 	}
 	if a.state.PinnedHealth == nil {
 		a.state.PinnedHealth = map[string]PinnedHealthState{}
 	}
+	activeInPool := make(map[netip.Addr]struct{}, len(a.pool))
+	for _, result := range a.pool {
+		activeInPool[result.IP] = struct{}{}
+	}
 	recovering := make(map[netip.Addr]struct{}, len(a.recovery))
 	for _, result := range a.recovery {
 		recovering[result.IP] = struct{}{}
 	}
+	capActive := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize > 0
 	evicted := map[netip.Addr]struct{}{}
 	window := a.cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value()
 	for ip := range pinned {
+		_, inActive := activeInPool[ip]
+		_, cooling := recovering[ip]
+		// Under two-tier standby mode, do not count idle standby IPs as healthy observations.
+		if capActive && !inActive && !cooling {
+			continue
+		}
 		key := ip.String()
 		st := a.state.PinnedHealth[key]
 		if st.WindowStartedAt.IsZero() || now.Sub(st.WindowStartedAt) > window {
 			st = PinnedHealthState{WindowStartedAt: now}
 		}
 		st.Observations++
-		if _, cooling := recovering[ip]; cooling {
+		if cooling {
 			st.CoolingObservations++
 		}
 		a.state.PinnedHealth[key] = st
@@ -2504,6 +2662,7 @@ func (a *App) observePinnedCoolingLocked(now time.Time) map[netip.Addr]struct{} 
 			removeSet[ip.String()] = struct{}{}
 			delete(a.state.PinnedHealth, ip.String())
 			delete(a.pinnedEligible, ip)
+			delete(a.pinnedStandbyFails, ip)
 			a.removeRecoveryLocked(ip)
 		}
 		a.cfg.PostPoolSpeedTest.ExemptList = removeAddrsFromList(a.cfg.PostPoolSpeedTest.ExemptList, removeSet)
@@ -2512,6 +2671,279 @@ func (a *App) observePinnedCoolingLocked(now time.Time) map[netip.Addr]struct{} 
 	}
 	a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
 	return evicted
+}
+
+// promoteStandbyPinned quickly probes standby exempt IPs to fill active pool slots vacated by failures.
+func (a *App) promoteStandbyPinned(ctx context.Context, maxPromote int) int {
+	a.mu.Lock()
+	cfg := a.cfg
+	pinLimit := cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+	if !cfg.PostPoolSpeedTest.ExemptEnabled || !cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled || pinLimit <= 0 {
+		a.mu.Unlock()
+		return 0
+	}
+	configured := a.configuredPinnedExactSetLocked()
+	activeSet := make(map[netip.Addr]struct{}, len(a.pool))
+	activePinned := 0
+	for _, r := range a.pool {
+		activeSet[r.IP] = struct{}{}
+		if _, ok := configured[r.IP]; ok {
+			activePinned++
+		}
+	}
+	coolingSet := make(map[netip.Addr]struct{}, len(a.recovery))
+	for _, r := range a.recovery {
+		coolingSet[r.IP] = struct{}{}
+	}
+	effCap := min(pinLimit, cfg.PoolSize)
+	need := effCap - activePinned
+	if maxPromote > 0 && need > maxPromote {
+		need = maxPromote
+	}
+	if need <= 0 {
+		a.mu.Unlock()
+		return 0
+	}
+	cands := make([]scanner.Result, 0, len(a.pinnedEligible))
+	for ip, res := range a.pinnedEligible {
+		if _, ok := configured[ip]; !ok {
+			continue
+		}
+		if _, ok := activeSet[ip]; ok {
+			continue
+		}
+		if _, ok := coolingSet[ip]; ok {
+			continue
+		}
+		cands = append(cands, res)
+	}
+	a.mu.Unlock()
+	if len(cands) == 0 {
+		return 0
+	}
+	sortResults(cands)
+	probeCount := min(len(cands), min(need*3, 12))
+	cands = cands[:probeCount]
+
+	probeCfg := cfg
+	probeCfg.MaxLatency = cfg.PostPoolSpeedTest.ExemptMaxLatency
+	probeScanner := scanner.New(probeCfg, a.logger)
+	type probeOut struct {
+		ip  netip.Addr
+		res scanner.Result
+		err error
+	}
+	outCh := make(chan probeOut, len(cands))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, min(6, len(cands)))
+	for _, c := range cands {
+		wg.Add(1)
+		go func(ip netip.Addr) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			r, err := probeScanner.ProbeWithMode(ctx, ip, cfg.PostPoolSpeedTest.ExemptProbeMode)
+			outCh <- probeOut{ip: ip, res: r, err: err}
+		}(c.IP)
+	}
+	wg.Wait()
+	close(outCh)
+
+	promoted := 0
+	a.mu.Lock()
+	for o := range outCh {
+		if o.err != nil {
+			delete(a.pinnedEligible, o.ip)
+			continue
+		}
+		a.pinnedEligible[o.ip] = o.res
+		if a.pinnedStandbyFails != nil {
+			delete(a.pinnedStandbyFails, o.ip)
+		}
+		promoted++
+	}
+	if promoted > 0 {
+		dynamic := a.dynamicPoolLocked()
+		pool := a.composeForwardPoolLocked(dynamic)
+		a.pool = pool
+		a.state.Targets = mergeTargetStates(a.pool, a.state.Targets)
+		a.state.PrimaryIP = valueOr(a.primaryIP(a.pool), "")
+		if len(a.pool) > 0 {
+			a.state.Status = "running"
+		}
+		a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
+		a.mu.Unlock()
+		a.proxy.Update(pool)
+		a.logger.Info("已从免测热备库即时补位", "promoted", promoted, "targets", len(pool), "primary_ip", valueOr(a.primaryIP(pool), "暂无"))
+		a.saveState()
+		return promoted
+	}
+	a.mu.Unlock()
+	return 0
+}
+
+// refreshStandbyPinnedPool periodically probes off-pool exempt standby IPs, promotes meaningfully
+// faster ones with hysteresis (10ms or 10%), and evicts repeatedly unreachable standby zombies.
+func (a *App) refreshStandbyPinnedPool(ctx context.Context) {
+	a.mu.Lock()
+	cfg := a.cfg
+	if !cfg.PostPoolSpeedTest.ExemptEnabled || !cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled ||
+		cfg.PostPoolSpeedTest.ExemptMaxPoolSize <= 0 || !cfg.PostPoolSpeedTest.ExemptLatencyFilterEnabled {
+		a.mu.Unlock()
+		return
+	}
+	configured := a.configuredPinnedExactSetLocked()
+	activeSet := make(map[netip.Addr]struct{}, len(a.pool))
+	for _, r := range a.pool {
+		activeSet[r.IP] = struct{}{}
+	}
+	coolingSet := make(map[netip.Addr]struct{}, len(a.recovery))
+	for _, r := range a.recovery {
+		coolingSet[r.IP] = struct{}{}
+	}
+	candidates := make([]netip.Addr, 0, len(configured))
+	for ip := range configured {
+		if _, ok := activeSet[ip]; ok {
+			continue
+		}
+		if _, ok := coolingSet[ip]; ok {
+			continue
+		}
+		candidates = append(candidates, ip)
+	}
+	a.mu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+
+	probeCfg := cfg
+	probeCfg.MaxLatency = cfg.PostPoolSpeedTest.ExemptMaxLatency
+	probeScanner := scanner.New(probeCfg, a.logger)
+	type probeItem struct {
+		ip  netip.Addr
+		res scanner.Result
+		err error
+	}
+	jobs := make(chan netip.Addr)
+	results := make(chan probeItem, len(candidates))
+	workers := min(max(1, cfg.PostPoolSpeedTest.ExemptLatencyConcurrency), len(candidates))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ip := range jobs {
+				checked, err := probeScanner.ProbeWithMode(ctx, ip, cfg.PostPoolSpeedTest.ExemptProbeMode)
+				results <- probeItem{ip: ip, res: checked, err: err}
+			}
+		}()
+	}
+	go func() {
+		defer close(jobs)
+		for _, ip := range candidates {
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- ip:
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	passed, failed := 0, 0
+	var evicted []string
+	var bestStandby scanner.Result
+	hasBest := false
+
+	a.mu.Lock()
+	if a.pinnedStandbyFails == nil {
+		a.pinnedStandbyFails = make(map[netip.Addr]int)
+	}
+	evictSet := make(map[string]struct{})
+	for item := range results {
+		if item.err != nil {
+			failed++
+			delete(a.pinnedEligible, item.ip)
+			if cfg.PostPoolSpeedTest.ExemptRecoveryEvictEnabled {
+				a.pinnedStandbyFails[item.ip]++
+				if a.pinnedStandbyFails[item.ip] >= standbyEvictFailThreshold {
+					evictSet[item.ip.String()] = struct{}{}
+					evicted = append(evicted, item.ip.String())
+					delete(a.pinnedStandbyFails, item.ip)
+					delete(a.state.PinnedHealth, item.ip.String())
+				}
+			}
+			continue
+		}
+		passed++
+		delete(a.pinnedStandbyFails, item.ip)
+		a.pinnedEligible[item.ip] = item.res
+		if !hasBest || item.res.LatencyMS < bestStandby.LatencyMS {
+			bestStandby = item.res
+			hasBest = true
+		}
+	}
+	if len(evictSet) > 0 {
+		a.cfg.PostPoolSpeedTest.ExemptList = removeAddrsFromList(a.cfg.PostPoolSpeedTest.ExemptList, evictSet)
+		a.state.PinnedPool.Evicted += len(evictSet)
+		a.state.PinnedPool.LastEvicted = append([]string(nil), evicted...)
+	}
+
+	// Check whether to fill empty pinned slot or promote a meaningfully faster standby IP (hysteresis: 10ms or 10%).
+	configuredNow := a.configuredPinnedExactSetLocked()
+	activePinned := make([]scanner.Result, 0)
+	for _, r := range a.pool {
+		if _, ok := configuredNow[r.IP]; ok {
+			activePinned = append(activePinned, r)
+		}
+	}
+	sortResults(activePinned)
+	pinCap := min(a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize, a.cfg.PoolSize)
+	shouldRecompose := len(activePinned) < pinCap && passed > 0
+	if !shouldRecompose && hasBest && len(activePinned) > 0 {
+		worst := activePinned[len(activePinned)-1]
+		if !isSyntheticLatency(worst.LatencyMS) {
+			hyst := max(int64(10), worst.LatencyMS/10)
+			if bestStandby.LatencyMS+hyst <= worst.LatencyMS {
+				shouldRecompose = true
+			}
+		} else {
+			shouldRecompose = true
+		}
+	}
+	var updatedPool []scanner.Result
+	promoted := false
+	if shouldRecompose {
+		prevPool := a.pool
+		updatedPool = a.composeForwardPoolLocked(a.dynamicPoolLocked())
+		if !sameResultIPs(prevPool, updatedPool) {
+			a.pool = updatedPool
+			a.state.Targets = mergeTargetStates(a.pool, a.state.Targets)
+			a.state.PrimaryIP = valueOr(a.primaryIP(a.pool), "")
+			if len(a.pool) > 0 {
+				a.state.Status = "running"
+			}
+			promoted = true
+		}
+	}
+	a.updatePinnedPoolStateLocked(configuredNow)
+	a.mu.Unlock()
+
+	if len(evicted) > 0 {
+		a.logger.Warn("免测热备 IP 连续多轮轮巡失败，已移出免测名单", "evicted", len(evicted), "ips", strings.Join(evicted, ","))
+		a.persistPostPoolExemptList()
+		if a.hubClient != nil {
+			a.reportListsPayload(hubproto.ListsReportPayload{EvictExempt: evicted})
+		}
+	}
+	if promoted {
+		a.proxy.Update(updatedPool)
+	}
+	a.logger.Info("免测热备库低频轮巡完成", "tested", len(candidates), "passed", passed, "failed", failed, "evicted", len(evicted), "promoted", promoted)
+	a.saveState()
 }
 
 func (a *App) persistPostPoolExemptList() {
@@ -2652,9 +3084,38 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 			continue
 		}
 		if _, pinned := pinnedSet[candidate.IP]; pinned {
-			a.pool = append(a.pool, candidate)
 			a.removeRecoveryLocked(candidate.IP)
-			changed = true
+			a.pinnedEligible[candidate.IP] = candidate
+			if a.pinnedStandbyFails != nil {
+				delete(a.pinnedStandbyFails, candidate.IP)
+			}
+			pinLimit := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+			if pinLimit <= 0 {
+				a.pool = append(a.pool, candidate)
+				changed = true
+				continue
+			}
+			pinCap := min(pinLimit, a.cfg.PoolSize)
+			activePinned := make([]scanner.Result, 0)
+			for _, r := range a.pool {
+				if _, ok := pinnedSet[r.IP]; ok {
+					activePinned = append(activePinned, r)
+				}
+			}
+			if len(activePinned) < pinCap {
+				a.pool = a.composeForwardPoolLocked(a.dynamicPoolLocked())
+				changed = true
+				continue
+			}
+			sortResults(activePinned)
+			worst := activePinned[len(activePinned)-1]
+			hyst := max(int64(10), worst.LatencyMS/10)
+			if isSyntheticLatency(worst.LatencyMS) || candidate.LatencyMS+hyst <= worst.LatencyMS {
+				a.pool = a.composeForwardPoolLocked(a.dynamicPoolLocked())
+				changed = true
+			} else {
+				a.updatePinnedPoolStateLocked(pinnedSet)
+			}
 			continue
 		}
 		dynamicPool := a.dynamicPoolLocked()
