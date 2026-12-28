@@ -657,7 +657,7 @@ document.querySelectorAll('[data-verify-detail]').forEach(btn=>{
       const rb=document.getElementById('vd-reasons');
       Object.entries(d.fail_reasons||{}).forEach(([k,v])=>{const sp=document.createElement('span');sp.className='badge off';sp.textContent=k+': '+v;rb.appendChild(sp);});
       _renderVerifyRows(document.getElementById('vd-tbody'),d.results);
-      document.getElementById('vd-copy-passed').onclick=async ()=>{try{await navigator.clipboard.writeText((d.passed_ips||[]).join('\n'));alert('已复制 '+(d.passed_ips||[]).length+' 个合格 IP');}catch(e){}};
+      document.getElementById('vd-copy-passed').onclick=async ()=>{const ips=(d.passed_ips||[]).join('\n');if(!ips)return;const ok=await copyTextToClipboard(ips);if(ok)alert('已复制 '+(d.passed_ips||[]).length+' 个合格 IP');};
     }catch(e){document.getElementById('vd-summary').textContent='读取报告失败：'+e;}
   });
 });
@@ -686,7 +686,7 @@ async function runAdHocVerify(){
     sum.textContent='检测完成：共 '+d.total+' → 合格 '+d.passed+' ('+pct+'%) · 第三方反代 '+d.proxy_count+' / 官方 '+d.official_count+(d.warning?' · ⚠ '+d.warning:'');
     _renderVerifyRows(tb,d.results);
     copyBtn.disabled=!(d.passed_ips&&d.passed_ips.length);
-    copyBtn.onclick=async ()=>{try{await navigator.clipboard.writeText((d.passed_ips||[]).join('\n'));copyBtn.textContent='已复制 '+d.passed_ips.length+' 个';setTimeout(()=>copyBtn.textContent='复制合格 IP',1500);}catch(e){}};
+    copyBtn.onclick=async ()=>{const ips=(d.passed_ips||[]).join('\n');if(!ips)return;const ok=await copyTextToClipboard(ips);if(ok){copyBtn.textContent='已复制 '+d.passed_ips.length+' 个';setTimeout(()=>copyBtn.textContent='复制合格 IP',1500);}};
   }catch(e){sum.textContent='检测失败：'+e;}
   finally{btn.disabled=false;}
 }

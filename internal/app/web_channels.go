@@ -621,14 +621,54 @@ function reconnectLogs() {
   };
 }
 
-function copyPrimaryIP() {
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    const host = document.querySelector('dialog[open]') || document.body;
+    host.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) return true;
+  } catch (e) {}
+  window.prompt('请手动复制', text);
+  return false;
+}
+
+async function copyPrimaryIP() {
   const btn = document.getElementById('ov-copy-ip');
   const ip = btn && btn.dataset.ip;
   if (!ip) return;
-  navigator.clipboard && navigator.clipboard.writeText(ip).then(() => {
+  const ok = await copyTextToClipboard(ip);
+  if (ok) {
     btn.textContent = '已复制';
-    setTimeout(() => { btn.textContent = '复制'; }, 1000);
-  });
+    setTimeout(() => { btn.textContent = '复制'; }, 1200);
+  }
+}
+
+async function copyWorkerScript(btn) {
+  const box = document.getElementById('worker-script-box');
+  const txt = box ? box.textContent : '';
+  if (!txt) return;
+  const ok = await copyTextToClipboard(txt);
+  if (ok && btn) {
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = '复制 Worker 脚本'; }, 1400);
+  }
 }
 
 async function ovAction(action) {
@@ -668,7 +708,7 @@ function buildPoolPanelHTML(ch, label) {
     '<details class="sub-config"><summary>0 落地机流量 Cloudflare Worker 测速脚本（一键复制）</summary>' +
     '<p class="hint">部署到自己域名下的 Cloudflare Worker，在 Variables and Secrets 添加 <code>SPEED_TOKEN</code> Secret 后，即可填入 <code>https://域名/speed</code> 或 <code>wss://域名/ws</code>。</p>' +
     '<pre id="worker-script-box" style="max-height:200px"></pre>' +
-    '<div class="actions"><button type="button" class="secondary" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById(\'worker-script-box\').textContent).then(()=>{this.textContent=\'已复制\';setTimeout(()=>this.textContent=\'复制 Worker 脚本\',1400)})">复制 Worker 脚本</button></div></details>'
+    '<div class="actions"><button type="button" class="secondary" onclick="copyWorkerScript(this)">复制 Worker 脚本</button></div></details>'
   ) : '';
   return (
     '<details class="pool-config-panel" id="pool-cfg-det-' + ch + '" data-pool-cfg="' + ch + '" ontoggle="if(this.open&&!_poolConfigs[\'' + ch + '\'])loadPoolConfig(\'' + ch + '\')">' +

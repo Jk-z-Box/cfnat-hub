@@ -564,18 +564,45 @@ if (window.location.search || window.location.pathname !== '/') {
   history.replaceState({}, '', '/');
 }
 
+// Copy helper supporting both HTTPS Clipboard API and HTTP LAN fallback.
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    const host = document.querySelector('dialog[open]') || document.body;
+    host.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) return true;
+  } catch {}
+  window.prompt('请手动复制', text);
+  return false;
+}
+
 // Copy buttons.
 document.querySelectorAll('[data-copy]').forEach(btn => {
   btn.addEventListener('click', async () => {
     let val = btn.dataset.copy;
     if (btn.dataset.abs === '1') val = new URL(val, window.location.origin).href;
-    try {
-      await navigator.clipboard.writeText(val);
+    const ok = await copyTextToClipboard(val);
+    if (ok) {
       const old = btn.textContent;
       btn.textContent = '已复制';
       setTimeout(() => btn.textContent = old, 1200);
-    } catch {
-      window.prompt('请手动复制', val);
     }
   });
 });
@@ -696,13 +723,11 @@ function followRNLogs() {
       ev.stopPropagation();
       const ip = btn.dataset.copyIp || '';
       if (!ip) return;
-      try {
-        await navigator.clipboard.writeText(ip);
+      const ok = await copyTextToClipboard(ip);
+      if (ok) {
         const old = btn.textContent;
         btn.textContent = '已复制';
         setTimeout(() => { btn.textContent = old; }, 900);
-      } catch {
-        window.prompt('请手动复制 IP', ip);
       }
     });
   }
