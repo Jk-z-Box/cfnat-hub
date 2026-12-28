@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"html/template"
 	"log/slog"
 	"net"
 	"net/http"
@@ -155,6 +156,75 @@ func TestSyncNodeHubToChannelsPreservesSelectedProfiles(t *testing.T) {
 	}
 	if len(gotSel) != 1 || gotSel[0] != "aws-feed" {
 		t.Fatalf("expected cloudfront SelectedProfiles preserved, got %+v", gotSel)
+	}
+}
+
+func TestChannelDetailSnapshotListCountsAndPanelHTML(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.EnsureChannels()
+	cfg.IPBlacklist = []string{"1.1.1.1", "1.1.1.2"}
+	cfg.PostPoolSpeedTest.ForceTestList = []string{"1.1.1.3"}
+	cfg.PostPoolSpeedTest.ExemptList = []string{"1.1.1.4", "1.1.1.5", "1.1.1.6"}
+
+	awsCfg := cfg.Channels[hubproto.ProviderCloudFront]
+	awsCfg.IPBlacklist = []string{"3.1.1.1"}
+	awsCfg.PostPoolSpeedTest.ForceTestList = []string{"3.1.1.2", "3.1.1.3"}
+	awsCfg.PostPoolSpeedTest.ExemptList = nil
+	cfg.Channels[hubproto.ProviderCloudFront] = awsCfg
+
+	gcCfg := cfg.Channels[hubproto.ProviderGcore]
+	gcCfg.IPBlacklist = nil
+	gcCfg.PostPoolSpeedTest.ForceTestList = nil
+	gcCfg.PostPoolSpeedTest.ExemptList = []string{"92.223.1.1"}
+	cfg.Channels[hubproto.ProviderGcore] = gcCfg
+
+	logger := slog.New(slog.NewTextHandler(ioDiscard{}, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.13.4-test", filepath.Join(t.TempDir(), "config.json"))
+	ws := &webServer{app: a}
+
+	cases := []struct {
+		ch         string
+		bl, ft, ex int
+	}{
+		{hubproto.ProviderCloudflare, 2, 1, 3},
+		{hubproto.ProviderCloudFront, 1, 2, 0},
+		{hubproto.ProviderGcore, 0, 0, 1},
+	}
+	for _, tc := range cases {
+		snap := ws.channelDetailSnapshot(tc.ch)
+		if snap["blacklist_count"] != tc.bl || snap["force_test_count"] != tc.ft || snap["exempt_count"] != tc.ex {
+			t.Fatalf("channel %s unexpected list counts: bl=%v ft=%v ex=%v", tc.ch, snap["blacklist_count"], snap["force_test_count"], snap["exempt_count"])
+		}
+	}
+
+	tmpl, err := template.New("panel").Parse(panelHTML)
+	if err != nil {
+		t.Fatalf("parse panelHTML: %v", err)
+	}
+	var out strings.Builder
+	data := map[string]any{
+		"CSS":              template.CSS(css),
+		"Version":          "v1.13.4-test",
+		"UpdateAvailable":  false,
+		"LatestVersion":    "",
+		"Message":          "",
+		"Config":           cfg,
+		"ConfigText":       "{}",
+		"WorkerScript":     "",
+		"PoolConfigScript": template.HTML(poolConfigScriptHTML),
+	}
+	if err := tmpl.Execute(&out, data); err != nil {
+		t.Fatalf("execute panelHTML: %v", err)
+	}
+	html := out.String()
+	for _, want := range []string{"hub-lists-rows", "hub-lists-off", "hub-aws-bl-cnt", "hub-gc-bl-cnt", "sum-lists", "renderPoolConfigSummaries", "三表协同"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("panel HTML missing expected token %q", want)
+		}
+	}
+	if strings.Contains(html, "CF 远端黑 / 观察 / 免") {
+		t.Fatalf("panel HTML still contains old CF-only heading")
 	}
 }
 

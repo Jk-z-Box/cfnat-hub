@@ -1155,7 +1155,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
     <summary class="hub-summary">
       <span class="hub-summary-left">
         <span style="font-size:17px;font-weight:760">▸ 节点登记与管理端对接</span>
-        <span class="hint" id="hub-summary-meta" style="font-weight:400">{{if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}}{{else}}未设置地区{{end}}</span>
+        <span class="hint" id="hub-summary-meta" style="font-weight:400">{{if not .Config.NodeHub.Enabled}}未启用管理端对接{{else if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}} · {{if or .Config.NodeHub.SyncLists .Config.NodeHub.SyncBlacklist .Config.NodeHub.SyncExempt}}三表协同已开启{{else}}三表协同未开启{{end}}{{else}}未设置地区 · 不协同三表{{end}}</span>
       </span>
       <span class="hub-summary-right">
         <span class="pill pill-warn" id="hub-ota-pill" style="display:none"></span>
@@ -1168,7 +1168,16 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
       <div class="summary-grid" style="margin:12px 0">
         <div class="card"><b>对接状态</b><div class="value" id="hub-state-text">未启用</div><div class="card-sub" id="hub-last-sync"></div></div>
         <div class="card"><b>节点地区分组</b><div class="value" id="hub-region-text">{{if .Config.NodeHub.Region.Province}}{{.Config.NodeHub.Region.DisplayLabel}}{{else}}未设置地区{{end}}</div><div class="card-sub">三池按 地区::通道 独立协同</div></div>
-        <div class="card"><b>CF 远端黑 / 观察 / 免</b><div class="value"><span id="hub-bl-cnt">0</span> / <span id="hub-ft-cnt">0</span> / <span id="hub-ex-cnt">0</span></div><div class="card-sub" id="hub-policy-text">策略: -</div></div>
+        <div class="card">
+          <b>管理端协同三表（黑 / 观察 / 免）</b>
+          <div id="hub-lists-off" class="value" style="display:none;color:var(--muted);font-size:15px">未开启三表协同</div>
+          <div id="hub-lists-rows" style="font-size:13px;font-weight:680;line-height:1.65;color:var(--text)">
+            <div>CF: <span id="hub-bl-cnt">0</span> / <span id="hub-ft-cnt">0</span> / <span id="hub-ex-cnt">0</span></div>
+            <div>AWS: <span id="hub-aws-bl-cnt">0</span> / <span id="hub-aws-ft-cnt">0</span> / <span id="hub-aws-ex-cnt">0</span></div>
+            <div>Gcore: <span id="hub-gc-bl-cnt">0</span> / <span id="hub-gc-ft-cnt">0</span> / <span id="hub-gc-ex-cnt">0</span></div>
+          </div>
+          <div class="card-sub" id="hub-policy-text">策略: -</div>
+        </div>
       </div>
       <p id="hub-last-err" class="hint" style="color:var(--red)"></p>
       <form method="post" action="/cfnat/hub/config">
@@ -1260,7 +1269,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
 <script>window._cfWorkerScript = {{.WorkerScript}};</script>
 {{.PoolConfigScript}}
 <script>
-function setText(id, v) { const el = document.getElementById(id); if (el) el.textContent = v || ''; }
+function setText(id, v) { const el = document.getElementById(id); if (el) el.textContent = (v === null || v === undefined) ? '' : String(v); }
 
 function applyStatus(d) {
   if (!d) return;
@@ -1275,6 +1284,7 @@ function applyStatus(d) {
   }
   renderOverviewSwitcher(d.channels_detail || {}, d.channels || []);
   renderOverviewDetail((d.channels_detail || {})[_curOvPool] || null);
+  renderPoolConfigSummaries(d.channels_detail || {});
   if (d.hub) {
     _latestHubStatus = d.hub;
     renderHubStatus(d.hub);
@@ -1322,8 +1332,15 @@ function renderHubStatus(h) {
   }
   const meta = document.getElementById('hub-summary-meta');
   if (meta) {
-    const reg = h.region_label || '未设置地区';
-    meta.textContent = reg + ' · 黑 ' + (h.remote_blacklist_count || 0) + ' / 观察 ' + (h.remote_force_test_count || 0) + ' / 免 ' + (h.remote_exempt_count || 0);
+    if (!h.enabled) {
+      meta.textContent = '未启用管理端对接';
+    } else if (!h.region_label) {
+      meta.textContent = '未设置地区 · 不协同三表';
+    } else if (!h.sync_lists) {
+      meta.textContent = h.region_label + ' · 三表协同未开启';
+    } else {
+      meta.textContent = h.region_label + ' · 三表协同已开启';
+    }
   }
   const errBadge = document.getElementById('hub-err-badge');
   if (errBadge) {
@@ -1345,9 +1362,28 @@ function renderHubStatus(h) {
   setText('hub-state-text', stMap[h.state] || h.state);
   setText('hub-last-sync', h.last_sync_at ? ('最近同步: ' + h.last_sync_at) : '');
   setText('hub-region-text', h.region_label || '未设置地区');
-  setText('hub-bl-cnt', h.remote_blacklist_count || 0);
-  setText('hub-ft-cnt', h.remote_force_test_count || 0);
-  setText('hub-ex-cnt', h.remote_exempt_count || 0);
+  const listsOff = document.getElementById('hub-lists-off');
+  const listsRows = document.getElementById('hub-lists-rows');
+  if (!h.sync_lists) {
+    if (listsOff) listsOff.style.display = '';
+    if (listsRows) listsRows.style.display = 'none';
+  } else {
+    if (listsOff) listsOff.style.display = 'none';
+    if (listsRows) listsRows.style.display = '';
+    const crl = h.channel_remote_lists || {};
+    const cf = crl.cloudflare || {};
+    const aws = crl.cloudfront || {};
+    const gc = crl.gcore || {};
+    setText('hub-bl-cnt', crl.cloudflare ? (cf.blacklist || 0) : (h.remote_blacklist_count || 0));
+    setText('hub-ft-cnt', crl.cloudflare ? (cf.force_test || 0) : (h.remote_force_test_count || 0));
+    setText('hub-ex-cnt', crl.cloudflare ? (cf.exempt || 0) : (h.remote_exempt_count || 0));
+    setText('hub-aws-bl-cnt', aws.blacklist || 0);
+    setText('hub-aws-ft-cnt', aws.force_test || 0);
+    setText('hub-aws-ex-cnt', aws.exempt || 0);
+    setText('hub-gc-bl-cnt', gc.blacklist || 0);
+    setText('hub-gc-ft-cnt', gc.force_test || 0);
+    setText('hub-gc-ex-cnt', gc.exempt || 0);
+  }
   const pMap = { blacklist_first: '黑>观察>免', latest_wins: '最新优先', exempt_first: '免测优先' };
   setText('hub-policy-text', '策略: ' + (pMap[h.conflict_policy] || '-') + (h.blacklist_quorum > 1 ? (' · 拉黑门槛 ' + h.blacklist_quorum + ' 台') : ''));
   setText('hub-last-err', h.last_error || '');

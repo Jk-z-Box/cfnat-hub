@@ -221,6 +221,9 @@ func (w *webServer) channelDetailSnapshot(ch string) map[string]any {
 		"scan_paused":      paused,
 		"targets_count":    len(targets),
 		"recovery_count":   len(recovery),
+		"blacklist_count":  len(cfg.IPBlacklist),
+		"force_test_count": len(cfg.PostPoolSpeedTest.ForceTestList),
+		"exempt_count":     len(cfg.PostPoolSpeedTest.ExemptList),
 		"text":             statusBuf.String(),
 		"targets":          targets,
 		"recovery":         recovery,
@@ -718,6 +721,7 @@ function buildPoolPanelHTML(ch, label) {
           '<span class="pill" id="' + p + 'sum-port">-</span>' +
           '<span class="pill" id="' + p + 'sum-state">加载中</span>' +
           '<span class="hint" id="' + p + 'sum-dns" style="font-weight:400"></span>' +
+          '<span class="hint" id="' + p + 'sum-lists" style="font-weight:400"></span>' +
         '</span>' +
         '<span class="hub-summary-right"><span class="hint" style="font-weight:400">展开独立配置 ▾</span></span>' +
       '</summary>' +
@@ -864,6 +868,27 @@ function buildPoolPanelHTML(ch, label) {
   );
 }
 
+function renderPoolConfigSummaries(details) {
+  if (!details) return;
+  POOL_LIST.forEach(item => {
+    const ch = item.id;
+    const d = details[ch];
+    if (!d) return;
+    const p = 'pc-' + ch + '-';
+    const sumPort = document.getElementById(p + 'sum-port');
+    if (sumPort) sumPort.textContent = d.listen || '-';
+    const sumState = document.getElementById(p + 'sum-state');
+    if (sumState) {
+      sumState.textContent = d.enabled ? '已启用' : '未启用';
+      sumState.className = 'pill ' + (d.enabled ? 'pill-ok' : '');
+    }
+    const sumDNS = document.getElementById(p + 'sum-dns');
+    if (sumDNS) sumDNS.textContent = d.dns_enabled ? ('DNS: ' + (d.dns_record_name || '-')) : 'DNS: 未启用';
+    const sumLists = document.getElementById(p + 'sum-lists');
+    if (sumLists) sumLists.textContent = '· 黑 ' + (d.blacklist_count || 0) + ' / 观察 ' + (d.force_test_count || 0) + ' / 免 ' + (d.exempt_count || 0);
+  });
+}
+
 function initPoolPanels() {
   const wrap = document.getElementById('pool-config-panels');
   if (!wrap) return;
@@ -939,6 +964,8 @@ async function loadPoolConfig(ch) {
     }
     const sumDNS = document.getElementById(p + 'sum-dns');
     if (sumDNS) sumDNS.textContent = c.dns_enabled ? ('DNS: ' + (c.dns_record_name || '-')) : 'DNS: 未启用';
+    const sumLists = document.getElementById(p + 'sum-lists');
+    if (sumLists) sumLists.textContent = '· 黑 ' + (c.ip_blacklist || []).length + ' / 观察 ' + (c.force_test_list || []).length + ' / 免 ' + (c.exempt_list || []).length;
 
     const setV = (k, v) => { const el = document.getElementById(p + k); if (el) el.value = v == null ? '' : v; };
     const setC = (k, v) => { const el = document.getElementById(p + k); if (el) el.checked = !!v; };

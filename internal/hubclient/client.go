@@ -56,28 +56,36 @@ type SyncState struct {
 	Channels                map[string]SyncState `json:"channels,omitempty"`
 }
 
+// ChannelListCounts tracks per-channel remote 3-list counts synced from the management server.
+type ChannelListCounts struct {
+	Blacklist int `json:"blacklist"`
+	ForceTest int `json:"force_test"`
+	Exempt    int `json:"exempt"`
+}
+
 // Status captures the live node hub connection status for the Web UI and SSE stream.
 type Status struct {
-	Enabled              bool                      `json:"enabled"`
-	Paired               bool                      `json:"paired"`
-	Connected            bool                      `json:"connected"`
-	State                string                    `json:"state"`
-	NodeID               string                    `json:"node_id"`
-	DeviceName           string                    `json:"device_name"`
-	Region               region.Region             `json:"region"`
-	RegionLabel          string                    `json:"region_label"`
-	ConnectionMode       string                    `json:"connection_mode"`
-	ServerHost           string                    `json:"server_host"`
-	ServerPort           int                       `json:"server_port"`
-	UseTLS               bool                      `json:"use_tls"`
-	LastError            string                    `json:"last_error,omitempty"`
-	LastSyncAt           string                    `json:"last_sync_at,omitempty"`
-	ConflictPolicy       string                    `json:"conflict_policy,omitempty"`
-	BlacklistQuorum      int                       `json:"blacklist_quorum"`
-	SyncLists            bool                      `json:"sync_lists"`
-	RemoteBlacklistCount int                       `json:"remote_blacklist_count"`
-	RemoteForceTestCount int                       `json:"remote_force_test_count"`
-	RemoteExemptCount    int                       `json:"remote_exempt_count"`
+	Enabled              bool                         `json:"enabled"`
+	Paired               bool                         `json:"paired"`
+	Connected            bool                         `json:"connected"`
+	State                string                       `json:"state"`
+	NodeID               string                       `json:"node_id"`
+	DeviceName           string                       `json:"device_name"`
+	Region               region.Region                `json:"region"`
+	RegionLabel          string                       `json:"region_label"`
+	ConnectionMode       string                       `json:"connection_mode"`
+	ServerHost           string                       `json:"server_host"`
+	ServerPort           int                          `json:"server_port"`
+	UseTLS               bool                         `json:"use_tls"`
+	LastError            string                       `json:"last_error,omitempty"`
+	LastSyncAt           string                       `json:"last_sync_at,omitempty"`
+	ConflictPolicy       string                       `json:"conflict_policy,omitempty"`
+	BlacklistQuorum      int                          `json:"blacklist_quorum"`
+	SyncLists            bool                         `json:"sync_lists"`
+	RemoteBlacklistCount int                          `json:"remote_blacklist_count"`
+	RemoteForceTestCount int                          `json:"remote_force_test_count"`
+	RemoteExemptCount    int                          `json:"remote_exempt_count"`
+	ChannelRemoteLists   map[string]ChannelListCounts `json:"channel_remote_lists,omitempty"`
 	AllowUpload          bool                      `json:"allow_upload"`
 	AllowDownload        bool                      `json:"allow_download"`
 	AllowIPSources       bool                      `json:"allow_ip_sources"`
@@ -379,6 +387,22 @@ func (c *Client) Status() Status {
 	profiles := make([]hubproto.ProfileSummary, len(c.profiles))
 	copy(profiles, c.profiles)
 	cached := c.cachedProfileCounts(cfg)
+	channelLists := make(map[string]ChannelListCounts, len(hubproto.AllProviders))
+	for _, p := range hubproto.AllProviders {
+		src := c.syncState
+		if p != hubproto.ProviderCloudflare {
+			if c.syncState.Channels != nil {
+				src = c.syncState.Channels[p]
+			} else {
+				src = SyncState{}
+			}
+		}
+		channelLists[p] = ChannelListCounts{
+			Blacklist: len(src.RemoteBlacklist),
+			ForceTest: len(src.RemoteForceTest),
+			Exempt:    len(src.RemoteExempt),
+		}
+	}
 	return Status{
 		Enabled:              cfg.Enabled,
 		Paired:               strings.TrimSpace(cfg.NodeToken) != "",
@@ -400,6 +424,7 @@ func (c *Client) Status() Status {
 		RemoteBlacklistCount: len(c.syncState.RemoteBlacklist),
 		RemoteForceTestCount: len(c.syncState.RemoteForceTest),
 		RemoteExemptCount:    len(c.syncState.RemoteExempt),
+		ChannelRemoteLists:   channelLists,
 		AllowUpload:          c.nodeInfo.AllowUpload,
 		AllowDownload:        c.nodeInfo.AllowDownload,
 		AllowIPSources:       c.nodeInfo.AllowIPSources,
@@ -580,6 +605,13 @@ func (c *Client) RecordAppliedSync(syncPayload hubproto.RegionListsSyncPayload) 
 		prev := c.syncState.Channels[p]
 		entry.LastRegionPolicyVersion = prev.LastRegionPolicyVersion
 		c.syncState.Channels[p] = entry
+		c.lastSyncAt = ts
+		if c.policy == "" && syncPayload.ConflictPolicy != "" {
+			c.policy = syncPayload.ConflictPolicy
+		}
+		if c.blacklistQuorum == 0 && syncPayload.BlacklistQuorum > 0 {
+			c.blacklistQuorum = syncPayload.BlacklistQuorum
+		}
 	}
 	toSave := c.syncState
 	c.mu.Unlock()

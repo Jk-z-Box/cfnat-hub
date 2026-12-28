@@ -1,6 +1,7 @@
 package hubclient
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
@@ -44,5 +45,70 @@ func TestBuildChannelProfileMeta(t *testing.T) {
 	}
 	if m := meta[hubproto.ProviderGcore]; !m.Enabled || m.PostPoolEnabled || m.SpeedTestEnabled || m.MinMBps != 2 {
 		t.Fatalf("unexpected gcore meta: %+v", m)
+	}
+}
+
+func TestStatusChannelRemoteListsAndLastSync(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.NodeHub.Enabled = true
+	cfg.NodeHub.SyncLists = true
+
+	c := New(nil, "v1.13.4-test", Callbacks{
+		GetConfig: func() config.Config { return cfg },
+	})
+
+	// Sync only a non-CF channel first: LastSyncAt, policy, and quorum must be populated.
+	c.RecordAppliedSync(hubproto.RegionListsSyncPayload{
+		Channel:         hubproto.ProviderCloudFront,
+		RegionKey:       "GD::cloudfront",
+		Version:         1,
+		ConflictPolicy:  "blacklist_first",
+		BlacklistQuorum: 2,
+		Blacklist:       []string{"3.1.1.1", "3.1.1.2"},
+		ForceTest:       []string{"3.1.1.3"},
+		Exempt:          []string{"3.1.1.4", "3.1.1.5", "3.1.1.6"},
+	})
+	st := c.Status()
+	if st.LastSyncAt == "" {
+		t.Fatalf("expected LastSyncAt updated on non-CF channel sync")
+	}
+	if st.ConflictPolicy != "blacklist_first" || st.BlacklistQuorum != 2 {
+		t.Fatalf("expected policy/quorum populated from non-CF sync, got policy=%q quorum=%d", st.ConflictPolicy, st.BlacklistQuorum)
+	}
+	if aws := st.ChannelRemoteLists[hubproto.ProviderCloudFront]; aws.Blacklist != 2 || aws.ForceTest != 1 || aws.Exempt != 3 {
+		t.Fatalf("unexpected cloudfront counts: %+v", aws)
+	}
+	if cf := st.ChannelRemoteLists[hubproto.ProviderCloudflare]; cf.Blacklist != 0 || cf.ForceTest != 0 || cf.Exempt != 0 {
+		t.Fatalf("expected empty cloudflare counts, got %+v", cf)
+	}
+
+	// Sync CF and Gcore channels and verify all 3 stay isolated and legacy fields mirror CF.
+	c.RecordAppliedSync(hubproto.RegionListsSyncPayload{
+		Channel:   hubproto.ProviderCloudflare,
+		RegionKey: "GD",
+		Version:   2,
+		Blacklist: []string{"1.1.1.1"},
+		Exempt:    []string{"1.0.0.1", "1.0.0.2"},
+	})
+	c.RecordAppliedSync(hubproto.RegionListsSyncPayload{
+		Channel:   hubproto.ProviderGcore,
+		RegionKey: "GD::gcore",
+		Version:   1,
+		ForceTest: []string{"92.223.1.1", "92.223.1.2"},
+	})
+
+	st = c.Status()
+	if st.RemoteBlacklistCount != 1 || st.RemoteForceTestCount != 0 || st.RemoteExemptCount != 2 {
+		t.Fatalf("expected legacy fields to mirror CF counts, got bl=%d ft=%d ex=%d", st.RemoteBlacklistCount, st.RemoteForceTestCount, st.RemoteExemptCount)
+	}
+	if got := st.ChannelRemoteLists[hubproto.ProviderCloudflare]; got.Blacklist != 1 || got.ForceTest != 0 || got.Exempt != 2 {
+		t.Fatalf("unexpected cloudflare counts: %+v", got)
+	}
+	if got := st.ChannelRemoteLists[hubproto.ProviderCloudFront]; got.Blacklist != 2 || got.ForceTest != 1 || got.Exempt != 3 {
+		t.Fatalf("unexpected cloudfront counts after CF/Gcore sync: %+v", got)
+	}
+	if got := st.ChannelRemoteLists[hubproto.ProviderGcore]; got.Blacklist != 0 || got.ForceTest != 2 || got.Exempt != 0 {
+		t.Fatalf("unexpected gcore counts: %+v", got)
 	}
 }

@@ -1394,6 +1394,7 @@ func (a *App) addPostPoolSpeedExemptIPs(ips []netip.Addr) bool {
 		}
 		a.reportListsPayload(hubproto.ListsReportPayload{AddExempt: addedStr})
 	}
+	a.broadcastState()
 	return true
 }
 
@@ -1543,6 +1544,9 @@ func (a *App) unblacklistRestoredIPs(restored []netip.Addr, restoredSpeeds map[s
 			MoveToForceTest: moveStr,
 			RecoveredSpeeds: restoredSpeeds,
 		})
+	}
+	if removed > 0 {
+		a.broadcastState()
 	}
 }
 
