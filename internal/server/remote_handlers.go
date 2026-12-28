@@ -276,6 +276,31 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	p.IPSampleMode = parseStrPtr("m_ip_sample_mode", "ip_sample_mode")
+	if p.SampleSubnetBits, err = parseIntPtr("m_sample_subnet_bits", "sample_subnet_bits"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.SubnetSampleCount, err = parseIntPtr("m_subnet_sample_count", "subnet_sample_count"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.ScanUnlimitedCandidates = parseBoolPtr("m_scan_unlimited_candidates", "scan_unlimited_candidates")
+	if p.ScanTCPTimeoutMS, err = parseIntPtr("m_scan_tcp_timeout_ms", "scan_tcp_timeout_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.ScanFullProbe = parseBoolPtr("m_scan_full_probe", "scan_full_probe")
+	if p.MaxIPsPerSubnet, err = parseIntPtr("m_max_ips_per_subnet", "max_ips_per_subnet"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ExemptMaxPoolSize, err = parseIntPtr("m_exempt_max_pool_size", "exempt_max_pool_size"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.ExemptStandbyRefreshInterval = parseStrPtr("m_exempt_standby_refresh_interval", "exempt_standby_refresh_interval")
+
 	saved, err := s.hub.store.setRegionPolicy(regionKey, p, clearToken)
 	if err != nil {
 		s.flashTabRedirect(w, r, "保存地区统一配置失败："+err.Error(), "lists", regionKey)

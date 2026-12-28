@@ -149,6 +149,7 @@ func newSecondaryChannel(parent *App, ch string, masterCfg config.Config) *App {
 		lowSpeedStrikes:    make(map[netip.Addr]lowSpeedStrike),
 		pinnedEligible:     make(map[netip.Addr]scanner.Result),
 		pinnedStandbyFails: make(map[netip.Addr]int),
+		roundDynamicIPs:    make(map[netip.Addr]struct{}),
 		state:              state,
 	}
 	child.eventCond = sync.NewCond(&child.eventMu)

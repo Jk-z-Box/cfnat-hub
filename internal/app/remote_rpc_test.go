@@ -616,3 +616,79 @@ func TestJitterVarianceAndDialPenaltyFeedback(t *testing.T) {
 		t.Fatalf("expected proxy_stats in runtime snapshot")
 	}
 }
+
+func TestApplyHubRegionConfigScanAndStandbyImmediateRecompose(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := config.Defaults()
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.SourceCacheDir = filepath.Join(dir, "cache")
+	cfg.PoolSize = 2
+	cfg.ValidIPCount = 5
+	cfg.MinHealthyCount = 1
+	cfg.PostPoolSpeedTest.ExemptEnabled = true
+	cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled = true
+	cfg.PostPoolSpeedTest.ExemptLatencyFilterEnabled = true
+	cfg.PostPoolSpeedTest.ExemptMaxPoolSize = 0
+	cfg.PostPoolSpeedTest.ExemptList = []string{"198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4", "198.51.100.5"}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := New(cfg, logger, scanner.New(cfg, logger), "v1.13.8", cfgPath)
+	for i := 1; i <= 5; i++ {
+		ip := netip.MustParseAddr(fmt.Sprintf("198.51.100.%d", i))
+		a.pinnedEligible[ip] = scanner.Result{IP: ip, LatencyMS: int64(50 + i)}
+	}
+	a.mu.Lock()
+	a.pool = a.composeForwardPoolLocked([]scanner.Result{
+		{IP: netip.MustParseAddr("203.0.113.1"), LatencyMS: 80},
+		{IP: netip.MustParseAddr("203.0.113.2"), LatencyMS: 85},
+	})
+	a.mu.Unlock()
+	if len(a.pool) != 7 {
+		t.Fatalf("expected legacy unlimited pool=7, got %d", len(a.pool))
+	}
+
+	mode := "per_subnet"
+	bits := 22
+	cnt := 2
+	unlim := true
+	tcpTO := 1200
+	fullProbe := true
+	maxPerSub := 1
+	exCap := 2
+	standbyIv := "10m"
+	err := a.applyHubRegionConfig(hubproto.RegionConfigSyncPayload{
+		RegionKey: "test|all",
+		Policy: &hubproto.RegionNodePolicy{
+			Enabled:                      true,
+			Version:                      9,
+			IPSampleMode:                 &mode,
+			SampleSubnetBits:             &bits,
+			SubnetSampleCount:            &cnt,
+			ScanUnlimitedCandidates:      &unlim,
+			ScanTCPTimeoutMS:             &tcpTO,
+			ScanFullProbe:                &fullProbe,
+			MaxIPsPerSubnet:              &maxPerSub,
+			ExemptMaxPoolSize:            &exCap,
+			ExemptStandbyRefreshInterval: &standbyIv,
+		},
+	})
+	if err != nil {
+		t.Fatalf("applyHubRegionConfig failed: %v", err)
+	}
+	if a.cfg.IPSampleMode != "per_subnet" || a.cfg.SampleSubnetBits != 22 || a.cfg.SubnetSampleCount != 2 ||
+		!a.cfg.ScanUnlimitedCandidates || a.cfg.ScanTCPTimeoutMS != 1200 || !a.cfg.ScanFullProbe ||
+		a.cfg.MaxIPsPerSubnet != 1 || a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize != 2 ||
+		a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value() != 10*time.Minute {
+		t.Fatalf("unexpected updated cfg: %+v", a.cfg)
+	}
+	// Changing ExemptMaxPoolSize 0 -> 2 must immediately recompose active pool: 2 pinned + 2 dynamic = 4.
+	a.mu.Lock()
+	gotLen := len(a.pool)
+	a.mu.Unlock()
+	if gotLen != 4 {
+		t.Fatalf("expected immediate recompose to 2+2=4, got %d", gotLen)
+	}
+}

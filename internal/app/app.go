@@ -183,6 +183,7 @@ type App struct {
 	lowSpeedStrikes        map[netip.Addr]lowSpeedStrike
 	pinnedEligible         map[netip.Addr]scanner.Result
 	pinnedStandbyFails     map[netip.Addr]int
+	roundDynamicIPs        map[netip.Addr]struct{}
 	scanPaused             bool
 	nextBlacklistSpeedTest time.Time
 	state                  RuntimeState
@@ -240,6 +241,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		lowSpeedStrikes:    make(map[netip.Addr]lowSpeedStrike),
 		pinnedEligible:     make(map[netip.Addr]scanner.Result),
 		pinnedStandbyFails: make(map[netip.Addr]int),
+		roundDynamicIPs:    make(map[netip.Addr]struct{}),
 		state:              state,
 	}
 	app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
@@ -685,8 +687,52 @@ func (a *App) rescan(ctx context.Context, reason string) error {
 	results = a.filterRecoveryResults(results)
 	results = a.filterPinnedResults(results)
 	if len(results) == 0 {
-		err := errors.New("扫描结果均在冷却恢复池中，等待冷却后再参与转发")
 		a.mu.Lock()
+		availPinned := a.activePinnedResultsLocked()
+		recoveringSet := make(map[netip.Addr]struct{}, len(a.recovery))
+		for _, r := range a.recovery {
+			recoveringSet[r.IP] = struct{}{}
+		}
+		hasUsablePinned := false
+		for _, r := range availPinned {
+			if _, ok := recoveringSet[r.IP]; !ok {
+				hasUsablePinned = true
+				break
+			}
+		}
+		if hasUsablePinned {
+			a.roundDynamicIPs = make(map[netip.Addr]struct{})
+			pool := a.composeForwardPoolLocked(nil)
+			completed := time.Now().UTC()
+			targets := make([]TargetState, 0, len(pool))
+			for _, result := range pool {
+				targets = append(targets, TargetState{IP: result.IP, LatencyMS: result.LatencyMS, SpeedMBps: result.SpeedMBps, Colo: result.Colo, Status: "healthy", CheckedAt: result.CheckedAt})
+			}
+			a.pool = pool
+			a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
+			a.failures = make(map[netip.Addr]int)
+			a.state.Status = "running"
+			a.state.PrimaryIP = valueOr(a.primaryIP(a.pool), "")
+			a.state.Targets = targets
+			a.state.Scan.InProgress = false
+			a.state.Scan.Completed = true
+			a.state.Scan.CompletedAt = &completed
+			a.state.Scan.LastError = ""
+			dnsNeedsSync := a.shouldSyncDNSAfterFinalScanLocked()
+			if dnsNeedsSync {
+				a.state.DNS.Synced = false
+				a.state.DNS.LastError = "同步中"
+			}
+			a.mu.Unlock()
+			a.proxy.Update(pool)
+			a.logger.Info("本轮未发现新的非免测 IP，已由免测池维持转发", "targets", len(pool), "primary_ip", valueOr(a.primaryIP(pool), "暂无"))
+			a.saveState()
+			if dnsNeedsSync {
+				a.syncDNS(ctx)
+			}
+			return nil
+		}
+		err := errors.New("扫描结果均在冷却恢复池中，等待冷却后再参与转发")
 		a.state.Scan.InProgress = false
 		a.state.Scan.LastError = err.Error()
 		if len(a.pool) > 0 {
@@ -704,7 +750,11 @@ func (a *App) rescan(ctx context.Context, reason string) error {
 	size := min(len(results), a.cfg.PoolSize)
 	dynamicPool, strategy := selectPoolAfterScan(reason, scanBaseHealthy, results, size)
 	a.mu.Lock()
-	pool = a.composeForwardPoolLocked(dynamicPool)
+	a.roundDynamicIPs = make(map[netip.Addr]struct{}, len(dynamicPool))
+	pool, keptDyn := a.composeForwardPoolWithDynamicLocked(dynamicPool)
+	for _, r := range keptDyn {
+		a.roundDynamicIPs[r.IP] = struct{}{}
+	}
 	a.mu.Unlock()
 	completed := time.Now().UTC()
 	targets := make([]TargetState, 0, len(pool))
@@ -942,6 +992,11 @@ func selectPinnedForActivePool(avail []scanner.Result, maxPerSubnet, capLimit in
 }
 
 func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Result {
+	merged, _ := a.composeForwardPoolWithDynamicLocked(dynamic)
+	return merged
+}
+
+func (a *App) composeForwardPoolWithDynamicLocked(dynamic []scanner.Result) ([]scanner.Result, []scanner.Result) {
 	allPinned := a.activePinnedResultsLocked()
 	recovering := make(map[netip.Addr]struct{}, len(a.recovery))
 	for _, result := range a.recovery {
@@ -960,6 +1015,7 @@ func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Resul
 	if pinLimit <= 0 {
 		// Legacy unlimited pinned behavior.
 		merged := make([]scanner.Result, 0, len(dynamic)+len(availPinned))
+		keptDyn := make([]scanner.Result, 0, len(dynamic))
 		seen := map[netip.Addr]struct{}{}
 		for _, result := range availPinned {
 			seen[result.IP] = struct{}{}
@@ -976,33 +1032,56 @@ func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Resul
 				continue
 			}
 			seen[result.IP] = struct{}{}
+			keptDyn = append(keptDyn, result)
 			merged = append(merged, result)
 		}
 		sortResults(merged)
 		a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
-		return merged
+		return merged, keptDyn
 	}
 
-	// Option A: unified total pool cap (<= pool_size); pinned takes up to min(pinLimit, pool_size).
-	effPinCap := min(pinLimit, a.cfg.PoolSize)
-	chosenPinned := selectPinnedForActivePool(availPinned, a.cfg.MaxIPsPerSubnet, effPinCap)
-	dynCap := max(0, a.cfg.PoolSize-len(chosenPinned))
-
-	filteredDyn := make([]scanner.Result, 0, len(dynamic))
-	seen := make(map[netip.Addr]struct{}, len(chosenPinned)+dynCap)
-	for _, result := range chosenPinned {
-		seen[result.IP] = struct{}{}
-	}
-	configuredSet := a.configuredPinnedExactSetLocked()
+	// Option B: additive capacity (total active cap = exempt_max_pool_size + pool_size).
+	totalCap := pinLimit + a.cfg.PoolSize
+	dynRoundSet := make(map[netip.Addr]struct{}, len(a.roundDynamicIPs))
 	for _, result := range dynamic {
-		if _, ok := seen[result.IP]; ok {
+		if _, ok := a.roundDynamicIPs[result.IP]; ok {
+			if _, cool := recovering[result.IP]; !cool && !blacklistedAddr(result.IP, a.cfg.IPBlacklist) {
+				dynRoundSet[result.IP] = struct{}{}
+			}
+		}
+	}
+	histAvailPinned := make([]scanner.Result, 0, len(availPinned))
+	for _, result := range availPinned {
+		if _, ok := dynRoundSet[result.IP]; ok {
 			continue
 		}
-		if _, ok := allPinnedSet[result.IP]; ok {
+		histAvailPinned = append(histAvailPinned, result)
+	}
+
+	chosenPinned := selectPinnedForActivePool(histAvailPinned, a.cfg.MaxIPsPerSubnet, pinLimit)
+	chosenPinnedSet := make(map[netip.Addr]struct{}, len(chosenPinned))
+	for _, result := range chosenPinned {
+		chosenPinnedSet[result.IP] = struct{}{}
+	}
+
+	configuredSet := a.configuredPinnedExactSetLocked()
+	filteredDyn := make([]scanner.Result, 0, len(dynamic))
+	seenDyn := make(map[netip.Addr]struct{}, len(dynamic))
+	for _, result := range dynamic {
+		if _, ok := seenDyn[result.IP]; ok {
 			continue
 		}
-		if _, ok := configuredSet[result.IP]; ok {
+		if _, ok := chosenPinnedSet[result.IP]; ok {
 			continue
+		}
+		_, inRound := dynRoundSet[result.IP]
+		if !inRound {
+			if _, ok := allPinnedSet[result.IP]; ok {
+				continue
+			}
+			if _, ok := configuredSet[result.IP]; ok {
+				continue
+			}
 		}
 		if _, ok := recovering[result.IP]; ok {
 			continue
@@ -1010,12 +1089,17 @@ func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Resul
 		if blacklistedAddr(result.IP, a.cfg.IPBlacklist) {
 			continue
 		}
-		seen[result.IP] = struct{}{}
+		seenDyn[result.IP] = struct{}{}
 		filteredDyn = append(filteredDyn, result)
 	}
 	sortResults(filteredDyn)
-	if len(filteredDyn) > dynCap {
-		filteredDyn = filteredDyn[:dynCap]
+	if len(filteredDyn) > a.cfg.PoolSize {
+		filteredDyn = filteredDyn[:a.cfg.PoolSize]
+	}
+
+	// Shortfall backfill: if dynamic pool is below pool_size, borrow standby pinned up to totalCap.
+	if shortfall := totalCap - len(chosenPinned) - len(filteredDyn); shortfall > 0 && len(histAvailPinned) > len(chosenPinned) {
+		chosenPinned = selectPinnedForActivePool(histAvailPinned, a.cfg.MaxIPsPerSubnet, pinLimit+shortfall)
 	}
 
 	merged := make([]scanner.Result, 0, len(chosenPinned)+len(filteredDyn))
@@ -1023,15 +1107,20 @@ func (a *App) composeForwardPoolLocked(dynamic []scanner.Result) []scanner.Resul
 	merged = append(merged, filteredDyn...)
 	sortResults(merged)
 	a.updatePinnedPoolStateLocked(configuredSet)
-	return merged
+	return merged, filteredDyn
 }
 
 func (a *App) dynamicPoolLocked() []scanner.Result {
 	pinned := a.configuredPinnedExactSetLocked()
 	dynamic := make([]scanner.Result, 0, len(a.pool))
 	for _, result := range a.pool {
-		if _, ok := pinned[result.IP]; ok {
+		if blacklistedAddr(result.IP, a.cfg.IPBlacklist) {
 			continue
+		}
+		if _, ok := pinned[result.IP]; ok {
+			if _, keepRound := a.roundDynamicIPs[result.IP]; !keepRound {
+				continue
+			}
 		}
 		dynamic = append(dynamic, result)
 	}
@@ -1075,9 +1164,6 @@ func (a *App) updatePinnedPoolStateLocked(pinnedSet map[netip.Addr]struct{}) {
 	}
 	pinLimit := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
 	dynLimit := a.cfg.PoolSize
-	if pinLimit > 0 {
-		dynLimit = max(0, a.cfg.PoolSize-min(pinLimit, a.cfg.PoolSize))
-	}
 	a.state.PinnedPool.Enabled = a.cfg.PostPoolSpeedTest.ExemptEnabled && a.cfg.PostPoolSpeedTest.ExemptDirectPoolEnabled
 	a.state.PinnedPool.Total = len(pinnedSet)
 	a.state.PinnedPool.Active = active
@@ -1185,6 +1271,28 @@ func (a *App) refreshPinnedEligibility(ctx context.Context, reason string) {
 	a.logger.Info("免测速名单固定入池延迟筛选完成", "reason", reason, "passed", passed, "failed", failed, "max_latency", cfg.PostPoolSpeedTest.ExemptMaxLatency.Value(), "probe_mode", cfg.PostPoolSpeedTest.ExemptProbeMode)
 }
 
+func (a *App) recomposeForwardPool(reason string) {
+	a.mu.Lock()
+	dynamic := a.dynamicPoolLocked()
+	pool := a.composeForwardPoolLocked(dynamic)
+	changed := !sameResultIPs(a.pool, pool)
+	if changed {
+		a.pool = pool
+		a.state.Targets = mergeTargetStates(a.pool, a.state.Targets)
+		a.state.PrimaryIP = valueOr(a.primaryIP(a.pool), "")
+		if len(a.pool) > 0 {
+			a.state.Status = "running"
+		}
+	}
+	a.updatePinnedPoolStateLocked(a.configuredPinnedExactSetLocked())
+	a.mu.Unlock()
+	if changed {
+		a.proxy.Update(pool)
+		a.logger.Info("已按最新策略重排转发池", "reason", reason, "targets", len(pool))
+		a.saveState()
+	}
+}
+
 func (a *App) refreshPinnedPool(ctx context.Context, reason string) {
 	a.refreshPinnedEligibility(ctx, reason)
 	a.mu.Lock()
@@ -1261,6 +1369,7 @@ func (a *App) applyBlacklistNow() (int, bool) {
 		if blacklistedAddr(result.IP, a.cfg.IPBlacklist) {
 			removed[result.IP] = struct{}{}
 			delete(a.failures, result.IP)
+			delete(a.roundDynamicIPs, result.IP)
 			continue
 		}
 		filterPool = append(filterPool, result)
@@ -1454,12 +1563,17 @@ func (a *App) runPostPoolSpeedTest(ctx context.Context) bool {
 		a.mu.Unlock()
 		a.saveState()
 	}
-	if a.addPostPoolSpeedExemptIPs(passedExempt) {
-		a.refreshPinnedPool(context.Background(), "post_pool_speed_pass")
-	}
+	addedExempt := a.addPostPoolSpeedExemptIPs(passedExempt)
 	a.mu.Lock()
 	now := time.Now().UTC()
 	removed := a.state.PostPoolSpeed.Removed
+	a.mu.Unlock()
+	if addedExempt || (removed > 0 && cfg.PostPoolSpeedTest.ExemptMaxPoolSize > 0) {
+		a.recomposeForwardPool("post_pool_speed_done")
+	}
+	a.mu.Lock()
+	now = time.Now().UTC()
+	removed = a.state.PostPoolSpeed.Removed
 	remaining := len(a.pool)
 	a.state.PostPoolSpeed.InProgress = false
 	a.state.PostPoolSpeed.Completed = true
@@ -1765,6 +1879,7 @@ func (a *App) removeSlowPostPoolIP(ip netip.Addr, autoBlacklist, forceBlacklist 
 		if current.IP == ip {
 			removed[ip] = struct{}{}
 			delete(a.failures, ip)
+			delete(a.roundDynamicIPs, ip)
 			continue
 		}
 		newPool = append(newPool, current)
@@ -2367,6 +2482,7 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 	for _, result := range a.pool {
 		if _, drop := removed[result.IP]; drop {
 			delete(a.failures, result.IP)
+			delete(a.roundDynamicIPs, result.IP)
 			delete(a.ewmaLatency, result.IP)
 			delete(a.ewmaHandshake, result.IP)
 			delete(a.ewmaJitter, result.IP)
@@ -2507,6 +2623,10 @@ func (a *App) checkAndPrunePool(ctx context.Context) healthStatus {
 			a.mu.Lock()
 			pool = append([]scanner.Result(nil), a.pool...)
 			healthyCount = len(pool)
+			newDesired := a.desiredDNSIPsLocked()
+			if a.shouldSyncDNSAfterPoolChangeLocked(oldSyncedIPs, newDesired, removed, time.Now()) {
+				dnsNeedsSync = true
+			}
 			a.mu.Unlock()
 		}
 	}
@@ -2684,19 +2804,15 @@ func (a *App) promoteStandbyPinned(ctx context.Context, maxPromote int) int {
 	}
 	configured := a.configuredPinnedExactSetLocked()
 	activeSet := make(map[netip.Addr]struct{}, len(a.pool))
-	activePinned := 0
 	for _, r := range a.pool {
 		activeSet[r.IP] = struct{}{}
-		if _, ok := configured[r.IP]; ok {
-			activePinned++
-		}
 	}
 	coolingSet := make(map[netip.Addr]struct{}, len(a.recovery))
 	for _, r := range a.recovery {
 		coolingSet[r.IP] = struct{}{}
 	}
-	effCap := min(pinLimit, cfg.PoolSize)
-	need := effCap - activePinned
+	totalCap := pinLimit + cfg.PoolSize
+	need := totalCap - len(a.pool)
 	if maxPromote > 0 && need > maxPromote {
 		need = maxPromote
 	}
@@ -2892,19 +3008,26 @@ func (a *App) refreshStandbyPinnedPool(ctx context.Context) {
 		a.state.PinnedPool.LastEvicted = append([]string(nil), evicted...)
 	}
 
-	// Check whether to fill empty pinned slot or promote a meaningfully faster standby IP (hysteresis: 10ms or 10%).
+	// Check whether to fill empty historical pinned slot or promote a meaningfully faster standby IP (hysteresis: 10ms or 10%).
 	configuredNow := a.configuredPinnedExactSetLocked()
-	activePinned := make([]scanner.Result, 0)
+	activeDyn := a.dynamicPoolLocked()
+	totalCap := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize + a.cfg.PoolSize
+	histCap := max(a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize, totalCap-len(activeDyn))
+	if histCap > totalCap {
+		histCap = totalCap
+	}
+	activeHistPinned := make([]scanner.Result, 0)
 	for _, r := range a.pool {
 		if _, ok := configuredNow[r.IP]; ok {
-			activePinned = append(activePinned, r)
+			if _, isRound := a.roundDynamicIPs[r.IP]; !isRound {
+				activeHistPinned = append(activeHistPinned, r)
+			}
 		}
 	}
-	sortResults(activePinned)
-	pinCap := min(a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize, a.cfg.PoolSize)
-	shouldRecompose := len(activePinned) < pinCap && passed > 0
-	if !shouldRecompose && hasBest && len(activePinned) > 0 {
-		worst := activePinned[len(activePinned)-1]
+	sortResults(activeHistPinned)
+	shouldRecompose := len(activeHistPinned) < histCap && passed > 0
+	if !shouldRecompose && hasBest && len(activeHistPinned) > 0 {
+		worst := activeHistPinned[len(activeHistPinned)-1]
 		if !isSyntheticLatency(worst.LatencyMS) {
 			hyst := max(int64(10), worst.LatencyMS/10)
 			if bestStandby.LatencyMS+hyst <= worst.LatencyMS {
@@ -3095,23 +3218,30 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 				changed = true
 				continue
 			}
-			pinCap := min(pinLimit, a.cfg.PoolSize)
-			activePinned := make([]scanner.Result, 0)
+			totalCap := pinLimit + a.cfg.PoolSize
+			activeDyn := a.dynamicPoolLocked()
+			histCap := max(pinLimit, totalCap-len(activeDyn))
+			if histCap > totalCap {
+				histCap = totalCap
+			}
+			activeHistPinned := make([]scanner.Result, 0)
 			for _, r := range a.pool {
 				if _, ok := pinnedSet[r.IP]; ok {
-					activePinned = append(activePinned, r)
+					if _, isRound := a.roundDynamicIPs[r.IP]; !isRound {
+						activeHistPinned = append(activeHistPinned, r)
+					}
 				}
 			}
-			if len(activePinned) < pinCap {
-				a.pool = a.composeForwardPoolLocked(a.dynamicPoolLocked())
+			if len(a.pool) < totalCap || len(activeHistPinned) < histCap {
+				a.pool = a.composeForwardPoolLocked(activeDyn)
 				changed = true
 				continue
 			}
-			sortResults(activePinned)
-			worst := activePinned[len(activePinned)-1]
+			sortResults(activeHistPinned)
+			worst := activeHistPinned[len(activeHistPinned)-1]
 			hyst := max(int64(10), worst.LatencyMS/10)
 			if isSyntheticLatency(worst.LatencyMS) || candidate.LatencyMS+hyst <= worst.LatencyMS {
-				a.pool = a.composeForwardPoolLocked(a.dynamicPoolLocked())
+				a.pool = a.composeForwardPoolLocked(activeDyn)
 				changed = true
 			} else {
 				a.updatePinnedPoolStateLocked(pinnedSet)
@@ -3121,6 +3251,10 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 		dynamicPool := a.dynamicPoolLocked()
 		if len(dynamicPool) < a.cfg.PoolSize {
 			dynamicPool = append(dynamicPool, candidate)
+			if a.roundDynamicIPs == nil {
+				a.roundDynamicIPs = make(map[netip.Addr]struct{})
+			}
+			a.roundDynamicIPs[candidate.IP] = struct{}{}
 			a.removeRecoveryLocked(candidate.IP)
 			a.pool = a.composeForwardPoolLocked(dynamicPool)
 			changed = true
@@ -3136,6 +3270,10 @@ func (a *App) checkRecoveryPool(ctx context.Context) healthStatus {
 		worst := dynamicPool[len(dynamicPool)-1]
 		if candidate.LatencyMS < worst.LatencyMS {
 			dynamicPool[len(dynamicPool)-1] = candidate
+			if a.roundDynamicIPs != nil {
+				delete(a.roundDynamicIPs, worst.IP)
+				a.roundDynamicIPs[candidate.IP] = struct{}{}
+			}
 			a.removeRecoveryLocked(candidate.IP)
 			a.addRecoveryLocked(worst)
 			a.pool = a.composeForwardPoolLocked(dynamicPool)
@@ -3442,7 +3580,11 @@ func PrintStatus(w io.Writer, cfg config.Config) {
 		if cfg.PostPoolSpeedTest.ExemptLatencyFilterEnabled {
 			latencyFilter = fmt.Sprintf("≤ %s，%s，并发 %d", cfg.PostPoolSpeedTest.ExemptMaxLatency.Value(), cfg.PostPoolSpeedTest.ExemptProbeMode, cfg.PostPoolSpeedTest.ExemptLatencyConcurrency)
 		}
-		fmt.Fprintf(w, "固定免测速池    : 已启用，入池延迟筛选 %s；冷却淘汰 %s，窗口 %s，占比 %.0f%%，样本 %d\n", latencyFilter, boolLabel(cfg.PostPoolSpeedTest.ExemptRecoveryEvictEnabled), cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value(), cfg.PostPoolSpeedTest.ExemptRecoveryMaxRatio*100, cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples)
+		capDesc := "不限"
+		if cfg.PostPoolSpeedTest.ExemptMaxPoolSize > 0 {
+			capDesc = fmt.Sprintf("上限 %d + 动态目标 %d = 总上限 %d", cfg.PostPoolSpeedTest.ExemptMaxPoolSize, cfg.PoolSize, cfg.PostPoolSpeedTest.ExemptMaxPoolSize+cfg.PoolSize)
+		}
+		fmt.Fprintf(w, "固定免测速池    : 已启用（%s），入池延迟筛选 %s；冷却淘汰 %s，窗口 %s，占比 %.0f%%，样本 %d\n", capDesc, latencyFilter, boolLabel(cfg.PostPoolSpeedTest.ExemptRecoveryEvictEnabled), cfg.PostPoolSpeedTest.ExemptRecoveryWindow.Value(), cfg.PostPoolSpeedTest.ExemptRecoveryMaxRatio*100, cfg.PostPoolSpeedTest.ExemptRecoveryMinSamples)
 	} else {
 		fmt.Fprintln(w, "固定免测速池    : 未启用")
 	}

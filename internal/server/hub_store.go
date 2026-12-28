@@ -1483,6 +1483,45 @@ func validateRegionNodePolicy(p *hubproto.RegionNodePolicy) error {
 	if p.ProxyJitterPenaltyWeight != nil && (*p.ProxyJitterPenaltyWeight < 0 || *p.ProxyJitterPenaltyWeight > 3.0) {
 		return errors.New("抖动评分惩罚权重必须在 0.0–3.0 之间。")
 	}
+	if p.IPSampleMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*p.IPSampleMode))
+		if m != "per_subnet" && m != "all" && m != "prefix_balanced" {
+			return errors.New("网段采样模式仅支持 per_subnet、all 或 prefix_balanced。")
+		}
+		p.IPSampleMode = &m
+	}
+	if p.SampleSubnetBits != nil && (*p.SampleSubnetBits < 16 || *p.SampleSubnetBits > 32) {
+		return errors.New("子网拆分粒度必须在 16–32 之间。")
+	}
+	if p.SubnetSampleCount != nil && (*p.SubnetSampleCount < 1 || *p.SubnetSampleCount > 16) {
+		return errors.New("每子网抽样 IP 数必须在 1–16 之间。")
+	}
+	if p.ScanTCPTimeoutMS != nil && *p.ScanTCPTimeoutMS != 0 && (*p.ScanTCPTimeoutMS < 200 || *p.ScanTCPTimeoutMS > 10000) {
+		return errors.New("TCP 初筛超时必须为 0（跟随拨号）或在 200–10000 ms 之间。")
+	}
+	if p.MaxIPsPerSubnet != nil && (*p.MaxIPsPerSubnet < 0 || *p.MaxIPsPerSubnet > 16) {
+		return errors.New("单 /24 最多入池数必须在 0–16 之间。")
+	}
+	if p.ExemptMaxPoolSize != nil && (*p.ExemptMaxPoolSize < 0 || *p.ExemptMaxPoolSize > 1000) {
+		return errors.New("免测在池上限必须在 0–1000 之间。")
+	}
+	if p.ExemptStandbyRefreshInterval != nil {
+		raw := strings.TrimSpace(*p.ExemptStandbyRefreshInterval)
+		if raw == "" || raw == "0" || raw == "0s" {
+			z := "0s"
+			p.ExemptStandbyRefreshInterval = &z
+		} else {
+			dur, err := time.ParseDuration(raw)
+			if err != nil {
+				return errors.New("免测热备轮巡间隔格式无效，请使用如 15m 或 0s。")
+			}
+			if dur < 0 || (dur > 0 && (dur < time.Minute || dur > 24*time.Hour)) {
+				return errors.New("免测热备轮巡间隔必须为 0s（关闭）或在 1m–24h 之间。")
+			}
+			norm := dur.String()
+			p.ExemptStandbyRefreshInterval = &norm
+		}
+	}
 	return nil
 }
 

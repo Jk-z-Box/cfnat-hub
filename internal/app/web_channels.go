@@ -831,7 +831,7 @@ function buildPoolPanelHTML(ch, label) {
             '<div><label>冷却统计窗口 小时</label><input id="' + p + 'ex-win" type="number" min="1" max="720"></div>' +
             '<div><label>冷却占比门槛 (0–1)</label><input id="' + p + 'ex-ratio" type="number" step="0.05" min="0" max="1"></div>' +
             '<div><label>最小观察样本</label><input id="' + p + 'ex-samples" type="number" min="1"></div>' +
-            '<div><label>免测在池上限（0=不限，≤池目标数量）</label><input id="' + p + 'ex-max-pool" type="number" min="0"></div>' +
+            '<div><label>免测在池上限（0=不限，与池目标数量叠加）</label><input id="' + p + 'ex-max-pool" type="number" min="0" max="1000"></div>' +
             '<div><label>免测热备轮巡间隔（如 15m，0s=关闭）</label><input id="' + p + 'ex-standby-iv" placeholder="15m"></div>' +
           '</div>' +
           '<h4>黑名单 IP 定时重测</h4>' +

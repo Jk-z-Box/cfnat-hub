@@ -325,6 +325,16 @@ type RegionNodePolicy struct {
 	ProxyHedgeDelayMS        *int     `json:"proxy_hedge_delay_ms,omitempty"`
 	ProxyHedgeWidth          *int     `json:"proxy_hedge_width,omitempty"`
 	ProxyJitterPenaltyWeight *float64 `json:"proxy_jitter_penalty_weight,omitempty"`
+
+	IPSampleMode                 *string `json:"ip_sample_mode,omitempty"`
+	SampleSubnetBits             *int    `json:"sample_subnet_bits,omitempty"`
+	SubnetSampleCount            *int    `json:"subnet_sample_count,omitempty"`
+	ScanUnlimitedCandidates      *bool   `json:"scan_unlimited_candidates,omitempty"`
+	ScanTCPTimeoutMS             *int    `json:"scan_tcp_timeout_ms,omitempty"`
+	ScanFullProbe                *bool   `json:"scan_full_probe,omitempty"`
+	MaxIPsPerSubnet              *int    `json:"max_ips_per_subnet,omitempty"`
+	ExemptMaxPoolSize            *int    `json:"exempt_max_pool_size,omitempty"`
+	ExemptStandbyRefreshInterval *string `json:"exempt_standby_refresh_interval,omitempty"`
 }
 
 // ManagedFieldNames returns the list of JSON keys actively managed by this policy.
@@ -413,6 +423,33 @@ func (p *RegionNodePolicy) ManagedFieldNames() []string {
 	}
 	if p.ProxyJitterPenaltyWeight != nil {
 		out = append(out, "proxy_jitter_penalty_weight")
+	}
+	if p.IPSampleMode != nil {
+		out = append(out, "ip_sample_mode")
+	}
+	if p.SampleSubnetBits != nil {
+		out = append(out, "sample_subnet_bits")
+	}
+	if p.SubnetSampleCount != nil {
+		out = append(out, "subnet_sample_count")
+	}
+	if p.ScanUnlimitedCandidates != nil {
+		out = append(out, "scan_unlimited_candidates")
+	}
+	if p.ScanTCPTimeoutMS != nil {
+		out = append(out, "scan_tcp_timeout_ms")
+	}
+	if p.ScanFullProbe != nil {
+		out = append(out, "scan_full_probe")
+	}
+	if p.MaxIPsPerSubnet != nil {
+		out = append(out, "max_ips_per_subnet")
+	}
+	if p.ExemptMaxPoolSize != nil {
+		out = append(out, "exempt_max_pool_size")
+	}
+	if p.ExemptStandbyRefreshInterval != nil {
+		out = append(out, "exempt_standby_refresh_interval")
 	}
 	return out
 }

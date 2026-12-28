@@ -842,11 +842,8 @@ func validateChannelConfig(ch string, view *Config) error {
 	if view.MaxIPsPerSubnet < 0 || view.MaxIPsPerSubnet > 16 {
 		return fmt.Errorf("%smax_ips_per_subnet 必须在 0 到 16 之间", prefix)
 	}
-	if view.PostPoolSpeedTest.ExemptMaxPoolSize < 0 {
-		return fmt.Errorf("%spost_pool_speed_test.exempt_max_pool_size 不能为负数", prefix)
-	}
-	if view.PostPoolSpeedTest.ExemptMaxPoolSize > 0 && view.PostPoolSpeedTest.ExemptMaxPoolSize > view.PoolSize {
-		return fmt.Errorf("%spost_pool_speed_test.exempt_max_pool_size 不能大于 pool_size", prefix)
+	if view.PostPoolSpeedTest.ExemptMaxPoolSize < 0 || view.PostPoolSpeedTest.ExemptMaxPoolSize > 1000 {
+		return fmt.Errorf("%spost_pool_speed_test.exempt_max_pool_size 必须在 0 到 1000 之间", prefix)
 	}
 	if iv := view.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value(); iv < 0 || (iv > 0 && (iv < time.Minute || iv > 24*time.Hour)) {
 		return fmt.Errorf("%spost_pool_speed_test.exempt_standby_refresh_interval 必须为 0s（关闭）或在 1m 到 24h 之间", prefix)

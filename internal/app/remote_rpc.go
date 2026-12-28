@@ -413,6 +413,7 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 
 	target.mu.Lock()
 	next := target.cfg
+	oldExemptCap := target.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
 	if p.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*p.MaxLatencyMS) * time.Millisecond)
 	}
@@ -498,6 +499,43 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	if p.ProxyJitterPenaltyWeight != nil {
 		next.Proxy.JitterPenaltyWeight = *p.ProxyJitterPenaltyWeight
 	}
+	if p.IPSampleMode != nil {
+		next.IPSampleMode = strings.ToLower(strings.TrimSpace(*p.IPSampleMode))
+	}
+	if p.SampleSubnetBits != nil {
+		next.SampleSubnetBits = *p.SampleSubnetBits
+	}
+	if p.SubnetSampleCount != nil {
+		next.SubnetSampleCount = *p.SubnetSampleCount
+	}
+	if p.ScanUnlimitedCandidates != nil {
+		next.ScanUnlimitedCandidates = *p.ScanUnlimitedCandidates
+	}
+	if p.ScanTCPTimeoutMS != nil {
+		next.ScanTCPTimeoutMS = *p.ScanTCPTimeoutMS
+	}
+	if p.ScanFullProbe != nil {
+		next.ScanFullProbe = *p.ScanFullProbe
+	}
+	if p.MaxIPsPerSubnet != nil {
+		next.MaxIPsPerSubnet = *p.MaxIPsPerSubnet
+	}
+	if p.ExemptMaxPoolSize != nil {
+		next.PostPoolSpeedTest.ExemptMaxPoolSize = *p.ExemptMaxPoolSize
+	}
+	if p.ExemptStandbyRefreshInterval != nil {
+		raw := strings.TrimSpace(*p.ExemptStandbyRefreshInterval)
+		if raw == "" || raw == "0" || raw == "0s" {
+			next.PostPoolSpeedTest.ExemptStandbyRefreshInterval = 0
+		} else {
+			dur, err := time.ParseDuration(raw)
+			if err != nil {
+				target.mu.Unlock()
+				return fmt.Errorf("无效的免测热备轮巡间隔: %w", err)
+			}
+			next.PostPoolSpeedTest.ExemptStandbyRefreshInterval = config.Duration(dur)
+		}
+	}
 	target.mu.Unlock()
 
 	if err := next.Validate(); err != nil {
@@ -518,6 +556,9 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 		target.proxy.UpdateOptions(proxyOptionsFromConfig(next))
 	}
 	target.mu.Unlock()
+	if next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap {
+		target.recomposeForwardPool("region_policy_exempt_cap")
+	}
 	target.broadcastState()
 	target.logger.Info("已应用管理端地区统一节点配置", "channel", ch, "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
 	return nil
@@ -530,6 +571,7 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPatch, allowSyncedLists bool) error {
 	a.mu.Lock()
 	next := a.cfg
+	oldExemptCap := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
 	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
@@ -752,7 +794,7 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	}
 	if patch.ExemptStandbyRefreshInterval != nil {
 		raw := strings.TrimSpace(*patch.ExemptStandbyRefreshInterval)
-		if raw == "" || raw == "0" {
+		if raw == "" || raw == "0" || raw == "0s" {
 			next.PostPoolSpeedTest.ExemptStandbyRefreshInterval = 0
 		} else {
 			dur, err := time.ParseDuration(raw)
@@ -989,6 +1031,8 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 		}
 		a.refreshPinnedPool(ctx, "remote_config")
 		_, _ = a.applyBlacklistNow()
+	} else if next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap && (patch.Enabled == nil || *patch.Enabled) {
+		a.recomposeForwardPool("config_exempt_cap")
 	}
 	a.broadcastState()
 	if a.logger != nil {

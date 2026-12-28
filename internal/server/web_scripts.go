@@ -71,8 +71,21 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	mPxHedgeDelay := p != nil && p.ProxyHedgeDelayMS != nil
 	mPxHedgeWidth := p != nil && p.ProxyHedgeWidth != nil
 	mPxJitterW := p != nil && p.ProxyJitterPenaltyWeight != nil
+	mSampleMode := p != nil && p.IPSampleMode != nil
+	mSubnetBits := p != nil && p.SampleSubnetBits != nil
+	mSubnetCnt := p != nil && p.SubnetSampleCount != nil
+	mUnlimCand := p != nil && p.ScanUnlimitedCandidates != nil
+	mTCPTimeout := p != nil && p.ScanTCPTimeoutMS != nil
+	mFullProbe := p != nil && p.ScanFullProbe != nil
+	mMaxPerSub := p != nil && p.MaxIPsPerSubnet != nil
+	mExMaxPool := p != nil && p.ExemptMaxPoolSize != nil
+	mExStandbyIv := p != nil && p.ExemptStandbyRefreshInterval != nil
 
 	_, rpCh := hubproto.SplitRegionProviderKey(regionKey)
+	defSampleMode := "prefix_balanced"
+	if rpCh == hubproto.ProviderCloudFront {
+		defSampleMode = "per_subnet"
+	}
 	defCheckURL := "https://cloudflare.com/cdn-cgi/trace"
 	defSpeedURL := "https://speed.cloudflare.com/__down?bytes=50000000"
 	switch rpCh {
@@ -137,6 +150,45 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-top"><label>排除 PoP / 机房码</label><label class="mini-check"><input type="checkbox" name="m_exclude_colos" value="1"` + chk(mExclColos) + `>托管</label></div>
           <input name="exclude_colos" value="` + esc(exclColosVal) + `" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY">
           <div class="field-hint">逗号分隔，CloudFront 建议排除中国区</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-block">
+      <div class="form-block-title">扫描采样与入池多样性</div>
+      <div class="grid-3">
+        <div class="field">
+          <div class="field-top"><label>网段采样模式</label><label class="mini-check"><input type="checkbox" name="m_ip_sample_mode" value="1"` + chk(mSampleMode) + `>托管</label></div>
+          <select name="ip_sample_mode">` + opt("per_subnet", "按子网分层采样", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + opt("all", "完整展开全部 IP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + opt("prefix_balanced", "按原 CIDR 均分", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + `</select>
+          <div class="field-hint">AWS 建议按子网分层采样</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>子网拆分粒度 (/16–/32)</label><label class="mini-check"><input type="checkbox" name="m_sample_subnet_bits" value="1"` + chk(mSubnetBits) + `>托管</label></div>
+          <input name="sample_subnet_bits" type="number" min="16" max="32" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SampleSubnetBits }), 24)) + `">
+          <div class="field-hint">仅分层采样模式生效（默认 24）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>每子网抽样 IP 数</label><label class="mini-check"><input type="checkbox" name="m_subnet_sample_count" value="1"` + chk(mSubnetCnt) + `>托管</label></div>
+          <input name="subnet_sample_count" type="number" min="1" max="16" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SubnetSampleCount }), 1)) + `">
+          <div class="field-hint">范围 1–16（默认 1）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>不限候选上限</label><label class="mini-check"><input type="checkbox" name="m_scan_unlimited_candidates" value="1"` + chk(mUnlimCand) + `>托管</label></div>
+          <select name="scan_unlimited_candidates">` + opt("0", "关闭（按最大值截断）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanUnlimitedCandidates }), false), "1", "0")) + opt("1", "开启（扫完整列表）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanUnlimitedCandidates }), false), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>TCP 初筛超时 (ms)</label><label class="mini-check"><input type="checkbox" name="m_scan_tcp_timeout_ms" value="1"` + chk(mTCPTimeout) + `>托管</label></div>
+          <input name="scan_tcp_timeout_ms" type="number" min="0" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ScanTCPTimeoutMS }), 0)) + `">
+          <div class="field-hint">0=跟随拨号超时，或 200–10000 ms</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>完整复筛（关闭早停）</label><label class="mini-check"><input type="checkbox" name="m_scan_full_probe" value="1"` + chk(mFullProbe) + `>托管</label></div>
+          <select name="scan_full_probe">` + opt("0", "关闭（凑够即停）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanFullProbe }), false), "1", "0")) + opt("1", "开启（扫完低延迟段）", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanFullProbe }), false), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>单 /24 最多入池数</label><label class="mini-check"><input type="checkbox" name="m_max_ips_per_subnet" value="1"` + chk(mMaxPerSub) + `>托管</label></div>
+          <input name="max_ips_per_subnet" type="number" min="0" max="16" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxIPsPerSubnet }), 0)) + `">
+          <div class="field-hint">0=不限，范围 0–16</div>
         </div>
       </div>
     </div>
@@ -218,6 +270,16 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
         <div class="field">
           <div class="field-top"><label>免测延迟门槛 (ms)</label><label class="mini-check"><input type="checkbox" name="m_exempt_max_latency_ms" value="1"` + chk(mExLat) + `>托管</label></div>
           <input name="exempt_max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptMaxLatencyMS }), 200)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>免测在池上限</label><label class="mini-check"><input type="checkbox" name="m_exempt_max_pool_size" value="1"` + chk(mExMaxPool) + `>托管</label></div>
+          <input name="exempt_max_pool_size" type="number" min="0" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptMaxPoolSize }), 0)) + `">
+          <div class="field-hint">0=不限；正数时与池目标数量叠加（总上限=免测上限+池目标数量）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>免测热备轮巡间隔</label><label class="mini-check"><input type="checkbox" name="m_exempt_standby_refresh_interval" value="1"` + chk(mExStandbyIv) + `>托管</label></div>
+          <input name="exempt_standby_refresh_interval" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ExemptStandbyRefreshInterval }), "15m")) + `" placeholder="15m">
+          <div class="field-hint">如 15m，0s=关闭，范围 1m–24h</div>
         </div>
         <div class="field">
           <div class="field-top"><label>黑名单定时重测</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_enabled" value="1"` + chk(mBLRetEn) + `>托管</label></div>
@@ -383,13 +445,13 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
                 <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
-                <div class="field"><label>网段采样模式</label><select id="rn-sample-mode" data-v2="1" onchange="syncRNSampleUI()"><option value="per_subnet">按子网分层采样</option><option value="all">完整展开全部 IP</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>
-                <div class="field"><label>子网拆分粒度 (/16–/32)</label><input id="rn-subnet-bits" data-v2="1" type="number" min="16" max="32"></div>
-                <div class="field"><label>每子网抽样 IP 数</label><input id="rn-subnet-cnt" data-v2="1" type="number" min="1" max="16"></div>
-                <div class="field"><label>不限候选上限</label><select id="rn-unlim-cand" data-v2="1" onchange="syncRNSampleUI()"><option value="0">关闭（按最大值截断）</option><option value="1">开启（扫完整列表）</option></select></div>
-                <div class="field"><label>TCP 初筛超时 (ms, 0=跟随拨号)</label><input id="rn-tcp-timeout" data-v2="1" type="number" min="0" max="10000"></div>
-                <div class="field"><label>完整复筛（关闭早停）</label><select id="rn-full-probe" data-v2="1"><option value="0">关闭（凑够即停）</option><option value="1">开启（扫完低延迟段）</option></select></div>
-                <div class="field"><label>单 /24 最多入池数 (0=不限)</label><input id="rn-max-per-sub" data-v2="1" type="number" min="0" max="16"></div>
+                <div class="field"><label>网段采样模式</label><select id="rn-sample-mode" data-rf="ip_sample_mode" data-v2="1" onchange="syncRNSampleUI()"><option value="per_subnet">按子网分层采样</option><option value="all">完整展开全部 IP</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>
+                <div class="field"><label>子网拆分粒度 (/16–/32)</label><input id="rn-subnet-bits" data-rf="sample_subnet_bits" data-v2="1" type="number" min="16" max="32"></div>
+                <div class="field"><label>每子网抽样 IP 数</label><input id="rn-subnet-cnt" data-rf="subnet_sample_count" data-v2="1" type="number" min="1" max="16"></div>
+                <div class="field"><label>不限候选上限</label><select id="rn-unlim-cand" data-rf="scan_unlimited_candidates" data-v2="1" onchange="syncRNSampleUI()"><option value="0">关闭（按最大值截断）</option><option value="1">开启（扫完整列表）</option></select></div>
+                <div class="field"><label>TCP 初筛超时 (ms, 0=跟随拨号)</label><input id="rn-tcp-timeout" data-rf="scan_tcp_timeout_ms" data-v2="1" type="number" min="0" max="10000"></div>
+                <div class="field"><label>完整复筛（关闭早停）</label><select id="rn-full-probe" data-rf="scan_full_probe" data-v2="1"><option value="0">关闭（凑够即停）</option><option value="1">开启（扫完低延迟段）</option></select></div>
+                <div class="field"><label>单 /24 最多入池数 (0=不限)</label><input id="rn-max-per-sub" data-rf="max_ips_per_subnet" data-v2="1" type="number" min="0" max="16"></div>
               </div>
             </details>
           </div>
@@ -449,8 +511,8 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>冷却统计窗口 (小时)</label><input id="rn-ex-win" data-v2="1" type="number" min="1" max="720"></div>
                 <div class="field"><label>冷却占比门槛 (0–1)</label><input id="rn-ex-ratio" data-v2="1" type="number" step="0.05" min="0" max="1"></div>
                 <div class="field"><label>最小观察样本</label><input id="rn-ex-samples" data-v2="1" type="number" min="1"></div>
-                <div class="field"><label>免测在池上限 (0=不限, ≤池目标数量)</label><input id="rn-ex-max-pool" data-v2="1" type="number" min="0"></div>
-                <div class="field"><label>热备轮巡间隔 (如 15m, 0s=关闭)</label><input id="rn-ex-standby-iv" data-v2="1" placeholder="15m"></div>
+                <div class="field"><label>免测在池上限 (0=不限, 与池目标数量叠加)</label><input id="rn-ex-max-pool" data-rf="exempt_max_pool_size" data-v2="1" type="number" min="0" max="1000"></div>
+                <div class="field"><label>热备轮巡间隔 (如 15m, 0s=关闭)</label><input id="rn-ex-standby-iv" data-rf="exempt_standby_refresh_interval" data-v2="1" placeholder="15m"></div>
               </div>
             </div>
 
@@ -1070,7 +1132,6 @@ async function loadRNConfig() {
     document.getElementById('rn-tcp-timeout').value = c.scan_tcp_timeout_ms ?? 0;
     document.getElementById('rn-full-probe').value = c.scan_full_probe ? '1' : '0';
     document.getElementById('rn-max-per-sub').value = c.max_ips_per_subnet ?? 0;
-    syncRNSampleUI();
 
     document.getElementById('rn-sp-en').value = c.speed_test_enabled ? '1' : '0';
     document.getElementById('rn-sp-mode').value = c.speed_mode || 'http';
@@ -1173,6 +1234,7 @@ async function loadRNConfig() {
         }
       }
     });
+    syncRNSampleUI();
 
     document.getElementById('rn-raw-save-btn').disabled = _rnSchemaVer < 2;
     document.getElementById('rn-cfg-loading').style.display = 'none';
@@ -1263,13 +1325,13 @@ async function saveRNConfig() {
     patch.recovery_concurrency = Number(document.getElementById('rn-rec-conc').value);
     patch.latency_monitor_interval_secs = Number(document.getElementById('rn-lat-interval').value);
     patch.max_candidates = Number(document.getElementById('rn-max-cand').value);
-    patch.ip_sample_mode = document.getElementById('rn-sample-mode').value;
-    patch.sample_subnet_bits = Number(document.getElementById('rn-subnet-bits').value) || 24;
-    patch.subnet_sample_count = Number(document.getElementById('rn-subnet-cnt').value) || 1;
-    patch.scan_unlimited_candidates = document.getElementById('rn-unlim-cand').value === '1';
-    patch.scan_tcp_timeout_ms = Number(document.getElementById('rn-tcp-timeout').value) || 0;
-    patch.scan_full_probe = document.getElementById('rn-full-probe').value === '1';
-    patch.max_ips_per_subnet = Number(document.getElementById('rn-max-per-sub').value) || 0;
+    setIfUnlocked('ip_sample_mode', document.getElementById('rn-sample-mode').value);
+    setIfUnlocked('sample_subnet_bits', Number(document.getElementById('rn-subnet-bits').value) || 24);
+    setIfUnlocked('subnet_sample_count', Number(document.getElementById('rn-subnet-cnt').value) || 1);
+    setIfUnlocked('scan_unlimited_candidates', document.getElementById('rn-unlim-cand').value === '1');
+    setIfUnlocked('scan_tcp_timeout_ms', Number(document.getElementById('rn-tcp-timeout').value) || 0);
+    setIfUnlocked('scan_full_probe', document.getElementById('rn-full-probe').value === '1');
+    setIfUnlocked('max_ips_per_subnet', Number(document.getElementById('rn-max-per-sub').value) || 0);
     patch.availability_check_enabled = document.getElementById('rn-avail-en').value === '1';
     patch.expected_status = Number(document.getElementById('rn-expected-status').value);
     patch.valid_ip_count = Number(document.getElementById('rn-valid-cnt').value);
@@ -1282,8 +1344,8 @@ async function saveRNConfig() {
     patch.exempt_recovery_window_hours = Number(document.getElementById('rn-ex-win').value);
     patch.exempt_recovery_max_ratio = Number(document.getElementById('rn-ex-ratio').value);
     patch.exempt_recovery_min_samples = Number(document.getElementById('rn-ex-samples').value);
-    patch.exempt_max_pool_size = Number(document.getElementById('rn-ex-max-pool').value) || 0;
-    patch.exempt_standby_refresh_interval = (document.getElementById('rn-ex-standby-iv').value || '').trim() || '0s';
+    setIfUnlocked('exempt_max_pool_size', Number(document.getElementById('rn-ex-max-pool').value) || 0);
+    setIfUnlocked('exempt_standby_refresh_interval', (document.getElementById('rn-ex-standby-iv').value || '').trim() || '0s');
     patch.blacklist_retest_concurrency = Number(document.getElementById('rn-blr-conc').value);
     patch.blacklist_retest_timeout_secs = Number(document.getElementById('rn-blr-timeout').value);
     if (_rnStandaloneLists) {
@@ -1624,9 +1686,10 @@ function syncRNSampleUI() {
   const bitsEl = document.getElementById('rn-subnet-bits');
   const cntEl = document.getElementById('rn-subnet-cnt');
   const maxEl = document.getElementById('rn-max-cand');
-  if (bitsEl) bitsEl.disabled = (mode !== 'per_subnet');
-  if (cntEl) cntEl.disabled = (mode !== 'per_subnet');
-  if (maxEl) maxEl.disabled = unlim;
+  const v2Blocked = _rnSchemaVer < 2;
+  if (bitsEl) bitsEl.disabled = v2Blocked || _rnManaged.has('sample_subnet_bits') || (mode !== 'per_subnet');
+  if (cntEl) cntEl.disabled = v2Blocked || _rnManaged.has('subnet_sample_count') || (mode !== 'per_subnet');
+  if (maxEl) maxEl.disabled = v2Blocked || unlim;
 }
 
 function escHTML(s) {

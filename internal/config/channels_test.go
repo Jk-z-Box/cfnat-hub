@@ -170,13 +170,26 @@ func TestExemptTwoTierPoolConfigRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("expected 0s standby refresh valid, got: %v", err)
 	}
 
-	// ExemptMaxPoolSize > PoolSize rejected.
+	// Option B: ExemptMaxPoolSize > PoolSize is allowed (additive capacity).
+	okCfg := Defaults()
+	okCfg.PoolSize = 10
+	okCfg.ValidIPCount = 10
+	okCfg.PostPoolSpeedTest.ExemptMaxPoolSize = 20
+	if err := okCfg.Validate(); err != nil {
+		t.Fatalf("expected exempt_max_pool_size > pool_size valid under Option B, got: %v", err)
+	}
+
+	// Negative or > 1000 rejected.
 	bad := Defaults()
 	bad.PoolSize = 10
 	bad.ValidIPCount = 10
-	bad.PostPoolSpeedTest.ExemptMaxPoolSize = 11
+	bad.PostPoolSpeedTest.ExemptMaxPoolSize = -1
 	if err := bad.Validate(); err == nil {
-		t.Fatal("expected error when exempt_max_pool_size > pool_size")
+		t.Fatal("expected error when exempt_max_pool_size < 0")
+	}
+	bad.PostPoolSpeedTest.ExemptMaxPoolSize = 1001
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error when exempt_max_pool_size > 1000")
 	}
 
 	// Standby interval too small (30s) rejected.

@@ -124,6 +124,53 @@ func TestValidateRegionNodePolicyAlignedBounds(t *testing.T) {
 	if err := validateRegionNodePolicy(p); err == nil {
 		t.Fatalf("expected blacklist_fail_threshold=6 to fail")
 	}
+
+	// Verify all 9 v1.13.8 fields validate, normalize, and appear in ManagedFieldNames.
+	mode := "PER_SUBNET"
+	bits := 24
+	cnt := 2
+	unlim := true
+	tcpTO := 1200
+	fullProbe := true
+	maxPerSub := 1
+	exMaxPool := 20
+	standbyIv := "0"
+	p9 := &hubproto.RegionNodePolicy{
+		Enabled:                      true,
+		IPSampleMode:                 &mode,
+		SampleSubnetBits:             &bits,
+		SubnetSampleCount:            &cnt,
+		ScanUnlimitedCandidates:      &unlim,
+		ScanTCPTimeoutMS:             &tcpTO,
+		ScanFullProbe:                &fullProbe,
+		MaxIPsPerSubnet:              &maxPerSub,
+		ExemptMaxPoolSize:            &exMaxPool,
+		ExemptStandbyRefreshInterval: &standbyIv,
+	}
+	if err := validateRegionNodePolicy(p9); err != nil {
+		t.Fatalf("expected 9 new policy fields valid, got: %v", err)
+	}
+	if *p9.IPSampleMode != "per_subnet" || *p9.ExemptStandbyRefreshInterval != "0s" {
+		t.Fatalf("expected normalized mode=per_subnet iv=0s, got mode=%q iv=%q", *p9.IPSampleMode, *p9.ExemptStandbyRefreshInterval)
+	}
+	if got := len(p9.ManagedFieldNames()); got != 9 {
+		t.Fatalf("expected 9 managed field names, got %d: %v", got, p9.ManagedFieldNames())
+	}
+	badMode := "bogus"
+	pBad := &hubproto.RegionNodePolicy{IPSampleMode: &badMode}
+	if err := validateRegionNodePolicy(pBad); err == nil {
+		t.Fatal("expected invalid ip_sample_mode rejected")
+	}
+	badCap := 1001
+	pBad = &hubproto.RegionNodePolicy{ExemptMaxPoolSize: &badCap}
+	if err := validateRegionNodePolicy(pBad); err == nil {
+		t.Fatal("expected exempt_max_pool_size=1001 rejected")
+	}
+	badIv := "30s"
+	pBad = &hubproto.RegionNodePolicy{ExemptStandbyRefreshInterval: &badIv}
+	if err := validateRegionNodePolicy(pBad); err == nil {
+		t.Fatal("expected exempt_standby_refresh_interval=30s rejected")
+	}
 }
 
 func TestRequirePostBlocksGETMutations(t *testing.T) {
