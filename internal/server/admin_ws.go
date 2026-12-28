@@ -533,21 +533,27 @@ type adminNodeLive struct {
 	UpdateRetryAttempt   int     `json:"update_retry_attempt"`
 	UpdateRetryMax       int     `json:"update_retry_max"`
 	UpdateRetryState     string  `json:"update_retry_state"`
-	RegionPolicyVersion  int64   `json:"region_policy_version"`
-	RegionPolicyError    string  `json:"region_policy_error"`
-	AllowRegionConfig    bool    `json:"allow_region_config"`
-	RemoteCapable        bool    `json:"remote_capable"`
-	OTAReady             bool    `json:"ota_ready"`
-	MinMBps              float64 `json:"min_mbps"`
-	SpeedMode            string  `json:"speed_mode"`
-	SpeedStreams         int     `json:"speed_streams"`
-	ContributedBlacklist int     `json:"contributed_blacklist"`
-	ContributedForceTest int     `json:"contributed_force_test"`
-	ContributedExempt    int     `json:"contributed_exempt"`
+	RegionPolicyVersion  int64                                  `json:"region_policy_version"`
+	RegionPolicyError    string                                 `json:"region_policy_error"`
+	RegionPolicyVersions map[string]int64                       `json:"region_policy_versions,omitempty"`
+	RegionPolicyErrors   map[string]string                      `json:"region_policy_errors,omitempty"`
+	AllowRegionConfig    bool                                   `json:"allow_region_config"`
+	RemoteCapable        bool                                   `json:"remote_capable"`
+	MultiCDN             bool                                   `json:"multi_cdn"`
+	OTAReady             bool                                   `json:"ota_ready"`
+	MinMBps              float64                                `json:"min_mbps"`
+	SpeedMode            string                                 `json:"speed_mode"`
+	SpeedStreams         int                                    `json:"speed_streams"`
+	ChannelMeta          map[string]hubproto.ChannelProfileMeta `json:"channel_meta,omitempty"`
+	ContributedBlacklist int                                    `json:"contributed_blacklist"`
+	ContributedForceTest int                                    `json:"contributed_force_test"`
+	ContributedExempt    int                                    `json:"contributed_exempt"`
 }
 
 type adminRegionLive struct {
 	Key           string `json:"key"`
+	Channel       string `json:"channel"`
+	Virtual       bool   `json:"virtual,omitempty"`
 	Version       int64  `json:"version"`
 	BL            int    `json:"bl"`
 	FT            int    `json:"ft"`
@@ -631,12 +637,16 @@ func (h *adminWSHub) buildSnapshot() adminSnapshot {
 			UpdateRetryState:     n.UpdateRetryState,
 			RegionPolicyVersion:  n.RegionPolicyVersion,
 			RegionPolicyError:    n.RegionPolicyError,
+			RegionPolicyVersions: n.RegionPolicyVersions,
+			RegionPolicyErrors:   n.RegionPolicyErrors,
 			AllowRegionConfig:    n.RegionConfigAllowed(),
 			RemoteCapable:        n.HasCapability(hubproto.CapRemoteConfig),
+			MultiCDN:             n.HasCapability(hubproto.CapMultiCDN),
 			OTAReady:             n.OTAReady,
 			MinMBps:              n.MinMBps,
 			SpeedMode:            n.SpeedMode,
 			SpeedStreams:         n.SpeedStreams,
+			ChannelMeta:          n.ChannelMeta,
 			ContributedBlacklist: n.ContributedBlacklist,
 			ContributedForceTest: n.ContributedForceTest,
 			ContributedExempt:    n.ContributedExempt,
@@ -647,6 +657,8 @@ func (h *adminWSHub) buildSnapshot() adminSnapshot {
 	for _, rv := range regViews {
 		rl := adminRegionLive{
 			Key:          rv.Key,
+			Channel:      rv.Channel,
+			Virtual:      rv.Virtual,
 			Version:      rv.Version,
 			BL:           len(rv.Blacklist),
 			FT:           len(rv.ForceTest),

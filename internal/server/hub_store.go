@@ -68,9 +68,10 @@ type NodeRecord struct {
 	Arch                 string        `json:"arch,omitempty"`
 	InitSystem           string        `json:"init_system,omitempty"`
 	OTAReady             bool          `json:"ota_ready,omitempty"`
-	MinMBps              float64       `json:"min_mbps,omitempty"`
-	SpeedMode            string        `json:"speed_mode,omitempty"`
-	SpeedStreams         int           `json:"speed_streams,omitempty"`
+	MinMBps              float64                                `json:"min_mbps,omitempty"`
+	SpeedMode            string                                 `json:"speed_mode,omitempty"`
+	SpeedStreams         int                                    `json:"speed_streams,omitempty"`
+	ChannelMeta          map[string]hubproto.ChannelProfileMeta `json:"channel_meta,omitempty"`
 	UpdateTaskID         string        `json:"update_task_id,omitempty"`
 	UpdateTargetVersion  string        `json:"update_target_version,omitempty"`
 	UpdateStage          string        `json:"update_stage,omitempty"`
@@ -816,19 +817,49 @@ func (h *hubStore) enforceCIDRExclusivityLocked(g *RegionGroup, policy string) b
 	return changed
 }
 
+// nodeChannelMeta returns per-channel threshold metadata for n.
+// For backward compatibility, legacy scalar fields (n.MinMBps / n.SpeedMode / n.SpeedStreams)
+// are ONLY used as a fallback for Cloudflare — NEVER borrowed for CloudFront or Gcore!
+func nodeChannelMeta(n *NodeRecord, ch string) (hubproto.ChannelProfileMeta, bool) {
+	if n == nil {
+		return hubproto.ChannelProfileMeta{}, false
+	}
+	p := hubproto.NormalizeProvider(ch)
+	if n.ChannelMeta != nil {
+		if m, ok := n.ChannelMeta[p]; ok {
+			return m, true
+		}
+	}
+	if p == hubproto.ProviderCloudflare {
+		return hubproto.ChannelProfileMeta{
+			Enabled:          true,
+			SpeedTestEnabled: n.SpeedMode != "" || n.SpeedStreams > 0,
+			PostPoolEnabled:  n.MinMBps > 0,
+			MinMBps:          n.MinMBps,
+			SpeedMode:        n.SpeedMode,
+			SpeedStreams:     n.SpeedStreams,
+		}, true
+	}
+	return hubproto.ChannelProfileMeta{}, false
+}
+
 func (h *hubStore) maxRegionMinMBpsLocked(regionKey string) float64 {
-	baseKey, _ := hubproto.SplitRegionProviderKey(regionKey)
+	baseKey, ch := hubproto.SplitRegionProviderKey(regionKey)
 	maxVal := 0.0
 	for _, n := range h.nodes {
-		if n.Enabled && n.AllowUpload && n.Region.IsSet() && n.Region.Key() == baseKey && n.MinMBps > maxVal {
-			maxVal = n.MinMBps
+		if !n.Enabled || !n.AllowUpload || !n.Region.IsSet() || n.Region.Key() != baseKey {
+			continue
+		}
+		meta, ok := nodeChannelMeta(n, ch)
+		if ok && meta.Enabled && meta.PostPoolEnabled && meta.MinMBps > maxVal {
+			maxVal = meta.MinMBps
 		}
 	}
 	return maxVal
 }
 
-// regionMinMBpsMismatches reports human-readable warnings for regions whose enabled+uploading nodes
-// have different positive min_mbps speed thresholds, speed_mode, or speed_streams.
+// regionMinMBpsMismatches reports human-readable warnings per (region, CDN channel) whose
+// enabled+uploading nodes with active speedtests disagree on min_mbps, speed_mode, or speed_streams.
 func regionMinMBpsMismatches(nodes []*NodeRecord) []string {
 	type info struct {
 		label   string
@@ -836,36 +867,45 @@ func regionMinMBpsMismatches(nodes []*NodeRecord) []string {
 		modes   map[string]bool
 		streams map[int]bool
 	}
-	byReg := make(map[string]*info)
+	byRegCh := make(map[string]*info)
 	for _, n := range nodes {
 		if !n.Enabled || !n.AllowUpload || !n.Region.IsSet() {
 			continue
 		}
-		k := n.Region.Key()
-		it := byReg[k]
-		if it == nil {
-			it = &info{
-				label:   n.Region.DisplayLabel(),
-				vals:    make(map[string]float64),
-				modes:   make(map[string]bool),
-				streams: make(map[int]bool),
+		for _, ch := range hubproto.AllProviders {
+			meta, ok := nodeChannelMeta(n, ch)
+			if !ok || !meta.Enabled {
+				continue
 			}
-			byReg[k] = it
-		}
-		if n.MinMBps > 0 {
-			it.vals[fmtMBps(n.MinMBps)] = n.MinMBps
-		}
-		if m := strings.ToLower(strings.TrimSpace(n.SpeedMode)); m != "" {
-			it.modes[m] = true
-		}
-		if n.SpeedStreams > 0 {
-			it.streams[n.SpeedStreams] = true
+			if !meta.PostPoolEnabled && !meta.SpeedTestEnabled {
+				continue
+			}
+			k := hubproto.RegionProviderKey(n.Region.Key(), ch)
+			it := byRegCh[k]
+			if it == nil {
+				it = &info{
+					label:   "[" + hubproto.ProviderDisplayName(ch) + "] " + n.Region.DisplayLabel(),
+					vals:    make(map[string]float64),
+					modes:   make(map[string]bool),
+					streams: make(map[int]bool),
+				}
+				byRegCh[k] = it
+			}
+			if meta.PostPoolEnabled && meta.MinMBps > 0 {
+				it.vals[fmtMBps(meta.MinMBps)] = meta.MinMBps
+			}
+			if m := strings.ToLower(strings.TrimSpace(meta.SpeedMode)); m != "" {
+				it.modes[m] = true
+			}
+			if meta.SpeedStreams > 0 {
+				it.streams[meta.SpeedStreams] = true
+			}
 		}
 	}
-	keys := sortedKeys(byReg)
+	keys := sortedKeys(byRegCh)
 	var out []string
 	for _, k := range keys {
-		it := byReg[k]
+		it := byRegCh[k]
 		var diffs []string
 		if len(it.vals) > 1 {
 			diffs = append(diffs, "门槛 "+strings.Join(sortedKeys(it.vals), " / "))
@@ -934,7 +974,9 @@ func (h *hubStore) applyNodeListsReport(nodeID string, reg region.Region, report
 	reportMinMBps := report.MinMBps
 	if reportMinMBps <= 0 {
 		if n := h.nodes[nodeID]; n != nil {
-			reportMinMBps = n.MinMBps
+			if meta, ok := nodeChannelMeta(n, ch); ok && meta.Enabled && meta.PostPoolEnabled {
+				reportMinMBps = meta.MinMBps
+			}
 		}
 	}
 	maxRegMBps := h.maxRegionMinMBpsLocked(key)
@@ -1598,6 +1640,7 @@ type RegionViewGroup struct {
 	Region        region.Region
 	Version       int64
 	UpdatedAt     time.Time
+	Virtual       bool
 	Blacklist     []*RegionIPEntry
 	ForceTest     []*RegionIPEntry
 	Exempt        []*RegionIPEntry
@@ -1605,19 +1648,110 @@ type RegionViewGroup struct {
 	Policy        *hubproto.RegionNodePolicy
 }
 
+func providerSortOrder(ch string) int {
+	switch hubproto.NormalizeProvider(ch) {
+	case hubproto.ProviderCloudFront:
+		return 1
+	case hubproto.ProviderGcore:
+		return 2
+	default:
+		return 0
+	}
+}
+
 func (h *hubStore) listRegionViews(search string) []RegionViewGroup {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	q := strings.ToLower(strings.TrimSpace(search))
-	keys := sortedKeys(h.regions)
-	out := make([]RegionViewGroup, 0, len(keys))
-	for _, k := range keys {
-		g := h.regions[k]
+
+	// Collect all base regions from persisted groups + enabled nodes with a region.
+	// Synthesize empty virtual views for missing peer channels ONLY when the region has
+	// a multi_cdn-capable node OR already has persisted non-Cloudflare data (never writes to disk).
+	baseRegs := make(map[string]region.Region)
+	multiCDNBase := make(map[string]bool)
+	for k, g := range h.regions {
 		if g == nil {
 			continue
 		}
-		ensureGroupMaps(g)
 		baseKey, ch := hubproto.SplitRegionProviderKey(k)
+		if baseKey == "" {
+			continue
+		}
+		if _, ok := baseRegs[baseKey]; !ok {
+			if g.Region.IsSet() {
+				baseRegs[baseKey] = g.Region
+			} else {
+				baseRegs[baseKey] = region.ParseKey(baseKey)
+			}
+		}
+		if ch != hubproto.ProviderCloudflare {
+			multiCDNBase[baseKey] = true
+		}
+	}
+	for _, n := range h.nodes {
+		if !n.Enabled || !n.Region.IsSet() {
+			continue
+		}
+		baseKey := n.Region.Key()
+		if _, ok := baseRegs[baseKey]; !ok {
+			baseRegs[baseKey] = n.Region
+		}
+		if n.HasCapability(hubproto.CapMultiCDN) {
+			multiCDNBase[baseKey] = true
+		}
+	}
+
+	candidateKeys := make(map[string]struct{}, len(h.regions)+len(baseRegs)*2)
+	for k := range h.regions {
+		if h.regions[k] != nil {
+			candidateKeys[k] = struct{}{}
+		}
+	}
+	for baseKey := range baseRegs {
+		candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderCloudflare)] = struct{}{}
+		if multiCDNBase[baseKey] {
+			candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderCloudFront)] = struct{}{}
+			candidateKeys[hubproto.RegionProviderKey(baseKey, hubproto.ProviderGcore)] = struct{}{}
+		}
+	}
+
+	keys := make([]string, 0, len(candidateKeys))
+	for k := range candidateKeys {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		bi, ci := hubproto.SplitRegionProviderKey(keys[i])
+		bj, cj := hubproto.SplitRegionProviderKey(keys[j])
+		if bi != bj {
+			return bi < bj
+		}
+		return providerSortOrder(ci) < providerSortOrder(cj)
+	})
+
+	out := make([]RegionViewGroup, 0, len(keys))
+	for _, k := range keys {
+		baseKey, ch := hubproto.SplitRegionProviderKey(k)
+		g := h.regions[k]
+		if g == nil {
+			reg := baseRegs[baseKey]
+			if !reg.IsSet() {
+				continue
+			}
+			vg := RegionViewGroup{
+				Key:           k,
+				BaseRegionKey: baseKey,
+				Channel:       ch,
+				Region:        reg,
+				Virtual:       true,
+			}
+			regionMatch := q != "" && strings.Contains(strings.ToLower(reg.DisplayLabel()+" "+k), q)
+			if q != "" && !regionMatch {
+				continue
+			}
+			out = append(out, vg)
+			continue
+		}
+		ensureGroupMaps(g)
 		vg := RegionViewGroup{
 			Key:           k,
 			BaseRegionKey: baseKey,

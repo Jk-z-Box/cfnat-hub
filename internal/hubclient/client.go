@@ -725,6 +725,22 @@ func (c *Client) ReportLists(addBL, remBL, addEX, remEX []string, snapshot bool)
 	})
 }
 
+func buildChannelProfileMeta(fullCfg config.Config) map[string]hubproto.ChannelProfileMeta {
+	out := make(map[string]hubproto.ChannelProfileMeta, len(hubproto.AllProviders))
+	for _, ch := range hubproto.AllProviders {
+		view := fullCfg.ChannelView(ch)
+		out[ch] = hubproto.ChannelProfileMeta{
+			Enabled:          fullCfg.ChannelEnabled(ch),
+			SpeedTestEnabled: view.SpeedTest.Enabled,
+			PostPoolEnabled:  view.PostPoolSpeedTest.Enabled,
+			MinMBps:          view.PostPoolSpeedTest.MinMBps,
+			SpeedMode:        strings.ToLower(strings.TrimSpace(view.SpeedTest.Mode)),
+			SpeedStreams:     view.SpeedTest.Streams,
+		}
+	}
+	return out
+}
+
 // NotifyProfileUpdate immediately notifies the server of updated device name, region, or subscribed IP sources.
 func (c *Client) NotifyProfileUpdate() {
 	fullCfg := c.cb.GetConfig()
@@ -739,6 +755,7 @@ func (c *Client) NotifyProfileUpdate() {
 		MinMBps:              fullCfg.PostPoolSpeedTest.MinMBps,
 		SpeedMode:            fullCfg.SpeedTest.Mode,
 		SpeedStreams:         fullCfg.SpeedTest.Streams,
+		Channels:             buildChannelProfileMeta(fullCfg),
 		SubscribedProfiles:   AllSelectedProfiles(fullCfg),
 		LastRegionKey:        st.LastRegionKey,
 		LastBlacklistResetAt: st.BlacklistResetAt,
@@ -1015,6 +1032,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		MinMBps:              c.cb.GetConfig().PostPoolSpeedTest.MinMBps,
 		SpeedMode:            c.cb.GetConfig().SpeedTest.Mode,
 		SpeedStreams:         c.cb.GetConfig().SpeedTest.Streams,
+		Channels:             buildChannelProfileMeta(c.cb.GetConfig()),
 		AuthHMAC:                hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
 		SubscribedProfiles:      AllSelectedProfiles(c.cb.GetConfig()),
 		LastRegionKey:           syncSt.LastRegionKey,

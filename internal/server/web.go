@@ -868,22 +868,6 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if len(n.SubscribedProfiles) > 0 {
 			subs = strings.Join(n.SubscribedProfiles, ", ")
 		}
-		minMBpsText := "-"
-		if n.MinMBps > 0 {
-			minMBpsText = fmtMBps(n.MinMBps)
-		}
-		speedCfgText := ""
-		if n.SpeedMode != "" || n.SpeedStreams > 0 {
-			sm := strings.ToUpper(n.SpeedMode)
-			if sm == "" {
-				sm = "HTTP"
-			}
-			ss := n.SpeedStreams
-			if ss <= 0 {
-				ss = 1
-			}
-			speedCfgText = " · " + sm + "·" + strconv.Itoa(ss) + "流"
-		}
 		archText := n.Arch
 		if archText == "" {
 			archText = "未知架构"
@@ -914,7 +898,9 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			otaProgress += `<span class="` + cls + `">OTA:` + esc(otaStageLabel(n.UpdateStage)) + optNote(n.UpdateTargetVersion, " ") + esc(retryTag) + `</span> ` + esc(n.UpdateMessage)
 		}
 		otaProgress += `</div>`
-		rpLine := `<div class="small" data-nm="rp" style="margin-top:2px;` + condStr(n.RegionPolicyError != "" || n.RegionPolicyVersion > 0, "", "display:none;") + condStr(n.RegionPolicyError != "", "color:var(--danger);", "") + `">` + condStr(n.RegionPolicyError != "", "地区策略失败："+esc(n.RegionPolicyError), condStr(n.RegionPolicyVersion > 0, "地区策略 v"+esc(n.RegionPolicyVersion), "")) + `</div>`
+		chMetaHTML := renderNodeChannelMetaHTML(n)
+		rpHTML, rpShow := renderNodeRegionPolicyHTML(n)
+		rpLine := `<div class="small" data-nm="rp" style="margin-top:2px;` + condStr(rpShow, "", "display:none;") + `">` + rpHTML + `</div>`
 		showCancelRetry := n.UpdateRetryState == "waiting_retry" || n.UpdateRetryState == "waiting_online"
 		cancelRetryBtn := `<form method="post" action="/hub/ota/cancel_retry" data-nm="cancel-retry" class="inline-form" style="` + condStr(showCancelRetry, "", "display:none;") + `"><input type="hidden" name="node_id" value="` + esc(n.NodeID) + `"><button class="ghost sm" type="submit">取消重试</button></form>`
 		remoteBtn := ""
@@ -930,7 +916,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		onlineActions := `<span data-nm="online-actions" style="display:` + condStr(online[n.NodeID] && n.Enabled, "inline-flex", "none") + `;gap:4px;flex-wrap:wrap;">` + remoteBtn + updateBtn + `</span>`
 		b.WriteString(`<tr data-node-live="` + esc(n.NodeID) + `">
       <td><span data-nm="status" class="` + condStr(!n.Enabled, "badge off", condStr(online[n.NodeID], "badge on", "badge")) + `">` + condStr(!n.Enabled, "已禁用", condStr(online[n.NodeID], "在线", "离线")) + `</span></td>
-      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + ` · 门槛 ` + esc(minMBpsText) + esc(speedCfgText) + `</div>` + otaProgress + rpLine + `</td>
+      <td><strong>` + esc(n.DeviceName) + `</strong>` + verBadges + `<div class="small"><code>` + esc(n.NodeID) + `</code>` + optNote(n.Version, " · ") + ` · ` + esc(archText) + `</div><div data-nm="channels-meta" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">` + chMetaHTML + `</div>` + otaProgress + rpLine + `</td>
       <td>` + regLabel + `</td>
       <td><span class="badge blue">` + esc(strings.ToUpper(n.ConnMode)) + `</span><div class="small">` + esc(orDash(n.RemoteIP)) + `</div></td>
       <td><div style="display:flex;flex-wrap:wrap;gap:4px;">` +
@@ -980,7 +966,111 @@ func toggleBtn(nodeID, field, label string, active bool) string {
 	return `<form method="post" action="/hub/node/toggle" class="inline-form"><input type="hidden" name="node_id" value="` + esc(nodeID) + `"><input type="hidden" name="field" value="` + esc(field) + `"><button class="` + cls + `" type="submit">` + esc(label) + `:` + prefix + `</button></form>`
 }
 
+func shortChannelLabel(ch string) string {
+	switch hubproto.NormalizeProvider(ch) {
+	case hubproto.ProviderCloudFront:
+		return "AWS"
+	case hubproto.ProviderGcore:
+		return "Gcore"
+	default:
+		return "CF"
+	}
+}
+
+func renderNodeChannelMetaHTML(n *NodeRecord) string {
+	var b strings.Builder
+	for _, ch := range hubproto.AllProviders {
+		meta, ok := nodeChannelMeta(n, ch)
+		if !ok {
+			continue
+		}
+		label := shortChannelLabel(ch)
+		if !meta.Enabled {
+			b.WriteString(`<span class="badge" style="opacity:.65;font-weight:500;">` + esc(label) + ` 停用</span>`)
+			continue
+		}
+		if !meta.PostPoolEnabled && !meta.SpeedTestEnabled {
+			b.WriteString(`<span class="badge" style="font-weight:500;">` + esc(label) + ` 未开测速</span>`)
+			continue
+		}
+		var parts []string
+		if meta.PostPoolEnabled && meta.MinMBps > 0 {
+			parts = append(parts, fmtMBps(meta.MinMBps))
+		} else if meta.PostPoolEnabled {
+			parts = append(parts, "0 MB/s")
+		} else {
+			parts = append(parts, "仅预筛")
+		}
+		sm := strings.ToUpper(strings.TrimSpace(meta.SpeedMode))
+		if sm == "" {
+			sm = "HTTP"
+		}
+		ss := meta.SpeedStreams
+		if ss <= 0 {
+			ss = 1
+		}
+		parts = append(parts, sm+"·"+strconv.Itoa(ss)+"流")
+		b.WriteString(`<span class="badge blue" style="font-weight:500;">` + esc(label+" "+strings.Join(parts, "·")) + `</span>`)
+	}
+	return b.String()
+}
+
+func renderNodeRegionPolicyHTML(n *NodeRecord) (string, bool) {
+	var okParts []string
+	var errParts []string
+	seen := make(map[string]bool)
+	for _, ch := range hubproto.AllProviders {
+		label := shortChannelLabel(ch)
+		errMsg := ""
+		if n.RegionPolicyErrors != nil {
+			errMsg = n.RegionPolicyErrors[ch]
+		}
+		if errMsg == "" && ch == hubproto.ProviderCloudflare {
+			errMsg = n.RegionPolicyError
+		}
+		if errMsg != "" {
+			seen[ch] = true
+			errParts = append(errParts, `<span style="color:var(--danger);">`+esc(label+" 失败："+errMsg)+`</span>`)
+			continue
+		}
+		ver := int64(0)
+		if n.RegionPolicyVersions != nil {
+			ver = n.RegionPolicyVersions[ch]
+		}
+		if ver == 0 && ch == hubproto.ProviderCloudflare {
+			ver = n.RegionPolicyVersion
+		}
+		if ver > 0 {
+			seen[ch] = true
+			okParts = append(okParts, esc(label+" v"+strconv.FormatInt(ver, 10)))
+		}
+	}
+	if !seen[hubproto.ProviderCloudflare] && n.RegionPolicyVersion > 0 {
+		okParts = append(okParts, esc("CF v"+strconv.FormatInt(n.RegionPolicyVersion, 10)))
+	}
+	var all []string
+	if len(okParts) > 0 {
+		all = append(all, `<span style="color:var(--muted);">策略：`+strings.Join(okParts, " · ")+`</span>`)
+	}
+	all = append(all, errParts...)
+	if len(all) == 0 {
+		return "", false
+	}
+	return strings.Join(all, " · "), true
+}
+
 func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []RegionViewGroup, search, openRegion string) {
+	chCounts := map[string]int{
+		"all":                       0,
+		hubproto.ProviderCloudflare: 0,
+		hubproto.ProviderCloudFront: 0,
+		hubproto.ProviderGcore:      0,
+	}
+	for _, g := range groups {
+		cnt := len(g.Blacklist) + len(g.ForceTest) + len(g.Exempt)
+		chCounts["all"] += cnt
+		chCounts[hubproto.NormalizeProvider(g.Channel)] += cnt
+	}
 	b.WriteString(`<section>
   <h2>分地区三表名单管理（黑名单 / 不免测观察 / 免测）</h2>
   <div style="display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end;">
@@ -1008,12 +1098,19 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
       <div><label style="margin-top:0;">搜索地区或 IP</label><input name="q" value="` + esc(search) + `" placeholder="例如: 广东 或 1.2.3.4" style="min-width:190px;"></div>
       <button class="sec" type="submit">搜索</button>
       <a class="btn ghost" href="/switch_tab?tab=lists&q=&open=">重置</a>
-      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=true)">全部展开</button>
-      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>d.open=false)">全部折叠</button>
+      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>{if(d.style.display!=='none')d.open=true;})">全部展开</button>
+      <button class="ghost" type="button" onclick="document.querySelectorAll('details.region-group').forEach(d=>{if(d.style.display!=='none')d.open=false;})">全部折叠</button>
       <button class="danger" type="button" onclick="openClearListsModal('all','','')">一键清除全部地区三表</button>
     </form>
   </div>
-  <p class="hint">三表互斥状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
+  <div id="lists-ch-bar" data-open-region="` + esc(openRegion) + `" data-search-active="` + condStr(strings.TrimSpace(search) != "", "1", "0") + `" style="display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 6px;">
+    <button type="button" class="ghost sm" data-lists-ch="all">全部 <span class="badge" data-lc="all">` + esc(chCounts["all"]) + `</span></button>
+    <button type="button" class="ghost sm" data-lists-ch="cloudflare">Cloudflare <span class="badge" data-lc="cloudflare">` + esc(chCounts[hubproto.ProviderCloudflare]) + `</span></button>
+    <button type="button" class="ghost sm" data-lists-ch="cloudfront">AWS CloudFront <span class="badge" data-lc="cloudfront">` + esc(chCounts[hubproto.ProviderCloudFront]) + `</span></button>
+    <button type="button" class="ghost sm" data-lists-ch="gcore">Gcore CDN <span class="badge" data-lc="gcore">` + esc(chCounts[hubproto.ProviderGcore]) + `</span></button>
+  </div>
+  <p class="hint">三表互斥状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。三个 CDN 池平级展示，未产生数据的分组可直接配置「统一节点配置」或手动添加 IP。</p>
+  <p id="lists-ch-empty" class="small" style="display:none;padding:12px 0;">当前 CDN 通道暂无匹配的地区分组。</p>`)
 
 	if len(groups) == 0 {
 		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)
@@ -1030,10 +1127,14 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
 		if searchActive || (openRegion != "" && g.Key == openRegion) {
 			openAttr = " open"
 		}
+		verLabel := "v" + esc(g.Version)
+		if g.Virtual {
+			verLabel = "暂无数据"
+		}
 		chBadge := `<span class="badge">` + esc(hubproto.ProviderDisplayName(g.Channel)) + `</span> `
-		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `"` + openAttr + `>
+		b.WriteString(`<details class="group region-group" data-region-live="` + esc(g.Key) + `" data-region-ch="` + esc(hubproto.NormalizeProvider(g.Channel)) + `" data-region-virtual="` + condStr(g.Virtual, "1", "0") + `"` + openAttr + `>
   <summary>
-    <span><span class="group-caret"></span>` + chBadge + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">v` + esc(g.Version) + `</span>)</span></span>
+    <span><span class="group-caret"></span>` + chBadge + esc(g.Region.DisplayLabel()) + ` <span class="small" style="font-weight:400;">(` + esc(g.Key) + ` · <span data-rm="ver">` + verLabel + `</span>)</span></span>
     <span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><span class="badge off" data-rm="bl">黑名单 ` + esc(len(g.Blacklist)) + `</span> <span class="badge warn" data-rm="ft">不免测 ` + esc(len(g.ForceTest)) + `</span> <span class="badge on" data-rm="ex">免测 ` + esc(len(g.Exempt)) + `</span>` + voteBadge + ` <button type="button" class="danger sm" data-clear-scope="region" data-clear-region="` + esc(g.Key) + `" data-clear-label="` + esc("["+hubproto.ProviderDisplayName(g.Channel)+"] "+g.Region.DisplayLabel()) + `" onclick="event.preventDefault();event.stopPropagation();openClearListsModal(this.dataset.clearScope, this.dataset.clearRegion, this.dataset.clearLabel)">一键清除本区三表</button></span>
   </summary>`)
 		if len(g.PendingVotes) > 0 {

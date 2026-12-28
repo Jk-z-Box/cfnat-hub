@@ -124,6 +124,10 @@ func (s *Server) handleHubListsClearAll(w http.ResponseWriter, r *http.Request) 
 		s.flashTabRedirect(w, r, "缺少地区分组标识。", "lists", "")
 		return
 	}
+	if !s.hub.store.hasRegionKey(regionKey) {
+		s.flashTabRedirect(w, r, "当前分组暂无数据，无需清空。", "lists", regionKey)
+		return
+	}
 	count, err := s.hub.store.manualClearGroup(regionKey, "", includeLocked)
 	if err != nil {
 		s.flashTabRedirect(w, r, "清空本区三表失败："+err.Error(), "lists", regionKey)

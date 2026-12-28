@@ -1183,6 +1183,10 @@ func (s *Server) handleHubListsClear(w http.ResponseWriter, r *http.Request) {
 	regionKey := strings.TrimSpace(r.FormValue("region_key"))
 	listType := strings.TrimSpace(r.FormValue("list_type"))
 	includeLocked := r.FormValue("include_locked") == "1"
+	if !s.hub.store.hasRegionKey(regionKey) {
+		s.flashRedirect(w, r, "当前分组暂无数据，无需清空。", listsRedirect(regionKey))
+		return
+	}
 	if _, err := s.hub.store.manualClearGroup(regionKey, listType, includeLocked); err != nil {
 		s.flashRedirect(w, r, "清空失败："+err.Error(), listsRedirect(regionKey))
 		return

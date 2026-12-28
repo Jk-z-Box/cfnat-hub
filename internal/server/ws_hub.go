@@ -576,6 +576,31 @@ func clientIPFromRequest(r *http.Request) string {
 	return host
 }
 
+func mergeNodeChannelMeta(n *NodeRecord, incoming map[string]hubproto.ChannelProfileMeta) {
+	if n == nil || len(incoming) == 0 {
+		return
+	}
+	if n.ChannelMeta == nil {
+		n.ChannelMeta = make(map[string]hubproto.ChannelProfileMeta, len(incoming))
+	}
+	for rawCh, m := range incoming {
+		ch := hubproto.NormalizeProvider(rawCh)
+		m.SpeedMode = strings.ToLower(strings.TrimSpace(m.SpeedMode))
+		n.ChannelMeta[ch] = m
+		if ch == hubproto.ProviderCloudflare {
+			if m.MinMBps > 0 {
+				n.MinMBps = m.MinMBps
+			}
+			if m.SpeedMode != "" {
+				n.SpeedMode = m.SpeedMode
+			}
+			if m.SpeedStreams > 0 {
+				n.SpeedStreams = m.SpeedStreams
+			}
+		}
+	}
+}
+
 func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -641,6 +666,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				if authReq.SpeedStreams > 0 {
 					n.SpeedStreams = authReq.SpeedStreams
 				}
+				mergeNodeChannelMeta(n, authReq.Channels)
 				n.Arch = authReq.Arch
 				n.InitSystem = authReq.InitSystem
 				n.OTAReady = authReq.OTAReady
@@ -703,6 +729,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			if authReq.SpeedStreams > 0 {
 				n.SpeedStreams = authReq.SpeedStreams
 			}
+			mergeNodeChannelMeta(n, authReq.Channels)
 			n.SubscribedProfiles = dedupStrings(authReq.SubscribedProfiles)
 			n.LastSeenAt = h.store.now()
 		})
@@ -841,6 +868,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				if upd.SpeedStreams > 0 {
 					n.SpeedStreams = upd.SpeedStreams
 				}
+				mergeNodeChannelMeta(n, upd.Channels)
 				n.SubscribedProfiles = dedupStrings(upd.SubscribedProfiles)
 				n.LastSeenAt = h.store.now()
 			})

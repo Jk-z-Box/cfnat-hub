@@ -937,9 +937,6 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
-	oldMinMBps := a.cfg.PostPoolSpeedTest.MinMBps
-	oldSpeedMode := a.cfg.SpeedTest.Mode
-	oldSpeedStreams := a.cfg.SpeedTest.Streams
 	a.mu.Unlock()
 
 	if a.configPath != "" {
@@ -1011,9 +1008,7 @@ func (a *App) applyRemoteConfigFile(ctx context.Context, rawJSON string) (string
 	}
 
 	if a.hubClient != nil {
-		if parsed.PostPoolSpeedTest.MinMBps != oldMinMBps || parsed.SpeedTest.Mode != oldSpeedMode || parsed.SpeedTest.Streams != oldSpeedStreams {
-			a.hubClient.NotifyProfileUpdate()
-		}
+		a.hubClient.NotifyProfileUpdate()
 		addBL, remBL := diffStringSlices(oldBL, parsed.IPBlacklist)
 		addFT, remFT := diffStringSlices(oldFT, parsed.PostPoolSpeedTest.ForceTestList)
 		addEX, remEX := diffStringSlices(oldEX, parsed.PostPoolSpeedTest.ExemptList)

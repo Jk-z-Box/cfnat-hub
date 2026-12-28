@@ -435,9 +435,6 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 	oldBL := append([]string(nil), w.app.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ExemptList...)
-	oldMinMBps := w.app.cfg.PostPoolSpeedTest.MinMBps
-	oldSpeedMode := w.app.cfg.SpeedTest.Mode
-	oldSpeedStreams := w.app.cfg.SpeedTest.Streams
 	w.app.mu.Unlock()
 	filtered := make([]config.KeyValue, 0, len(updates))
 	for _, kv := range updates {
@@ -477,9 +474,7 @@ func (w *webServer) handleCFNatConfig(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if w.app.hubClient != nil {
-			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {
-				w.app.hubClient.NotifyProfileUpdate()
-			}
+			w.app.hubClient.NotifyProfileUpdate()
 			addBL, remBL := diffStringSlices(oldBL, cfg.IPBlacklist)
 			addFT, remFT := diffStringSlices(oldFT, cfg.PostPoolSpeedTest.ForceTestList)
 			addEX, remEX := diffStringSlices(oldEX, cfg.PostPoolSpeedTest.ExemptList)
@@ -587,9 +582,6 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 	oldBL := append([]string(nil), w.app.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), w.app.cfg.PostPoolSpeedTest.ExemptList...)
-	oldMinMBps := w.app.cfg.PostPoolSpeedTest.MinMBps
-	oldSpeedMode := w.app.cfg.SpeedTest.Mode
-	oldSpeedStreams := w.app.cfg.SpeedTest.Streams
 	w.app.mu.Unlock()
 	info, err := os.Stat(w.app.configPath)
 	if err != nil {
@@ -632,9 +624,7 @@ func (w *webServer) handleCFNatConfigFile(rw http.ResponseWriter, r *http.Reques
 			}
 		}
 		if w.app.hubClient != nil {
-			if cfg.PostPoolSpeedTest.MinMBps != oldMinMBps || cfg.SpeedTest.Mode != oldSpeedMode || cfg.SpeedTest.Streams != oldSpeedStreams {
-				w.app.hubClient.NotifyProfileUpdate()
-			}
+			w.app.hubClient.NotifyProfileUpdate()
 			addBL, remBL := diffStringSlices(oldBL, cfg.IPBlacklist)
 			addFT, remFT := diffStringSlices(oldFT, cfg.PostPoolSpeedTest.ForceTestList)
 			addEX, remEX := diffStringSlices(oldEX, cfg.PostPoolSpeedTest.ExemptList)

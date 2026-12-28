@@ -513,21 +513,32 @@ type NodeUpdateStatusPayload struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// ChannelProfileMeta summarizes a single CDN channel's enabled & speedtest threshold state.
+type ChannelProfileMeta struct {
+	Enabled          bool    `json:"enabled"`
+	SpeedTestEnabled bool    `json:"speed_test_enabled,omitempty"`
+	PostPoolEnabled  bool    `json:"post_pool_enabled,omitempty"`
+	MinMBps          float64 `json:"min_mbps,omitempty"`
+	SpeedMode        string  `json:"speed_mode,omitempty"`
+	SpeedStreams     int     `json:"speed_streams,omitempty"`
+}
+
 // Node -> Server payloads.
 type AuthPayload struct {
-	Mode                 string        `json:"mode"` // "pair" | "token"
-	NodeID               string        `json:"node_id"`
-	DeviceName           string        `json:"device_name"`
-	Region               region.Region `json:"region"`
-	ConnMode             string        `json:"conn_mode"` // "port" | "cdn"
-	Version              string        `json:"version,omitempty"`
-	Arch                 string        `json:"arch,omitempty"`
-	InitSystem           string        `json:"init_system,omitempty"`
-	OTAReady             bool          `json:"ota_ready,omitempty"`
-	MinMBps              float64       `json:"min_mbps,omitempty"`
-	SpeedMode            string        `json:"speed_mode,omitempty"`
-	SpeedStreams         int           `json:"speed_streams,omitempty"`
-	AuthHMAC             string        `json:"auth_hmac"`
+	Mode                 string                        `json:"mode"` // "pair" | "token"
+	NodeID               string                        `json:"node_id"`
+	DeviceName           string                        `json:"device_name"`
+	Region               region.Region                 `json:"region"`
+	ConnMode             string                        `json:"conn_mode"` // "port" | "cdn"
+	Version              string                        `json:"version,omitempty"`
+	Arch                 string                        `json:"arch,omitempty"`
+	InitSystem           string                        `json:"init_system,omitempty"`
+	OTAReady             bool                          `json:"ota_ready,omitempty"`
+	MinMBps              float64                       `json:"min_mbps,omitempty"`
+	SpeedMode            string                        `json:"speed_mode,omitempty"`
+	SpeedStreams         int                           `json:"speed_streams,omitempty"`
+	Channels             map[string]ChannelProfileMeta `json:"channels,omitempty"`
+	AuthHMAC             string                        `json:"auth_hmac"`
 	SubscribedProfiles      []string `json:"subscribed_profiles,omitempty"`
 	LastRegionKey           string   `json:"last_region_key,omitempty"`
 	LastBlacklistResetAt    int64    `json:"last_blacklist_reset_at,omitempty"`
@@ -538,11 +549,12 @@ type AuthPayload struct {
 }
 
 type ProfileUpdatePayload struct {
-	DeviceName           string        `json:"device_name"`
-	Region               region.Region `json:"region"`
-	MinMBps              float64       `json:"min_mbps,omitempty"`
-	SpeedMode            string        `json:"speed_mode,omitempty"`
-	SpeedStreams         int           `json:"speed_streams,omitempty"`
+	DeviceName           string                        `json:"device_name"`
+	Region               region.Region                 `json:"region"`
+	MinMBps              float64                       `json:"min_mbps,omitempty"`
+	SpeedMode            string                        `json:"speed_mode,omitempty"`
+	SpeedStreams         int                           `json:"speed_streams,omitempty"`
+	Channels             map[string]ChannelProfileMeta `json:"channels,omitempty"`
 	SubscribedProfiles      []string `json:"subscribed_profiles,omitempty"`
 	LastRegionKey           string   `json:"last_region_key,omitempty"`
 	LastBlacklistResetAt    int64    `json:"last_blacklist_reset_at,omitempty"`

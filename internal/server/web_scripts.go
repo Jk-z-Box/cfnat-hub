@@ -1624,24 +1624,147 @@ function applyAdminSnapshot(s) {
     }
     const oa = row.querySelector('[data-nm="online-actions"]');
     if (oa) oa.style.display = (n.enabled && n.online) ? 'inline-flex' : 'none';
+    const cm = row.querySelector('[data-nm="channels-meta"]');
+    if (cm) cm.innerHTML = renderNodeChannelMetaJS(n);
     const rpv = row.querySelector('[data-nm="rp"]');
     if (rpv) {
-      if (n.region_policy_error) { rpv.style.display = ''; rpv.className = 'small'; rpv.style.color = 'var(--danger)'; rpv.textContent = '地区策略失败：' + n.region_policy_error; }
-      else if (n.region_policy_version > 0) { rpv.style.display = ''; rpv.className = 'small'; rpv.style.color = 'var(--muted)'; rpv.textContent = '地区策略 v' + n.region_policy_version; }
-      else { rpv.style.display = 'none'; }
+      const rp = renderNodeRegionPolicyJS(n);
+      rpv.style.display = rp.show ? '' : 'none';
+      rpv.innerHTML = rp.html;
     }
   });
 
-  // Regions live summary badges
+  // Regions live summary badges & channel filter totals
+  const chTotals = { all: 0, cloudflare: 0, cloudfront: 0, gcore: 0 };
   (s.regions || []).forEach(r => {
+    const ch = r.channel || (r.key && r.key.endsWith('::cloudfront') ? 'cloudfront' : (r.key && r.key.endsWith('::gcore') ? 'gcore' : 'cloudflare'));
+    const total = (r.bl || 0) + (r.ft || 0) + (r.ex || 0);
+    chTotals.all += total;
+    if (chTotals[ch] !== undefined) chTotals[ch] += total;
     const det = document.querySelector('[data-region-live="' + CSS.escape(r.key) + '"]');
     if (!det) return;
     const bl = det.querySelector('[data-rm="bl"]'); if (bl) bl.textContent = '黑名单 ' + r.bl;
     const ft = det.querySelector('[data-rm="ft"]'); if (ft) ft.textContent = '不免测 ' + r.ft;
     const ex = det.querySelector('[data-rm="ex"]'); if (ex) ex.textContent = '免测 ' + r.ex;
-    const ver = det.querySelector('[data-rm="ver"]'); if (ver) ver.textContent = 'v' + r.version;
+    const ver = det.querySelector('[data-rm="ver"]');
+    if (ver) ver.textContent = (r.virtual && !r.version) ? '暂无数据' : ('v' + r.version);
+  });
+  Object.keys(chTotals).forEach(ch => {
+    const badge = document.querySelector('[data-lc="' + ch + '"]');
+    if (badge) badge.textContent = chTotals[ch];
   });
 }
+
+function fmtMBpsJS(v) {
+  return String(Math.round(v * 100) / 100) + ' MB/s';
+}
+function shortChLabelJS(ch) {
+  return ch === 'cloudfront' ? 'AWS' : (ch === 'gcore' ? 'Gcore' : 'CF');
+}
+function renderNodeChannelMetaJS(n) {
+  const cm = n.channel_meta || null;
+  const order = ['cloudflare', 'cloudfront', 'gcore'];
+  const pills = [];
+  order.forEach(ch => {
+    let meta = cm && cm[ch];
+    if (!meta) {
+      if (ch === 'cloudflare') {
+        meta = {
+          enabled: true,
+          speed_test_enabled: !!(n.speed_mode || n.speed_streams > 0),
+          post_pool_enabled: n.min_mbps > 0,
+          min_mbps: n.min_mbps || 0,
+          speed_mode: n.speed_mode || '',
+          speed_streams: n.speed_streams || 0
+        };
+      } else {
+        return;
+      }
+    }
+    const label = shortChLabelJS(ch);
+    if (!meta.enabled) {
+      pills.push('<span class="badge" style="opacity:.65;font-weight:500;">' + escHTML(label) + ' 停用</span>');
+      return;
+    }
+    if (!meta.post_pool_enabled && !meta.speed_test_enabled) {
+      pills.push('<span class="badge" style="font-weight:500;">' + escHTML(label) + ' 未开测速</span>');
+      return;
+    }
+    const parts = [];
+    if (meta.post_pool_enabled && meta.min_mbps > 0) parts.push(fmtMBpsJS(meta.min_mbps));
+    else if (meta.post_pool_enabled) parts.push('0 MB/s');
+    else parts.push('仅预筛');
+    const sm = (meta.speed_mode || 'HTTP').toUpperCase();
+    const ss = meta.speed_streams > 0 ? meta.speed_streams : 1;
+    parts.push(sm + '·' + ss + '流');
+    pills.push('<span class="badge blue" style="font-weight:500;">' + escHTML(label + ' ' + parts.join('·')) + '</span>');
+  });
+  return pills.join('');
+}
+function renderNodeRegionPolicyJS(n) {
+  const order = ['cloudflare', 'cloudfront', 'gcore'];
+  const okParts = [];
+  const errParts = [];
+  order.forEach(ch => {
+    const label = shortChLabelJS(ch);
+    let errMsg = (n.region_policy_errors && n.region_policy_errors[ch]) || '';
+    if (!errMsg && ch === 'cloudflare') errMsg = n.region_policy_error || '';
+    if (errMsg) {
+      errParts.push('<span style="color:var(--danger);">' + escHTML(label + ' 失败：' + errMsg) + '</span>');
+      return;
+    }
+    let ver = (n.region_policy_versions && n.region_policy_versions[ch]) || 0;
+    if (!ver && ch === 'cloudflare') ver = n.region_policy_version || 0;
+    if (ver > 0) okParts.push(escHTML(label + ' v' + ver));
+  });
+  const all = [];
+  if (okParts.length) all.push('<span style="color:var(--muted);">策略：' + okParts.join(' · ') + '</span>');
+  errParts.forEach(e => all.push(e));
+  return { show: all.length > 0, html: all.join(' · ') };
+}
+
+(function initListsChannelFilter() {
+  const bar = document.getElementById('lists-ch-bar');
+  if (!bar) return;
+  const openReg = bar.dataset.openRegion || '';
+  const hasSearch = bar.dataset.searchActive === '1';
+  const emptyHint = document.getElementById('lists-ch-empty');
+  const chFromKey = (k) => {
+    if (k.endsWith('::cloudfront')) return 'cloudfront';
+    if (k.endsWith('::gcore')) return 'gcore';
+    return 'cloudflare';
+  };
+  let cur = 'all';
+  if (openReg) {
+    cur = chFromKey(openReg);
+  } else if (hasSearch) {
+    cur = 'all';
+  } else {
+    try { cur = localStorage.getItem('cfnat_lists_ch') || 'all'; } catch {}
+  }
+  if (!['all', 'cloudflare', 'cloudfront', 'gcore'].includes(cur)) cur = 'all';
+
+  function apply(ch, persist) {
+    cur = ch;
+    if (persist) { try { localStorage.setItem('cfnat_lists_ch', ch); } catch {} }
+    bar.querySelectorAll('[data-lists-ch]').forEach(btn => {
+      const active = btn.dataset.listsCh === ch;
+      btn.className = active ? 'sm' : 'ghost sm';
+    });
+    let visible = 0;
+    document.querySelectorAll('details.region-group').forEach(det => {
+      const show = (ch === 'all' || det.dataset.regionCh === ch);
+      det.style.display = show ? '' : 'none';
+      if (show) visible++;
+    });
+    if (emptyHint) emptyHint.style.display = visible === 0 ? '' : 'none';
+  }
+
+  bar.querySelectorAll('[data-lists-ch]').forEach(btn => {
+    btn.addEventListener('click', () => apply(btn.dataset.listsCh, true));
+  });
+  apply(cur, false);
+})();
 
 (function initAdminWS() {
   const pill = document.getElementById('ws-live-pill');

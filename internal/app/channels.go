@@ -367,6 +367,9 @@ func (a *App) applyChannelEnabled(ch string, enabled bool) error {
 	} else {
 		target.stopChannelRuntime("disabled")
 	}
+	if root.hubClient != nil {
+		root.hubClient.NotifyProfileUpdate()
+	}
 	root.broadcastState()
 	return nil
 }
