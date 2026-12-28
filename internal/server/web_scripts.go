@@ -383,6 +383,13 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
                 <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
+                <div class="field"><label>网段采样模式</label><select id="rn-sample-mode" data-v2="1" onchange="syncRNSampleUI()"><option value="per_subnet">按子网分层采样</option><option value="all">完整展开全部 IP</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>
+                <div class="field"><label>子网拆分粒度 (/16–/32)</label><input id="rn-subnet-bits" data-v2="1" type="number" min="16" max="32"></div>
+                <div class="field"><label>每子网抽样 IP 数</label><input id="rn-subnet-cnt" data-v2="1" type="number" min="1" max="16"></div>
+                <div class="field"><label>不限候选上限</label><select id="rn-unlim-cand" data-v2="1" onchange="syncRNSampleUI()"><option value="0">关闭（按最大值截断）</option><option value="1">开启（扫完整列表）</option></select></div>
+                <div class="field"><label>TCP 初筛超时 (ms, 0=跟随拨号)</label><input id="rn-tcp-timeout" data-v2="1" type="number" min="0" max="10000"></div>
+                <div class="field"><label>完整复筛（关闭早停）</label><select id="rn-full-probe" data-v2="1"><option value="0">关闭（凑够即停）</option><option value="1">开启（扫完低延迟段）</option></select></div>
+                <div class="field"><label>单 /24 最多入池数 (0=不限)</label><input id="rn-max-per-sub" data-v2="1" type="number" min="0" max="16"></div>
               </div>
             </details>
           </div>
@@ -1054,6 +1061,14 @@ async function loadRNConfig() {
     document.getElementById('rn-dial-timeout').value = c.dial_timeout_ms ?? '';
     document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
     document.getElementById('rn-scan-interval').value = c.scan_interval || '';
+    document.getElementById('rn-sample-mode').value = c.ip_sample_mode || (_rnChannel === 'cloudfront' ? 'per_subnet' : 'prefix_balanced');
+    document.getElementById('rn-subnet-bits').value = c.sample_subnet_bits ?? 24;
+    document.getElementById('rn-subnet-cnt').value = c.subnet_sample_count ?? 1;
+    document.getElementById('rn-unlim-cand').value = c.scan_unlimited_candidates ? '1' : '0';
+    document.getElementById('rn-tcp-timeout').value = c.scan_tcp_timeout_ms ?? 0;
+    document.getElementById('rn-full-probe').value = c.scan_full_probe ? '1' : '0';
+    document.getElementById('rn-max-per-sub').value = c.max_ips_per_subnet ?? 0;
+    syncRNSampleUI();
 
     document.getElementById('rn-sp-en').value = c.speed_test_enabled ? '1' : '0';
     document.getElementById('rn-sp-mode').value = c.speed_mode || 'http';
@@ -1244,6 +1259,13 @@ async function saveRNConfig() {
     patch.recovery_concurrency = Number(document.getElementById('rn-rec-conc').value);
     patch.latency_monitor_interval_secs = Number(document.getElementById('rn-lat-interval').value);
     patch.max_candidates = Number(document.getElementById('rn-max-cand').value);
+    patch.ip_sample_mode = document.getElementById('rn-sample-mode').value;
+    patch.sample_subnet_bits = Number(document.getElementById('rn-subnet-bits').value) || 24;
+    patch.subnet_sample_count = Number(document.getElementById('rn-subnet-cnt').value) || 1;
+    patch.scan_unlimited_candidates = document.getElementById('rn-unlim-cand').value === '1';
+    patch.scan_tcp_timeout_ms = Number(document.getElementById('rn-tcp-timeout').value) || 0;
+    patch.scan_full_probe = document.getElementById('rn-full-probe').value === '1';
+    patch.max_ips_per_subnet = Number(document.getElementById('rn-max-per-sub').value) || 0;
     patch.availability_check_enabled = document.getElementById('rn-avail-en').value === '1';
     patch.expected_status = Number(document.getElementById('rn-expected-status').value);
     patch.valid_ip_count = Number(document.getElementById('rn-valid-cnt').value);
@@ -1590,6 +1612,17 @@ function initOTAAutoHideTimers() {
     if (expMS > 0) scheduleNodeOTAAutoHide(ota, nodeID, expMS);
   });
 }
+function syncRNSampleUI() {
+  const mode = (document.getElementById('rn-sample-mode') || {}).value || 'prefix_balanced';
+  const unlim = (document.getElementById('rn-unlim-cand') || {}).value === '1';
+  const bitsEl = document.getElementById('rn-subnet-bits');
+  const cntEl = document.getElementById('rn-subnet-cnt');
+  const maxEl = document.getElementById('rn-max-cand');
+  if (bitsEl) bitsEl.disabled = (mode !== 'per_subnet');
+  if (cntEl) cntEl.disabled = (mode !== 'per_subnet');
+  if (maxEl) maxEl.disabled = unlim;
+}
+
 function escHTML(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }

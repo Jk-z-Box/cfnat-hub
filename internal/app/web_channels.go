@@ -771,6 +771,17 @@ function buildPoolPanelHTML(ch, label) {
             '<div><label>拨号超时 ms</label><input id="' + p + 'dial-timeout" type="number" min="200"></div>' +
             '<div><label class="inline-check"><input type="checkbox" id="' + p + 'scan-en"> 启用定期重扫</label><input id="' + p + 'scan-interval" placeholder="6h"></div>' +
           '</div>' +
+          '<h4>网段采样与扫描策略</h4>' +
+          '<div class="grid">' +
+            '<div><label>网段采样模式</label><select id="' + p + 'sample-mode" onchange="syncPoolSampleUI(\'' + ch + '\')"><option value="per_subnet">按子网分层采样（推荐 AWS/CF）</option><option value="all">完整展开全部 IP（Gcore/小列表）</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>' +
+            '<div><label>子网拆分粒度（IPv4 /16–/32）</label><input id="' + p + 'subnet-bits" type="number" min="16" max="32" value="24"></div>' +
+            '<div><label>每子网抽样 IP 数（1–16）</label><input id="' + p + 'subnet-cnt" type="number" min="1" max="16" value="1"></div>' +
+            '<div><label>TCP 初筛超时 ms（0=跟随拨号超时）</label><input id="' + p + 'tcp-timeout" type="number" min="0" max="10000" value="0"></div>' +
+            '<div><label>单 /24 最多入池数（0=不限）</label><input id="' + p + 'max-per-sub" type="number" min="0" max="16" value="0"></div>' +
+            '<div><label class="inline-check" style="margin-top:16px"><input type="checkbox" id="' + p + 'unlim-cand" onchange="syncPoolSampleUI(\'' + ch + '\')"> 不限候选上限（扫描完整列表，忽略 TCP 初筛最大值）</label>' +
+            '<label class="inline-check" style="margin-top:4px"><input type="checkbox" id="' + p + 'full-probe"> 完整复筛（关闭早停，扫完所有低延迟段）</label></div>' +
+          '</div>' +
+          '<p class="hint">AWS 官方 Global 共 16,360 个 /24：推荐选「按子网分层采样」+ /24 + 不限候选上限 + 初筛超时 1200ms + 并发 200–250，约 40 秒即可无遗漏扫遍全部网段。</p>' +
         '</details>' +
 
         '<details class="config-group"><summary>4. 测速筛选（预筛 / 入池后 / 免测 / 黑名单重测）</summary>' +
@@ -866,6 +877,18 @@ function buildPoolPanelHTML(ch, label) {
       '</div>' +
     '</details>'
   );
+}
+
+function syncPoolSampleUI(ch) {
+  const p = 'pc-' + ch + '-';
+  const mode = (document.getElementById(p + 'sample-mode') || {}).value || 'prefix_balanced';
+  const unlim = !!(document.getElementById(p + 'unlim-cand') && document.getElementById(p + 'unlim-cand').checked);
+  const bitsEl = document.getElementById(p + 'subnet-bits');
+  const cntEl = document.getElementById(p + 'subnet-cnt');
+  const maxEl = document.getElementById(p + 'max-cand');
+  if (bitsEl) bitsEl.disabled = (mode !== 'per_subnet');
+  if (cntEl) cntEl.disabled = (mode !== 'per_subnet');
+  if (maxEl) maxEl.disabled = unlim;
 }
 
 function renderPoolConfigSummaries(details) {
@@ -1002,6 +1025,14 @@ async function loadPoolConfig(ch) {
     setV('dial-timeout', c.dial_timeout_ms || 3000);
     setC('scan-en', c.scan_interval_enabled);
     setV('scan-interval', c.scan_interval || '6h');
+    setV('sample-mode', c.ip_sample_mode || (ch === 'cloudfront' ? 'per_subnet' : 'prefix_balanced'));
+    setV('subnet-bits', c.sample_subnet_bits || 24);
+    setV('subnet-cnt', c.subnet_sample_count || 1);
+    setC('unlim-cand', c.scan_unlimited_candidates);
+    setV('tcp-timeout', c.scan_tcp_timeout_ms != null ? c.scan_tcp_timeout_ms : 0);
+    setC('full-probe', c.scan_full_probe);
+    setV('max-per-sub', c.max_ips_per_subnet != null ? c.max_ips_per_subnet : 0);
+    syncPoolSampleUI(ch);
 
     setC('sp-en', c.speed_test_enabled);
     setV('sp-mode', c.speed_mode || 'http');
@@ -1103,6 +1134,13 @@ async function savePoolConfig(ch) {
     dial_timeout_ms: parseInt(getV('dial-timeout'), 10) || 3000,
     scan_interval_enabled: getC('scan-en'),
     scan_interval: getV('scan-interval').trim() || '6h',
+    ip_sample_mode: getV('sample-mode'),
+    sample_subnet_bits: parseInt(getV('subnet-bits'), 10) || 24,
+    subnet_sample_count: parseInt(getV('subnet-cnt'), 10) || 1,
+    scan_unlimited_candidates: getC('unlim-cand'),
+    scan_tcp_timeout_ms: Number.isNaN(parseInt(getV('tcp-timeout'), 10)) ? 0 : parseInt(getV('tcp-timeout'), 10),
+    scan_full_probe: getC('full-probe'),
+    max_ips_per_subnet: Number.isNaN(parseInt(getV('max-per-sub'), 10)) ? 0 : parseInt(getV('max-per-sub'), 10),
     speed_test_enabled: getC('sp-en'),
     speed_mode: getV('sp-mode'),
     speed_streams: parseInt(getV('sp-streams'), 10) || 1,

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/rand"
 	"net"
@@ -18,9 +20,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/gorilla/websocket"
 )
+
+const maxAllModeExpandedIPs = 200000
 
 var (
 	reCloudFrontPop = regexp.MustCompile(`^[A-Z]{3}`)
@@ -175,6 +180,234 @@ func countPrefixHostsCapped(prefixes []netip.Prefix, capVal int) int {
 		total += add
 	}
 	return total
+}
+
+// generateCandidatesWithOptions applies user-configurable sampling mode, subnet granularity,
+// per-subnet sample count, unlimited toggle, and OOM safety caps.
+func generateCandidatesWithOptions(prefixes []netip.Prefix, cfg config.Config, logger *slog.Logger) ([]netip.Addr, error) {
+	if len(prefixes) == 0 {
+		return nil, errors.New("无候选网段")
+	}
+	mode := config.NormalizeSampleMode(cfg.IPSampleMode, cfg.Provider)
+	subnetBits := cfg.SampleSubnetBits
+	if subnetBits < 16 || subnetBits > 32 {
+		subnetBits = 24
+	}
+	perSubnet := cfg.SubnetSampleCount
+	if perSubnet < 1 {
+		perSubnet = 1
+	}
+	unlimited := cfg.ScanUnlimitedCandidates
+	limit := cfg.MaxCandidates
+	if limit < 1 {
+		limit = 2000
+	}
+
+	switch mode {
+	case "all":
+		capLimit := limit
+		if unlimited {
+			capLimit = maxAllModeExpandedIPs
+		}
+		if countPrefixHostsCapped(prefixes, capLimit+1) <= capLimit {
+			return enumerateAllHosts(prefixes, cfg.RandomIPs, capLimit), nil
+		}
+		if unlimited && logger != nil {
+			logger.Warn("完整 IP 展开超过安全上限，已按 /24 子网均匀采样截断；超大网段建议使用 per_subnet 模式", "cap", maxAllModeExpandedIPs)
+		}
+		return generateSubnetCandidates(prefixes, 24, 1, capLimit, false, cfg.RandomIPs)
+
+	case "per_subnet":
+		return generateSubnetCandidates(prefixes, subnetBits, perSubnet, limit, unlimited, cfg.RandomIPs)
+
+	default: // "prefix_balanced"
+		hostCap := limit
+		if unlimited {
+			hostCap = maxAllModeExpandedIPs
+		}
+		if countPrefixHostsCapped(prefixes, hostCap+1) <= hostCap {
+			return enumerateAllHosts(prefixes, cfg.RandomIPs, hostCap), nil
+		}
+		if unlimited {
+			if logger != nil {
+				logger.Warn("prefix_balanced 不限上限展开超过安全上限，已回退为按 /24 均匀采样", "cap", maxAllModeExpandedIPs)
+			}
+			return generateSubnetCandidates(prefixes, 24, 1, maxAllModeExpandedIPs, false, cfg.RandomIPs)
+		}
+		return generateCandidates(prefixes, cfg.RandomIPs, limit)
+	}
+}
+
+func enumerateAllHosts(prefixes []netip.Prefix, random bool, limit int) []netip.Addr {
+	result := make([]netip.Addr, 0, min(limit, 1024))
+	seen := make(map[netip.Addr]struct{})
+	for _, p := range prefixes {
+		p = p.Masked()
+		for ip := p.Addr(); p.Contains(ip); ip = ip.Next() {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				result = append(result, ip)
+				if limit > 0 && len(result) >= limit {
+					goto done
+				}
+			}
+			if !ip.IsValid() {
+				break
+			}
+		}
+	}
+done:
+	if random && len(result) > 1 {
+		rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+		rng.Shuffle(len(result), func(i, j int) {
+			result[i], result[j] = result[j], result[i]
+		})
+	}
+	return result
+}
+
+// generateSubnetCandidates splits IPv4 prefixes larger than /subnetBits into unique /subnetBits blocks
+// (leaving smaller IPv4 prefixes and all IPv6 prefixes intact to avoid overflow), optionally shuffles them,
+// and samples up to perSubnet unique IPs per block.
+func generateSubnetCandidates(prefixes []netip.Prefix, subnetBits, perSubnet, limit int, unlimited, random bool) ([]netip.Addr, error) {
+	if len(prefixes) == 0 {
+		return nil, errors.New("无候选网段")
+	}
+	if subnetBits < 16 || subnetBits > 32 {
+		subnetBits = 24
+	}
+	if perSubnet < 1 {
+		perSubnet = 1
+	}
+	capLimit := limit
+	if unlimited {
+		capLimit = maxAllModeExpandedIPs
+	} else if capLimit < 1 {
+		capLimit = 2000
+	}
+
+	seenSub := make(map[netip.Prefix]struct{}, len(prefixes))
+	subnets := make([]netip.Prefix, 0, len(prefixes))
+	for _, raw := range prefixes {
+		p := raw.Masked()
+		if p.Addr().Is4() && p.Bits() < subnetBits {
+			shift := subnetBits - p.Bits()
+			count := uint64(1) << shift
+			base4 := p.Addr().As4()
+			baseU32 := binary.BigEndian.Uint32(base4[:])
+			step := uint32(1) << (32 - subnetBits)
+			for k := uint64(0); k < count; k++ {
+				var b [4]byte
+				binary.BigEndian.PutUint32(b[:], baseU32+uint32(k)*step)
+				sub := netip.PrefixFrom(netip.AddrFrom4(b), subnetBits)
+				if _, ok := seenSub[sub]; !ok {
+					seenSub[sub] = struct{}{}
+					subnets = append(subnets, sub)
+					if len(subnets) >= maxAllModeExpandedIPs {
+						break
+					}
+				}
+			}
+		} else {
+			if _, ok := seenSub[p]; !ok {
+				seenSub[p] = struct{}{}
+				subnets = append(subnets, p)
+			}
+		}
+		if len(subnets) >= maxAllModeExpandedIPs {
+			break
+		}
+	}
+
+	if len(subnets) == 0 {
+		return nil, errors.New("无候选子网")
+	}
+
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	if random && len(subnets) > 1 {
+		rng.Shuffle(len(subnets), func(i, j int) {
+			subnets[i], subnets[j] = subnets[j], subnets[i]
+		})
+	}
+
+	result := make([]netip.Addr, 0, min(len(subnets)*perSubnet, capLimit))
+	seenIP := make(map[netip.Addr]struct{}, min(len(subnets)*perSubnet, capLimit))
+
+	// Round-robin across shuffled subnets guarantees maximum unique subnet coverage when capLimit < len(subnets)*perSubnet.
+	for round := 0; round < perSubnet && len(result) < capLimit; round++ {
+		added := 0
+		for _, sub := range subnets {
+			if len(result) >= capLimit {
+				break
+			}
+			// Tiny prefix (e.g. /32 or /31) cannot yield more unique hosts than its size.
+			if hostBits := sub.Addr().BitLen() - sub.Bits(); hostBits < 8 && (1<<hostBits) <= round {
+				continue
+			}
+			var ip netip.Addr
+			var err error
+			for attempt := 0; attempt < 6; attempt++ {
+				if random {
+					ip, err = randomAddr(sub)
+				} else {
+					ip, err = nthAddrInPrefix(sub, round+attempt)
+				}
+				if err != nil {
+					break
+				}
+				if _, dup := seenIP[ip]; !dup {
+					seenIP[ip] = struct{}{}
+					result = append(result, ip)
+					added++
+					break
+				}
+			}
+		}
+		if added == 0 {
+			break
+		}
+	}
+
+	if len(result) == 0 {
+		return nil, errors.New("子网采样未生成候选 IP")
+	}
+	if random && len(result) > 1 {
+		rng.Shuffle(len(result), func(i, j int) {
+			result[i], result[j] = result[j], result[i]
+		})
+	}
+	return result, nil
+}
+
+func nthAddrInPrefix(p netip.Prefix, idx int) (netip.Addr, error) {
+	p = p.Masked()
+	if p.Addr().Is4() {
+		base4 := p.Addr().As4()
+		baseU32 := binary.BigEndian.Uint32(base4[:])
+		hostBits := 32 - p.Bits()
+		if hostBits == 0 {
+			return p.Addr(), nil
+		}
+		total := uint64(1) << hostBits
+		offset := uint64(idx)
+		if hostBits >= 2 {
+			offset = 1 + (offset % (total - 2))
+		} else {
+			offset = offset % total
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], baseU32+uint32(offset))
+		return netip.AddrFrom4(b), nil
+	}
+	ip := p.Addr()
+	for i := 0; i < idx; i++ {
+		next := ip.Next()
+		if !next.IsValid() || !p.Contains(next) {
+			break
+		}
+		ip = next
+	}
+	return ip, nil
 }
 
 // generateCandidatesSmart handles:

@@ -183,7 +183,7 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := generateCandidatesSmart(prefixes, s.cfg.RandomIPs, s.cfg.MaxCandidates, s.cfg.Provider)
+	candidates, err := generateCandidatesWithOptions(prefixes, s.cfg, s.logger)
 	if err != nil {
 		return nil, err
 	}
@@ -193,21 +193,46 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 	if len(candidates) == 0 {
 		return nil, errors.New("候选 IP 均被 ip_blacklist 排除")
 	}
-	s.logger.Info("开始扫描", "prefixes", len(prefixes), "candidates", len(candidates), "blacklisted", blacklisted, "tcp_concurrency", s.cfg.Concurrency)
+	sampleMode := config.NormalizeSampleMode(s.cfg.IPSampleMode, s.cfg.Provider)
+	s.logger.Info("开始扫描",
+		"prefixes", len(prefixes),
+		"candidates", len(candidates),
+		"blacklisted", blacklisted,
+		"tcp_concurrency", s.cfg.Concurrency,
+		"sample_mode", sampleMode,
+		"unlimited", s.cfg.ScanUnlimitedCandidates,
+		"full_probe", s.cfg.ScanFullProbe,
+		"max_per_subnet", s.cfg.MaxIPsPerSubnet,
+	)
 	ranked, tcpFailures := s.rankTCP(ctx, candidates)
 	if len(ranked) == 0 {
+		if tcpFailures["tcp_latency"] > 0 {
+			return nil, fmt.Errorf("TCP 连通但均超过最大延迟门槛 %s（失败统计: %s）", s.cfg.MaxLatency.Value(), formatCounts(tcpFailures))
+		}
 		return nil, fmt.Errorf("没有可建立 TCP 连接的候选 IP（失败统计: %s）", formatCounts(tcpFailures))
 	}
 	batchSize := s.scanBatchSize(len(ranked))
 	probeConcurrency := min(s.cfg.ScanProbeConcurrency, len(ranked))
 	s.logger.Info("TCP 初筛完成", "reachable", len(ranked), "batch_size", batchSize, "scan_probe_concurrency", probeConcurrency, "failures", tcpFailures)
 
-	valid := make([]Result, 0, s.cfg.ValidIPCount)
+	allValid := make([]Result, 0, s.cfg.ValidIPCount)
 	seenValid := make(map[netip.Addr]struct{}, s.cfg.ValidIPCount)
+	valid := make([]Result, 0, s.cfg.ValidIPCount)
 	probeFailures := map[string]int{}
 	speedFailuresTotal := map[string]int{}
+	totalSpeedTested := 0
 	batch := 0
-	for start := 0; start < len(ranked) && len(valid) < s.cfg.ValidIPCount; start += batchSize {
+	for start := 0; start < len(ranked); start += batchSize {
+		if !s.cfg.ScanFullProbe {
+			strict := selectDiversifiedValid(allValid, s.cfg.MaxIPsPerSubnet, s.cfg.ValidIPCount, 0)
+			if len(strict) >= s.cfg.ValidIPCount {
+				break
+			}
+		}
+		if s.cfg.SpeedTest.Enabled && s.cfg.SpeedTest.MaxCandidates > 0 && totalSpeedTested >= s.cfg.SpeedTest.MaxCandidates {
+			s.logger.Warn("已达到预筛下载测速总上限，停止继续测速以避免过量耗流", "tested", totalSpeedTested, "limit", s.cfg.SpeedTest.MaxCandidates)
+			break
+		}
 		end := min(start+batchSize, len(ranked))
 		batch++
 		batchCandidates := make([]netip.Addr, 0, end-start)
@@ -217,11 +242,17 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 		s.logger.Info("开始分批复筛", "batch", batch, "offset", start, "candidates", len(batchCandidates))
 		speeds := map[netip.Addr]float64{}
 		if s.cfg.SpeedTest.Enabled {
+			remain := len(batchCandidates)
+			if s.cfg.SpeedTest.MaxCandidates > 0 {
+				remain = min(remain, s.cfg.SpeedTest.MaxCandidates-totalSpeedTested)
+			}
+			testedNow := min(len(batchCandidates), remain)
+			totalSpeedTested += testedNow
 			var speedFailures map[string]int
-			batchCandidates, speeds, speedFailures = s.filterByDownloadSpeed(ctx, batchCandidates)
+			batchCandidates, speeds, speedFailures = s.filterByDownloadSpeed(ctx, batchCandidates[:testedNow])
 			mergeCounts(speedFailuresTotal, speedFailures)
 			if len(batchCandidates) == 0 {
-				s.logger.Warn("本批下载测速筛选无通过 IP", "batch", batch, "tested", min(end-start, s.cfg.SpeedTest.MaxCandidates), "min_mbps", s.cfg.SpeedTest.MinMBps, "failures", speedFailures)
+				s.logger.Warn("本批下载测速筛选无通过 IP", "batch", batch, "tested", testedNow, "min_mbps", s.cfg.SpeedTest.MinMBps, "failures", speedFailures)
 				continue
 			}
 			s.logger.Info("本批下载测速筛选完成", "batch", batch, "passed", len(batchCandidates), "min_mbps", s.cfg.SpeedTest.MinMBps, "failures", speedFailures)
@@ -234,13 +265,10 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 				continue
 			}
 			seenValid[result.IP] = struct{}{}
-			valid = append(valid, result)
+			allValid = append(allValid, result)
 			newValid++
 		}
-		sort.Slice(valid, func(i, j int) bool { return valid[i].LatencyMS < valid[j].LatencyMS })
-		if len(valid) > s.cfg.ValidIPCount {
-			valid = valid[:s.cfg.ValidIPCount]
-		}
+		valid = selectDiversifiedValid(allValid, s.cfg.MaxIPsPerSubnet, s.cfg.ValidIPCount, s.cfg.MinHealthyCount)
 		if newValid > 0 {
 			s.logger.Info("本批复筛通过", "batch", batch, "new_valid", newValid, "total_valid", len(valid), "best_ip", valid[0].IP.String(), "best_latency_ms", valid[0].LatencyMS, "failures", batchFailures)
 			if onProgress != nil {
@@ -253,6 +281,7 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	valid = selectDiversifiedValid(allValid, s.cfg.MaxIPsPerSubnet, s.cfg.ValidIPCount, s.cfg.MinHealthyCount)
 	if len(valid) == 0 {
 		s.logger.Warn("扫描失败统计", "speed_failures", speedFailuresTotal, "probe_failures", probeFailures)
 		if len(speedFailuresTotal) > 0 && len(probeFailures) == 0 {
@@ -262,6 +291,54 @@ func (s *Scanner) ScanProgress(ctx context.Context, onProgress ProgressFunc) ([]
 	}
 	s.logger.Info("扫描完成", "valid", len(valid), "best_ip", valid[0].IP.String(), "best_latency_ms", valid[0].LatencyMS, "best_speed_mbps", valid[0].SpeedMBps, "speed_failures", speedFailuresTotal, "probe_failures", probeFailures)
 	return valid, nil
+}
+
+func subnetBucketPrefix(ip netip.Addr) netip.Prefix {
+	if ip.Is4() {
+		return netip.PrefixFrom(ip, 24).Masked()
+	}
+	return netip.PrefixFrom(ip, 48).Masked()
+}
+
+// selectDiversifiedValid sorts results by latency ascending, optionally caps entries per /24 (or /48 for IPv6),
+// and pads from overflow results only if fewer than minHealthy distinct-subnet entries are available.
+func selectDiversifiedValid(allValid []Result, maxPerSubnet, limit, minHealthy int) []Result {
+	if len(allValid) == 0 || limit <= 0 {
+		return nil
+	}
+	sorted := append([]Result(nil), allValid...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].LatencyMS < sorted[j].LatencyMS })
+	if maxPerSubnet <= 0 {
+		if len(sorted) > limit {
+			sorted = sorted[:limit]
+		}
+		return sorted
+	}
+	picked := make([]Result, 0, min(limit, len(sorted)))
+	overflow := make([]Result, 0)
+	bucketCnt := make(map[netip.Prefix]int)
+	for _, r := range sorted {
+		b := subnetBucketPrefix(r.IP)
+		if bucketCnt[b] < maxPerSubnet {
+			bucketCnt[b]++
+			if len(picked) < limit {
+				picked = append(picked, r)
+			}
+		} else {
+			overflow = append(overflow, r)
+		}
+	}
+	if minHealthy > 0 && len(picked) < minHealthy && len(overflow) > 0 {
+		target := min(limit, minHealthy)
+		for _, r := range overflow {
+			if len(picked) >= target {
+				break
+			}
+			picked = append(picked, r)
+		}
+		sort.Slice(picked, func(i, j int) bool { return picked[i].LatencyMS < picked[j].LatencyMS })
+	}
+	return picked
 }
 
 func (s *Scanner) scanBatchSize(reachable int) int {
@@ -851,12 +928,18 @@ func (s *Scanner) rankTCP(ctx context.Context, candidates []netip.Addr) ([]ranke
 	results := make(chan rankedIP, len(candidates))
 	failures := make(chan string, len(candidates))
 	workers := min(s.cfg.Concurrency, len(candidates))
+	tcpTimeout := s.cfg.DialTimeout.Value()
+	if s.cfg.ScanTCPTimeoutMS >= 200 {
+		tcpTimeout = time.Duration(s.cfg.ScanTCPTimeoutMS) * time.Millisecond
+	}
+	pruneByLatency := strings.ToLower(strings.TrimSpace(s.cfg.ScanProbeMode)) != "icmp" && s.cfg.MaxLatency.Value() > 0
+	maxLat := s.cfg.MaxLatency.Value()
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dialer := net.Dialer{Timeout: s.cfg.DialTimeout.Value()}
+			dialer := net.Dialer{Timeout: tcpTimeout}
 			for ip := range jobs {
 				started := time.Now()
 				conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), fmt.Sprint(s.cfg.TargetPort)))
@@ -868,8 +951,13 @@ func (s *Scanner) rankTCP(ctx context.Context, candidates []netip.Addr) ([]ranke
 					failures <- kind
 					continue
 				}
+				lat := time.Since(started)
 				_ = conn.Close()
-				results <- rankedIP{IP: ip, Latency: time.Since(started)}
+				if pruneByLatency && lat > maxLat {
+					failures <- "tcp_latency"
+					continue
+				}
+				results <- rankedIP{IP: ip, Latency: lat}
 			}
 		}()
 	}

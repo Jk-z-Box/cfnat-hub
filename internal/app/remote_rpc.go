@@ -48,6 +48,13 @@ type RemoteConfigView struct {
 	RecoveryConcurrencyEnabled bool   `json:"recovery_concurrency_enabled"`
 	RecoveryConcurrency        int    `json:"recovery_concurrency"`
 	LatencyMonitorIntervalSecs int    `json:"latency_monitor_interval_secs"`
+	IPSampleMode               string `json:"ip_sample_mode"`
+	SampleSubnetBits           int    `json:"sample_subnet_bits"`
+	SubnetSampleCount          int    `json:"subnet_sample_count"`
+	ScanUnlimitedCandidates    bool   `json:"scan_unlimited_candidates"`
+	ScanTCPTimeoutMS           int    `json:"scan_tcp_timeout_ms"`
+	ScanFullProbe              bool   `json:"scan_full_probe"`
+	MaxIPsPerSubnet            int    `json:"max_ips_per_subnet"`
 	MaxCandidates              int    `json:"max_candidates"`
 	DialTimeoutMS              int    `json:"dial_timeout_ms"`
 	ValidIPCount               int    `json:"valid_ip_count"`
@@ -148,6 +155,13 @@ type RemoteConfigPatch struct {
 	RecoveryConcurrencyEnabled *bool   `json:"recovery_concurrency_enabled,omitempty"`
 	RecoveryConcurrency        *int    `json:"recovery_concurrency,omitempty"`
 	LatencyMonitorIntervalSecs *int    `json:"latency_monitor_interval_secs,omitempty"`
+	IPSampleMode               *string `json:"ip_sample_mode,omitempty"`
+	SampleSubnetBits           *int    `json:"sample_subnet_bits,omitempty"`
+	SubnetSampleCount          *int    `json:"subnet_sample_count,omitempty"`
+	ScanUnlimitedCandidates    *bool   `json:"scan_unlimited_candidates,omitempty"`
+	ScanTCPTimeoutMS           *int    `json:"scan_tcp_timeout_ms,omitempty"`
+	ScanFullProbe              *bool   `json:"scan_full_probe,omitempty"`
+	MaxIPsPerSubnet            *int    `json:"max_ips_per_subnet,omitempty"`
 	MaxCandidates              *int    `json:"max_candidates,omitempty"`
 	DialTimeoutMS              *int    `json:"dial_timeout_ms,omitempty"`
 	ValidIPCount               *int    `json:"valid_ip_count,omitempty"`
@@ -253,6 +267,23 @@ func buildRemoteConfigViewOpts(cfg config.Config, includeSyncedLists bool) Remot
 		RecoveryConcurrencyEnabled: cfg.RecoveryConcurrencyEnabled,
 		RecoveryConcurrency:        cfg.RecoveryConcurrency,
 		LatencyMonitorIntervalSecs: int(cfg.LatencyMonitorInterval.Value() / time.Second),
+		IPSampleMode:               config.NormalizeSampleMode(cfg.IPSampleMode, cfg.Provider),
+		SampleSubnetBits: func() int {
+			if cfg.SampleSubnetBits >= 16 && cfg.SampleSubnetBits <= 32 {
+				return cfg.SampleSubnetBits
+			}
+			return 24
+		}(),
+		SubnetSampleCount: func() int {
+			if cfg.SubnetSampleCount >= 1 && cfg.SubnetSampleCount <= 16 {
+				return cfg.SubnetSampleCount
+			}
+			return 1
+		}(),
+		ScanUnlimitedCandidates:    cfg.ScanUnlimitedCandidates,
+		ScanTCPTimeoutMS:           cfg.ScanTCPTimeoutMS,
+		ScanFullProbe:              cfg.ScanFullProbe,
+		MaxIPsPerSubnet:            cfg.MaxIPsPerSubnet,
 		MaxCandidates:              cfg.MaxCandidates,
 		DialTimeoutMS:              int(cfg.DialTimeout.Value() / time.Millisecond),
 		ValidIPCount:               cfg.ValidIPCount,
@@ -561,6 +592,27 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	}
 	if patch.LatencyMonitorIntervalSecs != nil {
 		next.LatencyMonitorInterval = config.Duration(time.Duration(*patch.LatencyMonitorIntervalSecs) * time.Second)
+	}
+	if patch.IPSampleMode != nil {
+		next.IPSampleMode = strings.ToLower(strings.TrimSpace(*patch.IPSampleMode))
+	}
+	if patch.SampleSubnetBits != nil {
+		next.SampleSubnetBits = *patch.SampleSubnetBits
+	}
+	if patch.SubnetSampleCount != nil {
+		next.SubnetSampleCount = *patch.SubnetSampleCount
+	}
+	if patch.ScanUnlimitedCandidates != nil {
+		next.ScanUnlimitedCandidates = *patch.ScanUnlimitedCandidates
+	}
+	if patch.ScanTCPTimeoutMS != nil {
+		next.ScanTCPTimeoutMS = *patch.ScanTCPTimeoutMS
+	}
+	if patch.ScanFullProbe != nil {
+		next.ScanFullProbe = *patch.ScanFullProbe
+	}
+	if patch.MaxIPsPerSubnet != nil {
+		next.MaxIPsPerSubnet = *patch.MaxIPsPerSubnet
 	}
 	if patch.MaxCandidates != nil {
 		next.MaxCandidates = *patch.MaxCandidates

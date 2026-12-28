@@ -81,3 +81,61 @@ func TestMultiChannelDefaultsPortAndDNSValidation(t *testing.T) {
 		t.Fatalf("cloudflare DNS record should stay untouched, got %q", loaded.DNS.RecordName)
 	}
 }
+
+func TestScanStrategyOptionsRoundTripAndValidation(t *testing.T) {
+	cfg := Defaults()
+	cfg.EnsureChannels()
+	awsView := cfg.ChannelView(hubproto.ProviderCloudFront)
+	if awsView.IPSampleMode != "per_subnet" || awsView.SampleSubnetBits != 24 || awsView.SubnetSampleCount != 1 {
+		t.Fatalf("unexpected default CloudFront scan strategy: mode=%q bits=%d cnt=%d", awsView.IPSampleMode, awsView.SampleSubnetBits, awsView.SubnetSampleCount)
+	}
+	awsView.IPSampleMode = "per_subnet"
+	awsView.SampleSubnetBits = 22
+	awsView.SubnetSampleCount = 2
+	awsView.ScanUnlimitedCandidates = true
+	awsView.ScanTCPTimeoutMS = 1200
+	awsView.ScanFullProbe = true
+	awsView.MaxIPsPerSubnet = 1
+	cfg.SetChannelFromView(hubproto.ProviderCloudFront, awsView)
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := loaded.ChannelView(hubproto.ProviderCloudFront)
+	if got.IPSampleMode != "per_subnet" || got.SampleSubnetBits != 22 || got.SubnetSampleCount != 2 ||
+		!got.ScanUnlimitedCandidates || got.ScanTCPTimeoutMS != 1200 || !got.ScanFullProbe || got.MaxIPsPerSubnet != 1 {
+		t.Fatalf("scan strategy options did not round-trip cleanly: %+v", got)
+	}
+
+	// Validation errors.
+	bad := Defaults()
+	bad.IPSampleMode = "invalid_mode"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for invalid ip_sample_mode")
+	}
+	bad = Defaults()
+	bad.SampleSubnetBits = 12
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for sample_subnet_bits < 16")
+	}
+	bad = Defaults()
+	bad.SubnetSampleCount = 20
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for subnet_sample_count > 16")
+	}
+	bad = Defaults()
+	bad.ScanTCPTimeoutMS = 100
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for scan_tcp_timeout_ms < 200")
+	}
+	bad = Defaults()
+	bad.MaxIPsPerSubnet = 17
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for max_ips_per_subnet > 16")
+	}
+}

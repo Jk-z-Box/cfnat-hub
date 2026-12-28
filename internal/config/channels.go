@@ -25,6 +25,13 @@ type ChannelConfig struct {
 	SelectedProfiles           []string                 `json:"selected_profiles,omitempty"`
 	IPBlacklist                []string                 `json:"ip_blacklist"`
 	RandomIPs                  bool                     `json:"random_ips"`
+	IPSampleMode               string                   `json:"ip_sample_mode,omitempty"`
+	SampleSubnetBits           int                      `json:"sample_subnet_bits,omitempty"`
+	SubnetSampleCount          int                      `json:"subnet_sample_count,omitempty"`
+	ScanUnlimitedCandidates    bool                     `json:"scan_unlimited_candidates,omitempty"`
+	ScanTCPTimeoutMS           int                      `json:"scan_tcp_timeout_ms,omitempty"`
+	ScanFullProbe              bool                     `json:"scan_full_probe,omitempty"`
+	MaxIPsPerSubnet            int                      `json:"max_ips_per_subnet,omitempty"`
 	MaxCandidates              int                      `json:"max_candidates"`
 	ValidIPCount               int                      `json:"valid_ip_count"`
 	PoolSize                   int                      `json:"pool_size"`
@@ -80,6 +87,22 @@ var (
 	coloGcoreRe = regexp.MustCompile(`^[A-Z]{2,4}[0-9]{0,2}$`)
 )
 
+// NormalizeSampleMode resolves the effective IP sampling mode for a CDN provider.
+func NormalizeSampleMode(mode, provider string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "per_subnet":
+		return "per_subnet"
+	case "all":
+		return "all"
+	case "prefix_balanced":
+		return "prefix_balanced"
+	}
+	if hubproto.NormalizeProvider(provider) == hubproto.ProviderCloudFront {
+		return "per_subnet"
+	}
+	return "prefix_balanced"
+}
+
 // IsValidColoForProvider checks whether a normalized uppercase PoP code is valid for provider.
 func IsValidColoForProvider(provider, colo string) bool {
 	colo = strings.ToUpper(strings.TrimSpace(colo))
@@ -99,6 +122,9 @@ func DefaultCloudFrontChannel() *ChannelConfig {
 		SelectedProfiles:           []string{},
 		IPBlacklist:                []string{},
 		RandomIPs:                  true,
+		IPSampleMode:               "per_subnet",
+		SampleSubnetBits:           24,
+		SubnetSampleCount:          1,
 		MaxCandidates:              2000,
 		ValidIPCount:               20,
 		PoolSize:                   10,
@@ -170,6 +196,8 @@ func DefaultGcoreChannel() *ChannelConfig {
 		SelectedProfiles:           []string{},
 		IPBlacklist:                []string{},
 		RandomIPs:                  true,
+		SampleSubnetBits:           24,
+		SubnetSampleCount:          1,
 		MaxCandidates:              1500,
 		ValidIPCount:               20,
 		PoolSize:                   10,
@@ -361,6 +389,15 @@ func (c *Config) EnsureChannels() {
 		if cc.MaxCandidates == 0 {
 			cc.MaxCandidates = def.MaxCandidates
 		}
+		if cc.IPSampleMode == "" && p == hubproto.ProviderCloudFront {
+			cc.IPSampleMode = def.IPSampleMode
+		}
+		if cc.SampleSubnetBits == 0 {
+			cc.SampleSubnetBits = def.SampleSubnetBits
+		}
+		if cc.SubnetSampleCount == 0 {
+			cc.SubnetSampleCount = def.SubnetSampleCount
+		}
 		if cc.ValidIPCount == 0 {
 			cc.ValidIPCount = def.ValidIPCount
 		}
@@ -550,6 +587,13 @@ func (c Config) ChannelView(ch string) Config {
 	view.NodeHub.SelectedProfiles = cloneStringSlice(cc.SelectedProfiles)
 	view.IPBlacklist = cloneStringSlice(cc.IPBlacklist)
 	view.RandomIPs = cc.RandomIPs
+	view.IPSampleMode = cc.IPSampleMode
+	view.SampleSubnetBits = cc.SampleSubnetBits
+	view.SubnetSampleCount = cc.SubnetSampleCount
+	view.ScanUnlimitedCandidates = cc.ScanUnlimitedCandidates
+	view.ScanTCPTimeoutMS = cc.ScanTCPTimeoutMS
+	view.ScanFullProbe = cc.ScanFullProbe
+	view.MaxIPsPerSubnet = cc.MaxIPsPerSubnet
 	view.MaxCandidates = cc.MaxCandidates
 	view.ValidIPCount = cc.ValidIPCount
 	view.PoolSize = cc.PoolSize
@@ -603,6 +647,13 @@ func (c *Config) SetChannelFromView(ch string, view Config) {
 		c.NodeHub.SelectedProfiles = cloneStringSlice(view.NodeHub.SelectedProfiles)
 		c.IPBlacklist = cloneStringSlice(view.IPBlacklist)
 		c.RandomIPs = view.RandomIPs
+		c.IPSampleMode = view.IPSampleMode
+		c.SampleSubnetBits = view.SampleSubnetBits
+		c.SubnetSampleCount = view.SubnetSampleCount
+		c.ScanUnlimitedCandidates = view.ScanUnlimitedCandidates
+		c.ScanTCPTimeoutMS = view.ScanTCPTimeoutMS
+		c.ScanFullProbe = view.ScanFullProbe
+		c.MaxIPsPerSubnet = view.MaxIPsPerSubnet
 		c.MaxCandidates = view.MaxCandidates
 		c.ValidIPCount = view.ValidIPCount
 		c.PoolSize = view.PoolSize
@@ -655,6 +706,13 @@ func (c *Config) SetChannelFromView(ch string, view Config) {
 		SelectedProfiles:           cloneStringSlice(view.NodeHub.SelectedProfiles),
 		IPBlacklist:                cloneStringSlice(view.IPBlacklist),
 		RandomIPs:                  view.RandomIPs,
+		IPSampleMode:               view.IPSampleMode,
+		SampleSubnetBits:           view.SampleSubnetBits,
+		SubnetSampleCount:          view.SubnetSampleCount,
+		ScanUnlimitedCandidates:    view.ScanUnlimitedCandidates,
+		ScanTCPTimeoutMS:           view.ScanTCPTimeoutMS,
+		ScanFullProbe:              view.ScanFullProbe,
+		MaxIPsPerSubnet:            view.MaxIPsPerSubnet,
 		MaxCandidates:              view.MaxCandidates,
 		ValidIPCount:               view.ValidIPCount,
 		PoolSize:                   view.PoolSize,
@@ -764,6 +822,21 @@ func validateChannelConfig(ch string, view *Config) error {
 	}
 	if view.MaxCandidates < 1 || view.Concurrency < 1 || view.ScanProbeConcurrency < 1 || view.HealthConcurrency < 1 || view.RecoveryConcurrency < 1 || view.ValidIPCount < 1 || view.PoolSize < 1 || view.MinHealthyCount < 1 {
 		return fmt.Errorf("%s候选数、并发数、复筛并发、健康检查并发、冷却恢复并发、有效 IP 数、池大小和最小健康 IP 数必须大于 0", prefix)
+	}
+	if m := strings.ToLower(strings.TrimSpace(view.IPSampleMode)); m != "" && m != "per_subnet" && m != "all" && m != "prefix_balanced" {
+		return fmt.Errorf("%sip_sample_mode 只能是 per_subnet、all 或 prefix_balanced", prefix)
+	}
+	if view.SampleSubnetBits != 0 && (view.SampleSubnetBits < 16 || view.SampleSubnetBits > 32) {
+		return fmt.Errorf("%ssample_subnet_bits 必须在 16 到 32 之间", prefix)
+	}
+	if view.SubnetSampleCount != 0 && (view.SubnetSampleCount < 1 || view.SubnetSampleCount > 16) {
+		return fmt.Errorf("%ssubnet_sample_count 必须在 1 到 16 之间", prefix)
+	}
+	if view.ScanTCPTimeoutMS != 0 && (view.ScanTCPTimeoutMS < 200 || view.ScanTCPTimeoutMS > 10000) {
+		return fmt.Errorf("%sscan_tcp_timeout_ms 必须为 0（跟随 dial_timeout）或在 200 到 10000 之间", prefix)
+	}
+	if view.MaxIPsPerSubnet < 0 || view.MaxIPsPerSubnet > 16 {
+		return fmt.Errorf("%smax_ips_per_subnet 必须在 0 到 16 之间", prefix)
 	}
 	if view.HealthLatencyMultiplier == 0 {
 		view.HealthLatencyMultiplier = 1.5

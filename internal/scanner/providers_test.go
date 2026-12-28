@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -176,5 +177,119 @@ func TestSpeedStreamMaxBytesAndRedirectBlock(t *testing.T) {
 	err := s.runHTTPSpeedStream(context.Background(), ru, ru.Host, 3*time.Second, &total, func() {})
 	if err == nil || !strings.Contains(err.Error(), "cross-host redirect") {
 		t.Fatalf("expected cross-host redirect error, got: %v", err)
+	}
+}
+
+func TestGenerateSubnetCandidatesModesAndDiversity(t *testing.T) {
+	// 1. /22 split into 4 unique /24 subnets with unlimited=true yields exactly 4 IPs (1 per /24).
+	p22 := netip.MustParsePrefix("198.51.100.0/22")
+	cfg := config.Defaults()
+	cfg.IPSampleMode = "per_subnet"
+	cfg.SampleSubnetBits = 24
+	cfg.SubnetSampleCount = 1
+	cfg.ScanUnlimitedCandidates = true
+	cfg.RandomIPs = true
+	got, err := generateCandidatesWithOptions([]netip.Prefix{p22}, cfg, nil)
+	if err != nil {
+		t.Fatalf("per_subnet /24 unlimited failed: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("expected 4 IPs (1 per /24), got %d", len(got))
+	}
+	seen24 := map[netip.Prefix]bool{}
+	for _, ip := range got {
+		seen24[netip.PrefixFrom(ip, 24).Masked()] = true
+	}
+	if len(seen24) != 4 {
+		t.Fatalf("expected 4 distinct /24 subnets, got %d", len(seen24))
+	}
+
+	// 2. per_subnet with subnetBits=22 and perSubnet=2 yields 2 distinct IPs inside the /22.
+	cfg.SampleSubnetBits = 22
+	cfg.SubnetSampleCount = 2
+	got2, err := generateCandidatesWithOptions([]netip.Prefix{p22}, cfg, nil)
+	if err != nil || len(got2) != 2 || got2[0] == got2[1] {
+		t.Fatalf("expected 2 distinct IPs in /22, got %v err=%v", got2, err)
+	}
+
+	// 3. IPv6 /48 never overflows or hangs in per_subnet mode.
+	pv6 := netip.MustParsePrefix("2001:db8:abcd::/48")
+	gotV6, err := generateCandidatesWithOptions([]netip.Prefix{pv6}, cfg, nil)
+	if err != nil || len(gotV6) != 2 {
+		t.Fatalf("expected 2 IPv6 candidates, got %d err=%v", len(gotV6), err)
+	}
+
+	// 4. all mode expands small prefixes and caps oversized prefixes at maxAllModeExpandedIPs.
+	cfgAll := config.Defaults()
+	cfgAll.IPSampleMode = "all"
+	cfgAll.ScanUnlimitedCandidates = true
+	cfgAll.RandomIPs = false
+	small := netip.MustParsePrefix("192.0.2.0/29") // 8 IPs
+	gotSmall, err := generateCandidatesWithOptions([]netip.Prefix{small}, cfgAll, nil)
+	if err != nil || len(gotSmall) != 8 {
+		t.Fatalf("expected 8 expanded IPs from /29, got %d err=%v", len(gotSmall), err)
+	}
+	huge := netip.MustParsePrefix("10.0.0.0/8")
+	gotHuge, err := generateCandidatesWithOptions([]netip.Prefix{huge}, cfgAll, nil)
+	if err != nil || len(gotHuge) > maxAllModeExpandedIPs {
+		t.Fatalf("expected huge /8 capped <= %d, got %d err=%v", maxAllModeExpandedIPs, len(gotHuge), err)
+	}
+
+	// 5. selectDiversifiedValid enforces maxPerSubnet and pads up to minHealthy from overflow.
+	allValid := []Result{
+		{IP: netip.MustParseAddr("198.51.100.1"), LatencyMS: 10},
+		{IP: netip.MustParseAddr("198.51.100.2"), LatencyMS: 11},
+		{IP: netip.MustParseAddr("198.51.100.3"), LatencyMS: 12},
+		{IP: netip.MustParseAddr("198.51.101.1"), LatencyMS: 20},
+	}
+	// Strictly 1 per /24 with minHealthy=0 => 2 distinct /24s.
+	strict := selectDiversifiedValid(allValid, 1, 10, 0)
+	if len(strict) != 2 || strict[0].IP != netip.MustParseAddr("198.51.100.1") || strict[1].IP != netip.MustParseAddr("198.51.101.1") {
+		t.Fatalf("unexpected strict diversified set: %+v", strict)
+	}
+	// With minHealthy=3 => pads with fastest overflow (198.51.100.2).
+	padded := selectDiversifiedValid(allValid, 1, 10, 3)
+	if len(padded) != 3 {
+		t.Fatalf("expected padded set of 3, got %+v", padded)
+	}
+}
+
+func TestRankTCPLatencyPruningAndICMPBypass(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+	ip := netip.MustParseAddr("127.0.0.1")
+
+	// Non-ICMP mode with 1ns MaxLatency prunes loopback connection into tcp_latency.
+	cfg := config.Defaults()
+	cfg.TargetPort = port
+	cfg.ScanProbeMode = "http"
+	cfg.MaxLatency = config.Duration(1 * time.Nanosecond)
+	cfg.ScanTCPTimeoutMS = 500
+	cfg.Concurrency = 1
+	s := New(cfg, nil)
+	ranked, fails := s.rankTCP(context.Background(), []netip.Addr{ip})
+	if len(ranked) != 0 || fails["tcp_latency"] != 1 {
+		t.Fatalf("expected pruned by tcp_latency in http mode, ranked=%v fails=%v", ranked, fails)
+	}
+
+	// ICMP mode bypasses TCP latency pruning.
+	cfg.ScanProbeMode = "icmp"
+	s = New(cfg, nil)
+	ranked, fails = s.rankTCP(context.Background(), []netip.Addr{ip})
+	if len(ranked) != 1 || fails["tcp_latency"] != 0 {
+		t.Fatalf("expected icmp mode to bypass tcp_latency pruning, ranked=%v fails=%v", ranked, fails)
 	}
 }

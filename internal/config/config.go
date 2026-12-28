@@ -167,6 +167,13 @@ type Config struct {
 	IPSources                  []string                  `json:"ip_sources"`
 	IPBlacklist                []string                  `json:"ip_blacklist"`
 	RandomIPs                  bool                      `json:"random_ips"`
+	IPSampleMode               string                    `json:"ip_sample_mode,omitempty"`
+	SampleSubnetBits           int                       `json:"sample_subnet_bits,omitempty"`
+	SubnetSampleCount          int                       `json:"subnet_sample_count,omitempty"`
+	ScanUnlimitedCandidates    bool                      `json:"scan_unlimited_candidates,omitempty"`
+	ScanTCPTimeoutMS           int                       `json:"scan_tcp_timeout_ms,omitempty"`
+	ScanFullProbe              bool                      `json:"scan_full_probe,omitempty"`
+	MaxIPsPerSubnet            int                       `json:"max_ips_per_subnet,omitempty"`
 	MaxCandidates              int                       `json:"max_candidates"`
 	ValidIPCount               int                       `json:"valid_ip_count"`
 	PoolSize                   int                       `json:"pool_size"`
@@ -224,6 +231,8 @@ func Defaults() Config {
 		IPSources:                  []string{"https://www.cloudflare.com/ips-v4"},
 		IPBlacklist:                []string{},
 		RandomIPs:                  true,
+		SampleSubnetBits:           24,
+		SubnetSampleCount:          1,
 		MaxCandidates:              2000,
 		ValidIPCount:               20,
 		PoolSize:                   10,
@@ -809,6 +818,48 @@ func applyKey(cfg *Config, key, value string) error {
 			return errors.New("max_candidates 必须是整数")
 		}
 		cfg.MaxCandidates = parsed
+	case "ip_sample_mode":
+		m := strings.ToLower(strings.TrimSpace(value))
+		if m != "" && m != "per_subnet" && m != "all" && m != "prefix_balanced" {
+			return errors.New("ip_sample_mode 只能是 per_subnet、all 或 prefix_balanced")
+		}
+		cfg.IPSampleMode = m
+	case "sample_subnet_bits":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("sample_subnet_bits 必须是整数")
+		}
+		cfg.SampleSubnetBits = parsed
+	case "subnet_sample_count":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("subnet_sample_count 必须是整数")
+		}
+		cfg.SubnetSampleCount = parsed
+	case "scan_unlimited_candidates":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("scan_unlimited_candidates 只能是 true 或 false")
+		}
+		cfg.ScanUnlimitedCandidates = parsed
+	case "scan_tcp_timeout_ms":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("scan_tcp_timeout_ms 必须是整数")
+		}
+		cfg.ScanTCPTimeoutMS = parsed
+	case "scan_full_probe":
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("scan_full_probe 只能是 true 或 false")
+		}
+		cfg.ScanFullProbe = parsed
+	case "max_ips_per_subnet":
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return errors.New("max_ips_per_subnet 必须是整数")
+		}
+		cfg.MaxIPsPerSubnet = parsed
 	case "max_latency":
 		parsed, err := time.ParseDuration(value)
 		if err != nil {
