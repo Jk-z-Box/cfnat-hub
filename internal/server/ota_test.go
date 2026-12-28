@@ -267,3 +267,60 @@ func TestManifestDecouplesServerAndNodeVersions(t *testing.T) {
 		t.Fatalf("expected v1.2.2 node skipped as up-to-date, got %+v", sum)
 	}
 }
+
+func TestAssetFallbackDecouplesWhenManifestMissing(t *testing.T) {
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/Jk-z-Box/cfnat-hub/releases":
+			_ = json.NewEncoder(w).Encode([]ghRelease{
+				{
+					TagName: "v1.13.4",
+					Body:    "node only release without manifest comment",
+					Assets: []ghAsset{
+						{Name: "cfnat-linux-amd64", BrowserDownloadURL: "https://example.com/v1134/node", Size: 1024},
+						{Name: "SHA256SUMS", BrowserDownloadURL: "https://example.com/v1134/sums", Size: 64},
+					},
+				},
+				{
+					TagName: "v1.13.3",
+					Body:    "both components release",
+					Assets: []ghAsset{
+						{Name: "cfnat-linux-amd64", BrowserDownloadURL: "https://example.com/v1133/node", Size: 1024},
+						{Name: "cfnat-hub-server-linux-amd64", BrowserDownloadURL: "https://example.com/v1133/srv", Size: 1024},
+						{Name: "SHA256SUMS", BrowserDownloadURL: "https://example.com/v1133/sums", Size: 128},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockGH.Close()
+
+	srv, err := New(Options{
+		DataDir:       t.TempDir(),
+		DisableSched:  true,
+		Version:       "v1.13.3",
+		GitHubAPIBase: mockGH.URL,
+		GitHubRawBase: mockGH.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	st, err := srv.ota.CheckReleases(context.Background())
+	if err != nil {
+		t.Fatalf("CheckReleases failed: %v", err)
+	}
+	if st.LatestServerVersion != "v1.13.3" || st.LatestServerTag != "v1.13.3" {
+		t.Fatalf("expected server latest v1.13.3, got ver=%s tag=%s", st.LatestServerVersion, st.LatestServerTag)
+	}
+	if st.LatestNodeVersion != "v1.13.4" || st.LatestNodeTag != "v1.13.4" {
+		t.Fatalf("expected node latest v1.13.4, got ver=%s tag=%s", st.LatestNodeVersion, st.LatestNodeTag)
+	}
+	hasUpd, latestSrv := srv.ota.HasServerUpdate()
+	if hasUpd || latestSrv != "v1.13.3" {
+		t.Fatalf("expected server v1.13.3 NOT outdated, got has=%v latest=%s", hasUpd, latestSrv)
+	}
+}

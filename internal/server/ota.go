@@ -55,7 +55,11 @@ type ghRelease struct {
 }
 
 func (r ghRelease) Manifest() updatecheck.ReleaseManifest {
-	return updatecheck.ParseReleaseManifest(r.TagName, r.Body)
+	names := make([]string, 0, len(r.Assets))
+	for _, a := range r.Assets {
+		names = append(names, a.Name)
+	}
+	return updatecheck.ParseReleaseManifestWithAssets(r.TagName, r.Body, names)
 }
 
 // CustomPackage describes a user-uploaded node binary cached on the management server.
@@ -257,11 +261,11 @@ func (m *otaManager) CheckReleases(ctx context.Context) (ReleaseCacheState, erro
 		bestNodeVer, bestNodeTag := "", ""
 		for _, rel := range releases {
 			mf := rel.Manifest()
-			if bestSrvVer == "" || updatecheck.IsNewer(mf.ServerVersion, bestSrvVer) {
+			if mf.ServerVersion != "" && (bestSrvVer == "" || updatecheck.IsNewer(mf.ServerVersion, bestSrvVer)) {
 				bestSrvVer = mf.ServerVersion
 				bestSrvTag = mf.ServerTag
 			}
-			if bestNodeVer == "" || updatecheck.IsNewer(mf.NodeVersion, bestNodeVer) {
+			if mf.NodeVersion != "" && (bestNodeVer == "" || updatecheck.IsNewer(mf.NodeVersion, bestNodeVer)) {
 				bestNodeVer = mf.NodeVersion
 				bestNodeTag = mf.NodeTag
 			}
@@ -352,14 +356,14 @@ func (m *otaManager) findReleaseForComponent(ctx context.Context, version, compo
 		rel := &st.Releases[i]
 		mf := rel.Manifest()
 		if component == "node" {
-			if normalizeVer(mf.NodeVersion) == want || normalizeVer(rel.TagName) == want {
+			if mf.NodeVersion != "" && (normalizeVer(mf.NodeVersion) == want || normalizeVer(rel.TagName) == want) {
 				matched = rel
 				compVer = mf.NodeVersion
 				targetTag = mf.NodeTag
 				break
 			}
 		} else {
-			if normalizeVer(mf.ServerVersion) == want || normalizeVer(rel.TagName) == want {
+			if mf.ServerVersion != "" && (normalizeVer(mf.ServerVersion) == want || normalizeVer(rel.TagName) == want) {
 				matched = rel
 				compVer = mf.ServerVersion
 				targetTag = mf.ServerTag

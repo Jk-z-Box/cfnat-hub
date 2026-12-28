@@ -109,6 +109,26 @@ go test -race ./...
 
 ---
 
+## 发版规范
+
+节点端与管理端通过 GitHub Release 正文中的 `<!-- cfnat-hub-manifest:{...} -->` 独立维护版本号（并具备按资产前缀自动反推组件的二级防线）。**所有发版必须统一使用 `scripts/release.sh`，禁止手工调 API 发 Release：**
+
+```bash
+# 仅发节点端（自动继承上一版 server_version / server_tag，仅编译上传 cfnat-linux-* + SHA256SUMS）
+./scripts/release.sh --tag v1.13.5 --scope node --notes-file notes.md
+
+# 仅发管理端
+./scripts/release.sh --tag v1.13.5 --scope server --notes-file notes.md
+
+# 双端同时发版
+./scripts/release.sh --tag v1.13.5 --scope both --notes-file notes.md
+
+# 预检（不打 tag、不编译、不上传）
+./scripts/release.sh --tag v1.13.5 --scope node --dry-run
+```
+
+---
+
 ## 致谢
 
 - 节点端基础来自 [Jk-z-Box/cfnat-linux](https://github.com/Jk-z-Box/cfnat-linux)

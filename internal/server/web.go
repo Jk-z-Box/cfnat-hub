@@ -734,7 +734,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		for _, rel := range otaState.Releases {
 			nv := rel.Manifest().NodeVersion
 			if nv == "" {
-				nv = normalizeVer(rel.TagName)
+				continue
 			}
 			if seenNodeVer[nv] {
 				continue

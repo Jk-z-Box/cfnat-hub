@@ -60,6 +60,50 @@ func ParseReleaseManifest(tagName, body string) ReleaseManifest {
 	return out
 }
 
+// ParseReleaseManifestWithAssets extracts the embedded component version manifest from a GitHub Release body.
+// Explicit manifest comments always take highest priority. If missing or malformed, it inspects assetNames:
+// node-only assets (cfnat-linux-*) only report node_version, server-only assets (cfnat-hub-server-*) only report
+// server_version, and mixed or empty asset lists fall back to tagName for both components.
+func ParseReleaseManifestWithAssets(tagName, body string, assetNames []string) ReleaseManifest {
+	tag := strings.TrimSpace(tagName)
+	fallbackVer := normalizeVersion(tag)
+	if matches := manifestCommentRe.FindStringSubmatch(body); len(matches) >= 2 {
+		var parsed ReleaseManifest
+		if err := json.Unmarshal([]byte(matches[1]), &parsed); err == nil {
+			if strings.TrimSpace(parsed.ServerVersion) != "" || strings.TrimSpace(parsed.NodeVersion) != "" {
+				return ParseReleaseManifest(tagName, body)
+			}
+		}
+	}
+	var hasServer, hasNode bool
+	for _, name := range assetNames {
+		n := strings.TrimSpace(name)
+		if strings.HasPrefix(n, "cfnat-hub-server-") {
+			hasServer = true
+		} else if strings.HasPrefix(n, "cfnat-linux-") {
+			hasNode = true
+		}
+	}
+	if hasNode && !hasServer {
+		return ReleaseManifest{
+			NodeVersion: fallbackVer,
+			NodeTag:     tag,
+		}
+	}
+	if hasServer && !hasNode {
+		return ReleaseManifest{
+			ServerVersion: fallbackVer,
+			ServerTag:     tag,
+		}
+	}
+	return ReleaseManifest{
+		ServerVersion: fallbackVer,
+		NodeVersion:   fallbackVer,
+		ServerTag:     tag,
+		NodeTag:       tag,
+	}
+}
+
 type Result struct {
 	CurrentVersion  string     `json:"current_version"`
 	LatestVersion   string     `json:"latest_version,omitempty"`
@@ -109,11 +153,19 @@ func Check(ctx context.Context, cfg Config, currentVersion string) (Result, erro
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
 		return result, err
 	}
-	manifest := ParseReleaseManifest(release.TagName, release.Body)
+	assetNames := make([]string, 0, len(release.Assets))
+	for _, a := range release.Assets {
+		assetNames = append(assetNames, a.Name)
+	}
+	manifest := ParseReleaseManifestWithAssets(release.TagName, release.Body, assetNames)
 	result.LatestVersion = manifest.NodeVersion
 	result.ReleaseURL = release.HTMLURL
 	result.PackageURL = packageURL(release)
-	result.UpdateAvailable = IsNewer(result.LatestVersion, result.CurrentVersion)
+	if manifest.NodeVersion == "" {
+		result.UpdateAvailable = false
+	} else {
+		result.UpdateAvailable = IsNewer(result.LatestVersion, result.CurrentVersion)
+	}
 	return result, nil
 }
 
