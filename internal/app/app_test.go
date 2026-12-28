@@ -94,31 +94,26 @@ func TestPanelTemplateRendersAvailabilitySettings(t *testing.T) {
 	cfg.CheckURL = "https://test.example.com/cdn-cgi/trace"
 	payload := map[string]any{
 		"summary": map[string]any{"cfnat": "运行中", "scan": "完成", "speed": "等待", "pinned": "0", "primary_ip": "", "dns": "未同步"},
-		"shodan":  map[string]any{"state": "未启用", "ips": 0, "error": "", "last_success": ""},
 		"cfnat":   map[string]any{"text": "", "proxy": "运行中", "proxy_on": true, "scan_paused": false},
 	}
 	data := map[string]any{
-		"CSS": template.CSS(css), "Payload": payload, "Config": cfg, "MaxLatencyMS": 800, "LatencySecs": 2,
-		"PostPoolSpeedSecs": 5, "PostPoolExemptLatencyMS": 800, "PostPoolExemptRecoveryHours": 24,
-		"BlacklistSpeedIntervalHours": 24, "BlacklistSpeedSecs": 5, "ShodanConfig": shodan.StoreConfig{},
-		"ShodanProfile": shodan.Profile{}, "ShodanStatus": shodan.Status{},
+		"CSS": template.CSS(css), "Payload": payload, "Config": cfg, "Version": "v1.13.0",
+		"PoolConfigScript": template.HTML(poolConfigScriptHTML),
+		"WorkerScriptJS":   template.JS(cloudflareWorkerTemplate),
 	}
 	var output bytes.Buffer
 	if err := tmpl.Execute(&output, data); err != nil {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if !strings.Contains(text, "availability_check_enabled") || !strings.Contains(text, "https://test.example.com/cdn-cgi/trace") || !strings.Contains(text, "toggle.checked=true") {
-		t.Fatalf("availability settings missing from rendered panel")
+	if strings.Contains(text, "Shodan IP Panel") {
+		t.Fatal("legacy Shodan IP Panel should be removed from node Web UI")
 	}
-	if !strings.Contains(text, `urlInput.value="https://test.example.com/cdn-cgi/trace"`) {
-		t.Fatalf("availability URL is not rendered as a JavaScript string value:\n%s", text)
+	if strings.Contains(text, "多 CDN 通道管理") {
+		t.Fatal("legacy duplicate multi-CDN panel should be removed from node Web UI")
 	}
-	if strings.Contains(text, `urlInput.value="\"https://test.example.com/cdn-cgi/trace\""`) {
-		t.Fatalf("availability URL contains literal wrapping quotes:\n%s", text)
-	}
-	if !strings.Contains(text, `statusInput.value="200"`) {
-		t.Fatalf("expected HTTP status is not rendered as an input value:\n%s", text)
+	if !strings.Contains(text, "ov-pool-tabs") || !strings.Contains(text, "pool-config-panels") || !strings.Contains(text, "重新生成 ID") {
+		t.Fatal("new 3-pool overview, peer config panels, or regenerate ID button missing from node Web UI")
 	}
 }
 

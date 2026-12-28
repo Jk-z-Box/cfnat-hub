@@ -83,11 +83,26 @@ func (a *App) allChannelApps() []*App {
 	return out
 }
 
+// SetLogHub attaches the process-level ChannelLogHub for Web UI SSE & WS streaming.
+func (a *App) SetLogHub(hub *ChannelLogHub) {
+	root := a.rootApp()
+	root.logHub = hub
+	root.channelsMu.Lock()
+	for _, ch := range root.channels {
+		if ch != nil {
+			ch.logHub = hub
+		}
+	}
+	root.channelsMu.Unlock()
+}
+
 func newSecondaryChannel(parent *App, ch string, masterCfg config.Config) *App {
 	p := hubproto.NormalizeProvider(ch)
 	view := masterCfg.ChannelView(p)
 	var chLogger *slog.Logger
-	if parent.logger != nil {
+	if parent.sysLogger != nil {
+		chLogger = parent.sysLogger.With("channel", p)
+	} else if parent.logger != nil {
 		chLogger = parent.logger.With("channel", p)
 	}
 	state := RuntimeState{
@@ -112,6 +127,8 @@ func newSecondaryChannel(parent *App, ch string, masterCfg config.Config) *App {
 		isSecondary:        true,
 		channelID:          p,
 		speedSem:           parent.speedSem,
+		sysLogger:          parent.sysLogger,
+		logHub:             parent.logHub,
 		cfg:                view,
 		logger:             chLogger,
 		scanner:            scanner.New(view, chLogger),
@@ -177,7 +194,6 @@ func (a *App) saveMasterConfigLocked() config.Config {
 
 // startChannelRuntime launches a channel's TCP proxy and background maintenance loop if not already running.
 func (a *App) startChannelRuntime(parentCtx context.Context, stagger time.Duration) error {
-	ch := a.channelIDName()
 	a.mu.Lock()
 	if a.chanRunning {
 		a.mu.Unlock()
@@ -211,7 +227,7 @@ func (a *App) startChannelRuntime(parentCtx context.Context, stagger time.Durati
 		a.chanRunning = false
 		if a.state.Status != "disabled" && err != nil && chCtx.Err() == nil {
 			a.state.Status = "error"
-			a.logger.Error("通道转发服务异常退出", "channel", ch, "error", err)
+			a.logger.Error("通道转发服务异常退出", "error", err)
 		}
 		a.mu.Unlock()
 		a.saveState()
@@ -241,7 +257,7 @@ func (a *App) startChannelRuntime(parentCtx context.Context, stagger time.Durati
 			if chCtx.Err() != nil || errors.Is(err, errScanInProgress) || errors.Is(err, errScanPaused) {
 				return
 			}
-			a.logger.Error("通道初始扫描失败，服务保持运行并将在后台重试", "channel", ch, "error", err, "retry_after", a.cfg.HealthInterval.Value())
+			a.logger.Error("通道初始扫描失败，服务保持运行并将在后台重试", "error", err, "retry_after", a.cfg.HealthInterval.Value())
 		}
 	}()
 	go a.maintain(chCtx)

@@ -285,7 +285,8 @@ func writeRemoteNodeModal(b *strings.Builder) {
     <button type="button" class="subtab active" data-rn-ch="cloudflare" onclick="switchRNChannel('cloudflare')">Cloudflare</button>
     <button type="button" class="subtab" data-rn-ch="cloudfront" onclick="switchRNChannel('cloudfront')">AWS CloudFront</button>
     <button type="button" class="subtab" data-rn-ch="gcore" onclick="switchRNChannel('gcore')">Gcore CDN</button>
-    <button type="button" class="ghost sm" onclick="rnAction('sync_dns')" style="margin-left:auto;">同步本通道 DNS</button>
+    <button type="button" class="ghost sm" id="rn-btn-ch-enable" onclick="rnToggleChannelEnabled()" style="margin-left:auto;">启用/停用本通道</button>
+    <button type="button" class="ghost sm" onclick="rnAction('sync_dns')">同步本通道 DNS</button>
     <button type="button" class="ghost sm" onclick="rnTestSpeedURL()">校验测速地址</button>
   </div>
   <div class="modal-subtabs">
@@ -300,28 +301,30 @@ func writeRemoteNodeModal(b *strings.Builder) {
       <div id="rn-cfg-loading" class="small" style="padding:18px 0;">正在通过 WebSocket 读取节点配置...</div>
       <div id="rn-cfg-form" style="display:none;">
         <div class="grid-3" style="margin-bottom:10px;padding:10px 12px;background:#f8fafc;border:1px solid var(--line);border-radius:10px;">
-          <div class="field"><label>本地监听（只读）</label><input id="rn-listen" readonly class="readonly"></div>
-          <div class="field"><label>目标端口（只读）</label><input id="rn-target-port" readonly class="readonly"></div>
-          <div class="field"><label>DNS 同步状态（只读）</label><input id="rn-dns" readonly class="readonly"></div>
+          <div class="field"><label>通道启用状态</label><select id="rn-enabled"><option value="1">已启用</option><option value="0">已停用</option></select></div>
+          <div class="field"><label>本地监听地址:端口</label><input id="rn-listen" placeholder="0.0.0.0:1234"></div>
+          <div class="field"><label>目标端口（CDN 回源）</label><input id="rn-target-port" type="number" min="1" max="65535" value="443"></div>
         </div>
 
         <details class="sub-group" open style="margin-top:8px;">
-          <summary><span><span class="group-caret"></span>IP 源设置</span><span class="small" style="font-weight:400;">本地/URL 源 + 管理端共享订阅</span></summary>
+          <summary><span><span class="group-caret"></span>IP 源设置</span><span class="small" style="font-weight:400;">本地/URL 源 + 匹配本池的管理端共享订阅</span></summary>
           <div style="margin-top:10px;">
             <div class="field"><label>IP 源（每行一个，留空仅用管理端共享源）</label><textarea id="rn-ip-sources" style="min-height:68px;" placeholder="https://www.cloudflare.com/ips-v4"></textarea></div>
             <div class="field" style="margin-top:10px;">
-              <label>从管理端获取共享 IP 源（可多选，需节点 v1.6+）</label>
+              <label>从管理端获取共享 IP 源（仅匹配当前 CDN 通道，可多选）</label>
               <div id="rn-hub-profiles" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;min-height:36px;"></div>
             </div>
           </div>
         </details>
 
         <details class="sub-group" style="margin-top:8px;">
-          <summary><span><span class="group-caret"></span>优选与健康</span><span class="small" style="font-weight:400;">延迟门槛 · 三阶段探测 · 并发控制</span></summary>
+          <summary><span><span class="group-caret"></span>优选与健康</span><span class="small" style="font-weight:400;">延迟门槛 · PoP 允许/排除 · 三阶段探测</span></summary>
           <div style="margin-top:10px;">
             <div class="grid-3">
               <div class="field"><label>最大优选延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
               <div class="field"><label>健康延迟宽出倍率 (1.0–3.0)</label><input id="rn-health-lat-mult" data-rf="health_latency_multiplier" data-v3="1" type="number" step="0.1" min="1" max="3"></div>
+              <div class="field"><label>允许 PoP / 机房码（逗号分隔）</label><input id="rn-colos" placeholder="留空不限，如 NRT,SIN,HKG"></div>
+              <div class="field"><label>排除 PoP / 机房码（逗号分隔）</label><input id="rn-exclude-colos" data-rf="exclude_colos" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY"></div>
               <div class="field"><label>扫描复筛检测方式</label><select id="rn-scan-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
               <div class="field"><label>健康/延迟监控方式</label><select id="rn-health-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
               <div class="field"><label>冷却恢复检测方式</label><select id="rn-rec-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
@@ -368,9 +371,13 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>每批最大候选数</label><input id="rn-sp-maxcand" type="number" min="1"></div>
                 <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" type="number" min="1"></div>
                 <div class="field"><label>双向早停省流</label><select id="rn-sp-early" data-rf="speed_early_stop"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>单次流量上限 Bytes（0=不限）</label><input id="rn-sp-maxbytes" data-rf="speed_max_bytes" type="number" min="0" value="0"></div>
               </div>
               <div class="grid-2" style="margin-top:10px;">
-                <div class="field"><label>测速地址 URL</label><input id="rn-sp-url" data-rf="speed_url"></div>
+                <div class="field">
+                  <label>测速地址 URL</label>
+                  <div style="display:flex;gap:6px;"><input id="rn-sp-url" data-rf="speed_url" style="flex:1;"><button type="button" class="ghost sm" onclick="rnTestSpeedURL()">校验</button></div>
+                </div>
                 <div class="field">
                   <div class="field-top"><label>SPEED_TOKEN</label><label class="mini-check"><input type="checkbox" id="rn-sp-token-clear" data-rf="speed_token"> 清空</label></div>
                   <input id="rn-sp-token" data-rf="speed_token" type="password" placeholder="留空不修改">
@@ -419,15 +426,34 @@ func writeRemoteNodeModal(b *strings.Builder) {
         </details>
 
         <details class="sub-group" style="margin-top:8px;">
+          <summary><span><span class="group-caret"></span>独立 Cloudflare DNS 同步</span><span id="rn-dns-badge" class="badge"></span></summary>
+          <div style="margin-top:10px;">
+            <div class="grid-3">
+              <div class="field"><label>启用本通道 DNS 同步</label><select id="rn-dns-en"><option value="0">关闭</option><option value="1">开启</option></select></div>
+              <div class="field"><label>Cloudflare Zone ID</label><input id="rn-dns-zone" placeholder="32 位十六进制"></div>
+              <div class="field"><label>专属解析子域名（各池不重复）</label><input id="rn-dns-name" placeholder="如 aws-yx.example.com"></div>
+              <div class="field"><label>同步 IP 数量</label><input id="rn-dns-count" type="number" min="1" value="1"></div>
+              <div class="field"><label>TTL（1=自动，或 ≥60）</label><input id="rn-dns-ttl" type="number" min="1" value="1"></div>
+              <div class="field"><label>API Token 环境变量名</label><input id="rn-dns-token-env" placeholder="CF_API_TOKEN"></div>
+              <div class="field" style="grid-column:1/-1;"><label>记录托管标记 (Marker)</label><input id="rn-dns-marker" placeholder="managed-by:cfnat-linux:cloudfront"></div>
+            </div>
+            <div class="actions" style="margin-top:8px;align-items:center;">
+              <button type="button" class="ghost sm" onclick="rnAction('sync_dns')">立即同步本通道 DNS</button>
+              <span class="small" id="rn-dns-ips"></span>
+            </div>
+          </div>
+        </details>
+
+        <details class="sub-group" style="margin-top:8px;">
           <summary><span><span class="group-caret"></span>TCP 转发与防抖评分</span><span class="small" style="font-weight:400;">并发抢跑建连 · 抖动惩罚权重</span></summary>
           <div style="margin-top:10px;">
             <div class="grid-4">
-              <div class="field"><label>并发抢跑建连</label><select id="rn-proxy-hedge-en" data-rf="proxy_hedge_enabled" data-v4="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
-              <div class="field"><label>抢跑触发延迟 (ms, 0=自适应)</label><input id="rn-proxy-hedge-delay" data-rf="proxy_hedge_delay_ms" data-v4="1" type="number" min="0" max="1000"></div>
-              <div class="field"><label>最大抢跑并发路数 (2–4)</label><input id="rn-proxy-hedge-width" data-rf="proxy_hedge_width" data-v4="1" type="number" min="2" max="4"></div>
-              <div class="field"><label>抖动评分惩罚权重 (0.0–3.0)</label><input id="rn-proxy-jitter-weight" data-rf="proxy_jitter_penalty_weight" data-v4="1" type="number" step="0.1" min="0" max="3"></div>
+              <div class="field"><label>并发抢跑建连</label><select id="rn-proxy-hedge-en" data-rf="proxy_hedge_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>抢跑触发延迟 (ms, 0=自适应)</label><input id="rn-proxy-hedge-delay" data-rf="proxy_hedge_delay_ms" type="number" min="0" max="1000"></div>
+              <div class="field"><label>最大抢跑并发路数 (2–4)</label><input id="rn-proxy-hedge-width" data-rf="proxy_hedge_width" type="number" min="2" max="4"></div>
+              <div class="field"><label>抖动评分惩罚权重 (0.0–3.0)</label><input id="rn-proxy-jitter-weight" data-rf="proxy_jitter_penalty_weight" type="number" step="0.1" min="0" max="3"></div>
             </div>
-            <div class="field-hint" style="margin-top:6px;">仅在 TCP SYN 建连阶段触发抢跑；0 表示按主用 IP 延迟 × 2.2 自适应（限幅 120–350ms）。需节点升级至 v1.11.0+。</div>
+            <div class="field-hint" style="margin-top:6px;">仅在 TCP SYN 建连阶段触发抢跑；0 表示按主用 IP 延迟 × 2.2 自适应（限幅 120–350ms）。</div>
           </div>
         </details>
 
@@ -483,8 +509,10 @@ func writeRemoteNodeModal(b *strings.Builder) {
     </div>
 
     <div id="rn-pane-logs" style="display:none;">
-      <div class="actions" style="margin:0 0 8px;">
-        <button type="button" class="ghost sm" onclick="loadRNRuntime()">手动刷新</button>
+      <div class="actions" style="margin:0 0 8px;align-items:center;">
+        <button type="button" class="subtab active" data-rn-logmode="channel" onclick="switchRNLogMode('channel')">本通道日志</button>
+        <button type="button" class="subtab" data-rn-logmode="system" onclick="switchRNLogMode('system')">系统公共日志</button>
+        <button type="button" class="ghost sm" onclick="loadRNRuntime()" style="margin-left:auto;">手动刷新</button>
         <button type="button" class="sec sm" id="rn-logs-follow-btn" style="display:none;" onclick="followRNLogs()">回到最新</button>
       </div>
       <pre id="rn-logs-pre" style="max-height:420px;margin:0;font-size:12px;overflow:auto;">加载中...</pre>
@@ -596,10 +624,11 @@ function syncRNWatch() {
     if (_rnActiveTab === 'rt' || _rnActiveTab === 'logs') setRNLivePill('warn', '○ 实时通道重连中');
     return;
   }
+  const targetLogCh = _rnLogMode === 'system' ? 'system' : _rnChannel;
   if (_rnActiveTab === 'rt') {
-    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, runtime: true, logs: false }));
+    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, channel: _rnChannel, runtime: true, logs: false }));
   } else if (_rnActiveTab === 'logs') {
-    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, runtime: false, logs: true }));
+    _adminWS.send(JSON.stringify({ type: 'watch_node', node_id: _rnNodeID, channel: targetLogCh, runtime: false, logs: true }));
   } else {
     _adminWS.send(JSON.stringify({ type: 'unwatch_node' }));
     setRNLivePill('', '');
@@ -651,15 +680,72 @@ function followRNLogs() {
 })();
 
 let _rnChannel = 'cloudflare';
+let _rnLogMode = 'channel';
+let _rnChannelEnabled = true;
+
+function rnChannelLabel(ch) {
+  return ch === 'cloudfront' ? 'AWS CloudFront' : (ch === 'gcore' ? 'Gcore CDN' : 'Cloudflare');
+}
+function renderRNChannelPills(chMap) {
+  if (!chMap) return;
+  document.querySelectorAll('[data-rn-ch]').forEach(btn => {
+    const ch = btn.dataset.rnCh;
+    const raw = chMap[ch];
+    if (!raw) return;
+    let info = raw;
+    if (typeof raw === 'string') { try { info = JSON.parse(raw); } catch { return; } }
+    const suffix = info.enabled ? (info.primary_ip ? (' · ' + info.primary_ip + (info.primary_latency_ms ? ' ' + info.primary_latency_ms + 'ms' : '')) : ' · 启动中') : ' · 未启用';
+    btn.textContent = rnChannelLabel(ch) + (info.listen ? ' [' + info.listen.split(':').pop() + ']' : '') + suffix;
+    btn.classList.toggle('active', ch === _rnChannel);
+  });
+}
 function switchRNChannel(ch) {
   _rnChannel = ch || 'cloudflare';
   document.querySelectorAll('[data-rn-ch]').forEach(b => b.classList.toggle('active', b.dataset.rnCh === _rnChannel));
-  if (_rnActiveTab === 'cfg') loadRNConfig();
+  const tb = document.getElementById('rn-rt-tbody');
+  if (tb) tb.innerHTML = '<tr><td colspan="5" class="small">正在切换至 ' + escHTML(rnChannelLabel(_rnChannel)) + ' 通道...</td></tr>';
+  const sum = document.getElementById('rn-rt-summary');
+  if (sum) sum.innerHTML = '';
+  const lp = document.getElementById('rn-logs-pre');
+  if (lp && _rnLogMode === 'channel') { _rnLogLines = []; lp.textContent = '正在切换至 ' + rnChannelLabel(_rnChannel) + ' 日志...'; }
+  if (_rnActiveTab === 'cfg') {
+    loadRNConfig();
+  } else if (_adminWS && _adminWS.readyState === WebSocket.OPEN) {
+    syncRNWatch();
+    if (!_rnLiveCapable) loadRNRuntime();
+  } else {
+    loadRNRuntime();
+  }
+}
+function switchRNLogMode(mode) {
+  _rnLogMode = mode === 'system' ? 'system' : 'channel';
+  document.querySelectorAll('[data-rn-logmode]').forEach(b => b.classList.toggle('active', b.dataset.rnLogmode === _rnLogMode));
+  _rnLogLines = [];
+  const lp = document.getElementById('rn-logs-pre');
+  if (lp) lp.textContent = '正在加载' + (_rnLogMode === 'system' ? '系统公共日志' : (rnChannelLabel(_rnChannel) + ' 日志')) + '...';
+  if (_adminWS && _adminWS.readyState === WebSocket.OPEN) syncRNWatch();
   else loadRNRuntime();
 }
+async function rnToggleChannelEnabled() {
+  const next = !_rnChannelEnabled;
+  try {
+    const d = await adminNodeRPC(
+      { action: 'set_config', node_id: _rnNodeID, channel: _rnChannel, patch: { enabled: next } },
+      '/hub/node/remote_config',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ node_id: _rnNodeID, channel: _rnChannel, patch: { enabled: next } }) }
+    );
+    if (!d.ok) { showRNBanner('err', '切换通道开关失败：' + (d.error || '未知错误')); return; }
+    _rnChannelEnabled = next;
+    const btn = document.getElementById('rn-btn-ch-enable');
+    if (btn) btn.textContent = _rnChannelEnabled ? '停用本通道' : '启用本通道';
+    showRNBanner('ok', (next ? '已启用 ' : '已停用 ') + rnChannelLabel(_rnChannel) + ' 通道');
+    if (_rnActiveTab === 'cfg') loadRNConfig();
+    else if (!_adminWS || _adminWS.readyState !== WebSocket.OPEN) loadRNRuntime();
+  } catch (e) { showRNBanner('err', '切换失败：' + e); }
+}
 async function rnTestSpeedURL() {
-  const url = (document.getElementById('rn-speed-url') && document.getElementById('rn-speed-url').value) || '';
-  showRNBanner('warn', '正在通过节点 ' + _rnChannel + ' 通道校验测速地址...');
+  const url = (document.getElementById('rn-sp-url') && document.getElementById('rn-sp-url').value) || '';
+  showRNBanner('warn', '正在通过节点 ' + rnChannelLabel(_rnChannel) + ' 通道校验测速地址...');
   try {
     const d = await adminNodeRPC(
       { action: 'test_speed_url', node_id: _rnNodeID, channel: _rnChannel, url },
@@ -676,7 +762,10 @@ function openRemoteNodeModal(nodeID, deviceName) {
   stopRNWatch();
   _rnNodeID = nodeID;
   _rnChannel = 'cloudflare';
-  document.querySelectorAll('[data-rn-ch]').forEach(b => b.classList.toggle('active', b.dataset.rnCh === 'cloudflare'));
+  _rnLogMode = 'channel';
+  _rnChannelEnabled = true;
+  document.querySelectorAll('[data-rn-ch]').forEach(b => { b.textContent = rnChannelLabel(b.dataset.rnCh); b.classList.toggle('active', b.dataset.rnCh === 'cloudflare'); });
+  document.querySelectorAll('[data-rn-logmode]').forEach(b => b.classList.toggle('active', b.dataset.rnLogmode === 'channel'));
   _rnManaged = new Set();
   _rnSchemaVer = 2;
   _rnStandaloneLists = false;
@@ -809,23 +898,23 @@ async function loadRNConfig() {
     _rnStandaloneLists = _rnSchemaVer >= 2 && !isSynced;
 
     document.getElementById('rn-sub').textContent = '地区：' + (d.region_label || '未设置') + ' · ID：' + d.node_id + (_rnManaged.size ? ' · ' + _rnManaged.size + ' 项字段已由地区统一托管' : '');
-    const notices = [];
-    if (_rnSchemaVer < 2) notices.push('当前节点为旧版（v1.5.x），新增字段与原始 config.json 编辑需升级节点至 v1.6.0 后解锁。');
-    if (_rnManaged.size) notices.push('带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
-    if (notices.length) showRNBanner('warn', notices.join(' '));
+    if (_rnManaged.size) showRNBanner('warn', '带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
     else showRNBanner('', '');
 
+    _rnChannelEnabled = c.enabled !== false;
+    const chBtn = document.getElementById('rn-btn-ch-enable');
+    if (chBtn) chBtn.textContent = _rnChannelEnabled ? '停用本通道' : '启用本通道';
+    document.getElementById('rn-enabled').value = _rnChannelEnabled ? '1' : '0';
     document.getElementById('rn-listen').value = c.listen || '';
     document.getElementById('rn-target-port').value = c.target_port || 443;
-    document.getElementById('rn-dns').value = c.dns_enabled ? (c.dns_record_name || '已启用') : '未启用';
     document.getElementById('rn-ip-sources').value = (c.ip_sources || []).join('\n');
+    document.getElementById('rn-colos').value = (c.colos || []).join(',');
+    document.getElementById('rn-exclude-colos').value = (c.exclude_colos || []).join(',');
 
     const profBox = document.getElementById('rn-hub-profiles');
     profBox.innerHTML = '';
-    if (_rnSchemaVer < 2) {
-      profBox.innerHTML = '<span class="small">需节点升级至 v1.6.0</span>';
-    } else if (!avail.length) {
-      profBox.innerHTML = '<span class="small">暂无开启「节点共享」的 Shodan 配置</span>';
+    if (!avail.length) {
+      profBox.innerHTML = '<span class="small">暂无匹配 ' + escHTML(rnChannelLabel(_rnChannel)) + ' 的共享 IP 源' + (_rnChannel === 'cloudflare' ? '（请开启 Shodan 配置共享）' : '，可直接配置上方官方 JSON URL') + '</span>';
     } else {
       avail.forEach(name => {
         const lbl = document.createElement('label');
@@ -878,10 +967,26 @@ async function loadRNConfig() {
     document.getElementById('rn-sp-maxcand').value = c.speed_max_candidates ?? '';
     document.getElementById('rn-sp-conc').value = c.speed_concurrency ?? '';
     document.getElementById('rn-sp-early').value = c.speed_early_stop ? '1' : '0';
+    document.getElementById('rn-sp-maxbytes').value = c.speed_max_bytes ?? 0;
     document.getElementById('rn-sp-url').value = c.speed_url || '';
     document.getElementById('rn-sp-token').value = '';
     document.getElementById('rn-sp-token').placeholder = c.speed_token_set ? '已设置（留空保留）' : '未设置';
     document.getElementById('rn-sp-token-clear').checked = false;
+
+    document.getElementById('rn-dns-en').value = c.dns_enabled ? '1' : '0';
+    document.getElementById('rn-dns-zone').value = c.dns_zone_id || '';
+    document.getElementById('rn-dns-name').value = c.dns_record_name || '';
+    document.getElementById('rn-dns-count').value = c.dns_sync_count || 1;
+    document.getElementById('rn-dns-ttl').value = c.dns_ttl || 1;
+    document.getElementById('rn-dns-token-env').value = c.dns_token_env || 'CF_API_TOKEN';
+    document.getElementById('rn-dns-marker').value = c.dns_marker || '';
+    const db = document.getElementById('rn-dns-badge');
+    if (db) {
+      db.textContent = c.dns_enabled ? (c.dns_synced ? '已同步' : '未同步') : '未启用';
+      db.className = 'badge ' + (c.dns_enabled ? (c.dns_synced ? 'on' : 'warn') : '');
+    }
+    const di = document.getElementById('rn-dns-ips');
+    if (di) di.textContent = (c.dns_synced_ips && c.dns_synced_ips.length) ? ('已同步 IP: ' + c.dns_synced_ips.join(', ')) : (c.dns_last_error || '');
 
     document.getElementById('rn-pp-en').value = c.post_pool_enabled ? '1' : '0';
     document.getElementById('rn-pp-min').value = c.post_pool_min_mbps ?? 0;
@@ -965,8 +1070,13 @@ function splitLines(id) {
   return document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
 }
 async function saveRNConfig() {
+  const splitCSV = id => document.getElementById(id).value.split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
   const patch = {
+    enabled: document.getElementById('rn-enabled').value === '1',
+    listen: document.getElementById('rn-listen').value.trim(),
+    target_port: Number(document.getElementById('rn-target-port').value) || 443,
     ip_sources: splitLines('rn-ip-sources'),
+    colos: splitCSV('rn-colos'),
     concurrency: Number(document.getElementById('rn-concurrency').value),
     pool_size: Number(document.getElementById('rn-pool-size').value),
     min_healthy_count: Number(document.getElementById('rn-min-healthy').value),
@@ -977,8 +1087,17 @@ async function saveRNConfig() {
     speed_max_candidates: Number(document.getElementById('rn-sp-maxcand').value),
     speed_timeout_secs: Number(document.getElementById('rn-sp-timeout').value),
     speed_timeout_ms: Number(document.getElementById('rn-sp-timeout').value) * 1000,
+    dns_enabled: document.getElementById('rn-dns-en').value === '1',
+    dns_zone_id: document.getElementById('rn-dns-zone').value.trim(),
+    dns_record_name: document.getElementById('rn-dns-name').value.trim(),
+    dns_sync_count: Number(document.getElementById('rn-dns-count').value) || 1,
+    dns_ttl: Number(document.getElementById('rn-dns-ttl').value) || 1,
+    dns_token_env: document.getElementById('rn-dns-token-env').value.trim() || 'CF_API_TOKEN',
+    dns_marker: document.getElementById('rn-dns-marker').value.trim(),
   };
   const setIfUnlocked = (key, val) => { if (!_rnManaged.has(key)) patch[key] = val; };
+  setIfUnlocked('exclude_colos', splitCSV('rn-exclude-colos'));
+  setIfUnlocked('speed_max_bytes', Number(document.getElementById('rn-sp-maxbytes').value) || 0);
   setIfUnlocked('max_latency_ms', Number(document.getElementById('rn-max-latency').value));
   setIfUnlocked('check_url', document.getElementById('rn-check-url').value.trim());
   setIfUnlocked('speed_test_enabled', document.getElementById('rn-sp-en').value === '1');
@@ -1127,6 +1246,8 @@ function ipCopyHTML(ip) {
 }
 function renderRNRuntime(rt) {
   if (!rt) return;
+  if (rt.channels) renderRNChannelPills(rt.channels);
+  if (rt.channel && rt.channel !== _rnChannel) return;
   const pauseBtn = document.getElementById('rn-btn-pause');
   if (pauseBtn) pauseBtn.textContent = rt.scan_paused ? '恢复扫描' : '暂停扫描';
   const proxyBtn = document.getElementById('rn-btn-proxy');
@@ -1425,11 +1546,16 @@ function applyAdminSnapshot(s) {
             setRNLivePill('on', '● 实时推送中');
           }
         }
+        else if (msg.type === 'node_channels' && msg.node_id === _rnNodeID) {
+          renderRNChannelPills(msg.channels);
+        }
         else if (msg.type === 'node_runtime' && msg.node_id === _rnNodeID) {
-          renderRNRuntime(msg.data);
+          if (msg.channels) renderRNChannelPills(msg.channels);
+          if (!msg.channel || msg.channel === _rnChannel) renderRNRuntime(msg.data);
         }
         else if (msg.type === 'node_logs' && msg.node_id === _rnNodeID) {
-          renderRNLogsPush(msg.data);
+          const expectedLogCh = _rnLogMode === 'system' ? 'system' : _rnChannel;
+          if (!msg.channel || msg.channel === expectedLogCh) renderRNLogsPush(msg.data);
         }
         else if (msg.type === 'rpc_response' && msg.request_id && _adminRPCPending.has(msg.request_id)) {
           const entry = _adminRPCPending.get(msg.request_id);

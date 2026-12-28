@@ -909,7 +909,7 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 			if n.HasCapability(hubproto.CapRemoteConfig) {
 				remoteBtn = `<button type="button" class="sec sm" data-open-remote-node="` + esc(n.NodeID) + `" data-node-name="` + esc(n.DeviceName) + `" onclick="openRemoteNodeModal(this.dataset.openRemoteNode, this.dataset.nodeName)">远程配置</button>`
 			} else {
-				remoteBtn = `<button type="button" class="ghost sm" disabled title="请先升级节点至 v1.5.0">远程配置(需v1.5+)</button>`
+				remoteBtn = `<button type="button" class="ghost sm" disabled title="节点暂不支持远程配置">远程配置(不可用)</button>`
 			}
 		}
 		updateBtn := ""
@@ -1001,7 +1001,7 @@ func (s *Server) writeListsTab(b *strings.Builder, auth HubAuthConfig, groups []
       <button class="danger" type="button" onclick="openClearListsModal('all','','')">一键清除全部地区三表</button>
     </form>
   </div>
-  <p class="hint">完整对齐原版 <code>cfnat-linux</code> 三表状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
+  <p class="hint">三表互斥状态机：黑名单重测达标 → 移入「不免测（观察）」（不自动进免测）；免测冷却淘汰 → 移出回到普通 IP。管理端手动修改<strong>默认不锁死</strong>，仅点击「锁定」的条目拒绝节点覆盖；删除单条或清空后<strong>允许未来新测速重新收集</strong>。</p>`)
 
 	if len(groups) == 0 {
 		b.WriteString(`<p class="small" style="padding:16px 0;">暂无匹配或已聚合的地区名单。</p></section>`)

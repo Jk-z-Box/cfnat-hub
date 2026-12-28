@@ -148,6 +148,8 @@ type App struct {
 	chanRunning            bool
 	speedSem               chan struct{}
 	cfg                    config.Config
+	sysLogger              *slog.Logger
+	logHub                 *ChannelLogHub
 	logger                 *slog.Logger
 	scanner                *scanner.Scanner
 	proxy                  *proxy.Server
@@ -207,12 +209,16 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 	if state.PinnedHealth == nil {
 		state.PinnedHealth = map[string]PinnedHealthState{}
 	}
+	var cfLogger *slog.Logger
+	if logger != nil {
+		cfLogger = logger.With("channel", hubproto.ProviderCloudflare)
+	}
 	app := &App{
 		channelID:      hubproto.ProviderCloudflare,
 		speedSem:       make(chan struct{}, 1),
 		channels:       make(map[string]*App),
-		cfg:            cfg, logger: logger, scanner: s,
-		proxy:          proxy.New(cfg.Listen, cfg.TargetPort, cfg.DialTimeout.Value(), logger),
+		cfg:            cfg, sysLogger: logger, logger: cfLogger, scanner: s,
+		proxy:          proxy.New(cfg.Listen, cfg.TargetPort, cfg.DialTimeout.Value(), cfLogger),
 		dns:            cloudflare.New(cfg.DNS),
 		liveWatch:      newNodeLiveWatch(),
 		otaMgr:         nodeota.NewManager(filepath.Dir(cfg.StateFile), configPath, version),
@@ -371,7 +377,7 @@ func (a *App) Run(ctx context.Context) error {
 			continue
 		}
 		if err := chApp.startChannelRuntime(ctx, stagger); err != nil {
-			chApp.logger.Error("通道启动失败", "channel", ch, "error", err)
+			chApp.logger.Error("通道启动失败", "error", err)
 			if ch == hubproto.ProviderCloudflare {
 				return err
 			}

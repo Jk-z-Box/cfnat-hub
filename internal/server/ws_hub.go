@@ -874,7 +874,7 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if h.srv.adminWS != nil {
-				h.srv.adminWS.PushNodeRuntime(curNode.NodeID, p.Data)
+				h.srv.adminWS.PushNodeRuntime(curNode.NodeID, hubproto.NormalizeProvider(p.Channel), p.Data, p.Channels)
 			}
 
 		case hubproto.TypeNodeLogPush:

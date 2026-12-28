@@ -60,6 +60,7 @@ const (
 	ProviderCloudflare = "cloudflare"
 	ProviderCloudFront = "cloudfront"
 	ProviderGcore      = "gcore"
+	ChannelSystem      = "system"
 
 	// Auth error codes.
 	ErrInvalidPasscode = "invalid_passcode"
@@ -574,12 +575,27 @@ type IPSourcesRequestPayload struct {
 	Profiles []string `json:"profiles"`
 }
 
+// NormalizeLogChannel maps a log stream selector to "system", "all", or a canonical CDN provider.
+func NormalizeLogChannel(ch string) string {
+	switch strings.ToLower(strings.TrimSpace(ch)) {
+	case ChannelSystem, "sys", "global":
+		return ChannelSystem
+	case "all":
+		return "all"
+	default:
+		return NormalizeProvider(ch)
+	}
+}
+
 // NodeWatchControlPayload instructs a node to start/stop real-time runtime/log streaming.
 type NodeWatchControlPayload struct {
-	Channel string `json:"channel,omitempty"`
-	Runtime bool   `json:"runtime"`
-	Logs    bool   `json:"logs"`
-	TTLSec  int    `json:"ttl_sec,omitempty"`
+	Channel     string   `json:"channel,omitempty"`
+	Channels    []string `json:"channels,omitempty"`
+	LogChannel  string   `json:"log_channel,omitempty"`
+	LogChannels []string `json:"log_channels,omitempty"`
+	Runtime     bool     `json:"runtime"`
+	Logs        bool     `json:"logs"`
+	TTLSec      int      `json:"ttl_sec,omitempty"`
 }
 
 // NodeRuntimePushPayload carries a live runtime snapshot pushed from a node over WebSocket.
@@ -591,6 +607,7 @@ type NodeRuntimePushPayload struct {
 
 // NodeLogPushPayload carries live log lines pushed from a node over WebSocket.
 type NodeLogPushPayload struct {
-	Lines []string `json:"lines"`
-	Reset bool     `json:"reset,omitempty"`
+	Channel string   `json:"channel,omitempty"`
+	Lines   []string `json:"lines"`
+	Reset   bool     `json:"reset,omitempty"`
 }

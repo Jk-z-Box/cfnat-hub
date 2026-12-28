@@ -89,11 +89,13 @@ func run() int {
 	if cfg.LogLevel == "debug" {
 		level = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	logHub := app.NewChannelLogHub()
+	baseHandler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level})
+	logger := slog.New(app.NewTeeHandler(baseHandler, logHub))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	s := scanner.New(cfg, logger)
+	s := scanner.New(cfg, logger.With("channel", "cloudflare"))
 	if command == "scan" {
 		results, err := s.Scan(ctx)
 		if err != nil {
@@ -110,7 +112,9 @@ func run() int {
 		return 2
 	}
 
-	if err := app.New(cfg, logger, s, version, *configPath).Run(ctx); err != nil {
+	instance := app.New(cfg, logger, s, version, *configPath)
+	instance.SetLogHub(logHub)
+	if err := instance.Run(ctx); err != nil {
 		logger.Error("服务退出", "error", err)
 		return 1
 	}

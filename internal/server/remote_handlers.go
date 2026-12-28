@@ -320,7 +320,7 @@ func (s *Server) execNodeRemoteGetConfigChannel(ctx context.Context, nodeID, cha
 	catalog := s.hub.sharedProfilesCatalog()
 	availableProfiles := make([]string, 0, len(catalog))
 	for _, p := range catalog {
-		if hubproto.NormalizeProvider(p.Provider) == ch || p.Provider == "" {
+		if hubproto.NormalizeProvider(p.Provider) == ch {
 			availableProfiles = append(availableProfiles, p.Name)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubclient"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
 )
@@ -23,14 +24,24 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	w.app.mu.Lock()
-	cfg := w.app.cfg
+	root := w.app.rootApp()
+	root.configFileMu.Lock()
+	root.mu.Lock()
+	cfg := root.cfg
 	oldHost := cfg.NodeHub.ServerHost
 	oldPort := cfg.NodeHub.ServerPort
 	oldMode := cfg.NodeHub.ConnectionMode
 	oldTLS := cfg.NodeHub.UseTLS
 	oldRegionKey := cfg.NodeHub.Region.Key()
 	oldEnabled := cfg.NodeHub.Enabled
+	cfgPath := root.configPath
+	root.mu.Unlock()
+
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			cfg = diskCfg
+		}
+	}
 
 	cfg.NodeHub.Enabled = r.FormValue("hub_enabled") == "1"
 	if strings.TrimSpace(cfg.NodeHub.NodeID) == "" {
@@ -71,15 +82,18 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 	cfg.NodeHub.SyncLists = syncLists
 	cfg.NodeHub.SyncBlacklist = syncLists
 	cfg.NodeHub.SyncExempt = syncLists
-	w.app.mu.Unlock()
 
-	if err := config.Save(w.app.configPath, cfg); err != nil {
-		w.redirect(rw, "节点对接配置保存失败："+err.Error())
-		return
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			root.configFileMu.Unlock()
+			w.redirect(rw, "节点对接配置保存失败："+err.Error())
+			return
+		}
 	}
-	w.app.mu.Lock()
-	w.app.cfg = cfg
-	w.app.mu.Unlock()
+	root.mu.Lock()
+	root.cfg = cfg
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
 
 	passcode := strings.TrimSpace(r.FormValue("passcode"))
 	if !cfg.NodeHub.Enabled {
@@ -121,6 +135,76 @@ func (w *webServer) handleHubConfig(rw http.ResponseWriter, r *http.Request) {
 	w.redirect(rw, "节点登记与对接配置已保存并同步到管理端。")
 }
 
+func (w *webServer) handleHubRegenerateID(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		if strings.Contains(r.Header.Get("Accept"), "application/json") {
+			writeWebJSON(rw, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "请使用 POST"})
+			return
+		}
+		w.redirect(rw, "请求方法无效。")
+		return
+	}
+	root := w.app.rootApp()
+	newID, hadToken, err := root.regenerateNodeID()
+	if err != nil {
+		if strings.Contains(r.Header.Get("Accept"), "application/json") {
+			writeWebJSON(rw, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		w.redirect(rw, "重新生成节点 ID 失败："+err.Error())
+		return
+	}
+	msg := fmt.Sprintf("已重新生成节点 ID：%s", newID)
+	if hadToken {
+		msg = fmt.Sprintf("已重新生成节点 ID（%s），已断开管理端并清除旧对接凭证；请使用对接口令重新配对，并在管理端手动移除旧节点记录。", newID)
+	}
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		writeWebJSON(rw, http.StatusOK, map[string]any{"ok": true, "node_id": newID, "had_token": hadToken, "message": msg})
+		return
+	}
+	w.redirect(rw, msg)
+}
+
+func (a *App) regenerateNodeID() (string, bool, error) {
+	root := a.rootApp()
+	root.configFileMu.Lock()
+	root.mu.Lock()
+	cfg := root.cfg
+	cfgPath := root.configPath
+	root.mu.Unlock()
+
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			cfg = diskCfg
+		}
+	}
+	hadToken := strings.TrimSpace(cfg.NodeHub.NodeToken) != ""
+	newID := config.RandomNodeID()
+	cfg.NodeHub.NodeID = newID
+	cfg.NodeHub.NodeToken = ""
+
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			root.configFileMu.Unlock()
+			return "", hadToken, err
+		}
+	}
+	root.mu.Lock()
+	root.cfg = cfg
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
+
+	if root.hubClient != nil {
+		root.hubClient.Disconnect()
+		root.hubClient.ClearSyncBaseline()
+	}
+	root.broadcastState()
+	if root.sysLogger != nil {
+		root.sysLogger.Info("已重新生成节点 ID 并清除旧对接凭证", "node_id", newID, "had_token", hadToken)
+	}
+	return newID, hadToken, nil
+}
+
 func (w *webServer) handleHubIPSources(rw http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.redirect(rw, "请求方法无效。")
@@ -128,23 +212,36 @@ func (w *webServer) handleHubIPSources(rw http.ResponseWriter, r *http.Request) 
 	}
 	_ = r.ParseForm()
 	selected := dedupTrimList(r.Form["selected_profiles"])
-	w.app.mu.Lock()
-	cfg := w.app.cfg
-	cfg.NodeHub.SelectedProfiles = selected
-	w.app.mu.Unlock()
-
-	if err := config.Save(w.app.configPath, cfg); err != nil {
-		w.redirect(rw, "保存管理端 IP 源选择失败："+err.Error())
-		return
+	root := w.app.rootApp()
+	root.configFileMu.Lock()
+	root.mu.Lock()
+	cfg := root.cfg
+	cfgPath := root.configPath
+	root.mu.Unlock()
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			cfg = diskCfg
+		}
 	}
-	w.app.mu.Lock()
-	w.app.cfg = cfg
-	w.app.mu.Unlock()
+	cfg.NodeHub.SelectedProfiles = selected
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			root.configFileMu.Unlock()
+			w.redirect(rw, "保存管理端 IP 源选择失败："+err.Error())
+			return
+		}
+	}
+	root.mu.Lock()
+	root.cfg = cfg
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
 
-	w.app.hubClient.PruneUnselectedCaches(selected)
-	w.app.hubClient.NotifyProfileUpdate()
-	if len(selected) > 0 {
-		w.app.hubClient.RequestIPSources(selected)
+	if w.app.hubClient != nil {
+		w.app.hubClient.PruneUnselectedCaches(hubclient.AllSelectedProfiles(cfg))
+		w.app.hubClient.NotifyProfileUpdate()
+		if len(selected) > 0 {
+			w.app.hubClient.RequestIPSources(selected)
+		}
 	}
 	w.app.broadcastState()
 	w.redirect(rw, fmt.Sprintf("已更新管理端 IP 源选择（共 %d 个配置），正在拉取最新 IP 资源。", len(selected)))
@@ -167,20 +264,32 @@ func (w *webServer) handleHubDisconnect(rw http.ResponseWriter, r *http.Request)
 	}
 	_ = r.ParseForm()
 	clearToken := r.FormValue("clear_token") == "1"
-	w.app.mu.Lock()
-	cfg := w.app.cfg
+	root := w.app.rootApp()
+	root.configFileMu.Lock()
+	root.mu.Lock()
+	cfg := root.cfg
+	cfgPath := root.configPath
+	root.mu.Unlock()
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			cfg = diskCfg
+		}
+	}
 	cfg.NodeHub.Enabled = false
 	if clearToken {
 		cfg.NodeHub.NodeToken = ""
 	}
-	w.app.mu.Unlock()
-	if err := config.Save(w.app.configPath, cfg); err != nil {
-		w.redirect(rw, "断开保存失败："+err.Error())
-		return
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			root.configFileMu.Unlock()
+			w.redirect(rw, "断开保存失败："+err.Error())
+			return
+		}
 	}
-	w.app.mu.Lock()
-	w.app.cfg = cfg
-	w.app.mu.Unlock()
+	root.mu.Lock()
+	root.cfg = cfg
+	root.mu.Unlock()
+	root.configFileMu.Unlock()
 	w.app.hubClient.Disconnect()
 	w.app.broadcastState()
 	if clearToken {
@@ -189,3 +298,4 @@ func (w *webServer) handleHubDisconnect(rw http.ResponseWriter, r *http.Request)
 	}
 	w.redirect(rw, "已暂停与管理端的对接。")
 }
+

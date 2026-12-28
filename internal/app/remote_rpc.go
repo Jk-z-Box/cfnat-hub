@@ -12,6 +12,7 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/cloudflare"
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hubclient"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 )
 
@@ -463,6 +464,10 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 }
 
 func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatch) error {
+	return a.applyChannelConfigPatch(ctx, patch, false)
+}
+
+func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPatch, allowSyncedLists bool) error {
 	a.mu.Lock()
 	next := a.cfg
 	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
@@ -741,10 +746,10 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 		next.DNS.LatencySyncInterval = config.Duration(d)
 	}
 
-	// Only edit 3-lists directly on standalone nodes (not synced with a region group).
+	// Edit 3-lists directly on standalone nodes, or from local Web UI when allowSyncedLists is true.
 	listsEdited := false
 	standalone := !next.NodeHub.SyncLists || !next.NodeHub.Region.IsSet()
-	if standalone && (patch.IPBlacklist != nil || patch.ExemptList != nil || patch.ForceTestList != nil) {
+	if (standalone || allowSyncedLists) && (patch.IPBlacklist != nil || patch.ExemptList != nil || patch.ForceTestList != nil) {
 		bl := append([]string(nil), oldBL...)
 		ex := append([]string(nil), oldEX...)
 		ft := append([]string(nil), oldFT...)
@@ -814,11 +819,28 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 	}
 	if a.hubClient != nil {
 		if selectedChanged {
-			a.hubClient.PruneUnselectedCaches(newSelected)
+			root.mu.Lock()
+			union := hubclient.AllSelectedProfiles(root.cfg)
+			root.mu.Unlock()
+			a.hubClient.PruneUnselectedCaches(union)
 		}
 		a.hubClient.NotifyProfileUpdate()
 		if selectedChanged && len(newSelected) > 0 {
 			a.hubClient.RequestIPSources(newSelected)
+		}
+		if listsEdited && allowSyncedLists && !standalone {
+			addBL, remBL := diffStringSlices(oldBL, next.IPBlacklist)
+			addFT, remFT := diffStringSlices(oldFT, next.PostPoolSpeedTest.ForceTestList)
+			addEX, remEX := diffStringSlices(oldEX, next.PostPoolSpeedTest.ExemptList)
+			a.reportListsPayload(hubproto.ListsReportPayload{
+				AddBlacklist:    addBL,
+				RemoveBlacklist: remBL,
+				AddForceTest:    addFT,
+				RemoveForceTest: remFT,
+				AddExempt:       addEX,
+				RemoveExempt:    remEX,
+				Manual:          true,
+			})
 		}
 	}
 	if listsEdited {
@@ -829,7 +851,13 @@ func (a *App) applyRemoteConfigPatch(ctx context.Context, patch RemoteConfigPatc
 		_, _ = a.applyBlacklistNow()
 	}
 	a.broadcastState()
-	a.logger.Info("已通过管理端远程更新节点配置")
+	if a.logger != nil {
+		if allowSyncedLists {
+			a.logger.Info("已通过节点 Web 面板更新通道配置")
+		} else {
+			a.logger.Info("已通过管理端远程更新节点配置")
+		}
+	}
 	return nil
 }
 
@@ -1074,6 +1102,15 @@ func (a *App) handleHubNodeRPC(ctx context.Context, req hubproto.NodeRPCRequestP
 				msg = "已恢复节点 TCP 转发"
 			}
 			return replyOK(map[string]any{"message": msg, "proxy_enabled": en})
+		case "clear_lists":
+			if err := target.clearManagedIPLists(ctx); err != nil {
+				return replyErr(err)
+			}
+			if a.hubClient != nil {
+				a.hubClient.ClearChannelSyncBaseline(ch)
+			}
+			target.broadcastState()
+			return replyOK(map[string]any{"message": fmt.Sprintf("已清空 %s 通道本机三个名单", hubproto.ProviderDisplayName(ch))})
 		case "restart":
 			requestPath := "/var/lib/cfnat/restart-request"
 			data := []byte(time.Now().UTC().Format(time.RFC3339Nano) + "\n")
@@ -1124,7 +1161,15 @@ func (a *App) buildRuntimeSnapshot(ctx context.Context, includeLogs bool) map[st
 		snap["proxy_stats"] = a.proxy.Stats()
 	}
 	if includeLogs {
-		snap["logs"] = readRecentNodeLogs(ctx, 100)
+		if a.logHub != nil {
+			lines := a.logHub.Snapshot(a.channelIDName())
+			if len(lines) > 150 {
+				lines = lines[len(lines)-150:]
+			}
+			snap["logs"] = lines
+		} else {
+			snap["logs"] = readRecentNodeLogs(ctx, 100)
+		}
 	}
 	return snap
 }

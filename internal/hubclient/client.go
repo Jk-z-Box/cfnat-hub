@@ -81,9 +81,10 @@ type Status struct {
 	AllowUpload          bool                      `json:"allow_upload"`
 	AllowDownload        bool                      `json:"allow_download"`
 	AllowIPSources       bool                      `json:"allow_ip_sources"`
-	AvailableProfiles    []hubproto.ProfileSummary `json:"available_profiles"`
-	SelectedProfiles     []string                  `json:"selected_profiles"`
-	CachedProfiles       map[string]int            `json:"cached_profiles,omitempty"`
+	AvailableProfiles       []hubproto.ProfileSummary `json:"available_profiles"`
+	SelectedProfiles        []string                  `json:"selected_profiles"`
+	ChannelSelectedProfiles map[string][]string       `json:"channel_selected_profiles,omitempty"`
+	CachedProfiles          map[string]int            `json:"cached_profiles,omitempty"`
 	Arch                 string                    `json:"arch,omitempty"`
 	InitSystem           string                    `json:"init_system,omitempty"`
 	OTAReady             bool                      `json:"ota_ready"`
@@ -399,9 +400,10 @@ func (c *Client) Status() Status {
 		AllowUpload:          c.nodeInfo.AllowUpload,
 		AllowDownload:        c.nodeInfo.AllowDownload,
 		AllowIPSources:       c.nodeInfo.AllowIPSources,
-		AvailableProfiles:    profiles,
-		SelectedProfiles:     append([]string(nil), cfg.SelectedProfiles...),
-		CachedProfiles:       cached,
+		AvailableProfiles:       profiles,
+		SelectedProfiles:        AllSelectedProfiles(c.cb.GetConfig()),
+		ChannelSelectedProfiles: channelSelectedProfilesMap(c.cb.GetConfig()),
+		CachedProfiles:          cached,
 		Arch:                 rt.Arch,
 		InitSystem:           rt.InitSystem,
 		OTAReady:             rt.OTAReady,
@@ -447,11 +449,52 @@ func (c *Client) SetStartupUpdateResult(st hubproto.NodeUpdateStatusPayload) {
 	}
 }
 
+// AllSelectedProfiles returns the deduplicated union of SelectedProfiles across all CDN channels.
+func AllSelectedProfiles(cfg config.Config) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	add := func(items []string) {
+		for _, name := range items {
+			n := strings.TrimSpace(name)
+			if n == "" {
+				continue
+			}
+			if _, ok := seen[n]; ok {
+				continue
+			}
+			seen[n] = struct{}{}
+			out = append(out, n)
+		}
+	}
+	add(cfg.NodeHub.SelectedProfiles)
+	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		if cfg.Channels != nil && cfg.Channels[ch] != nil {
+			add(cfg.Channels[ch].SelectedProfiles)
+		}
+	}
+	return out
+}
+
+func channelSelectedProfilesMap(cfg config.Config) map[string][]string {
+	out := map[string][]string{
+		hubproto.ProviderCloudflare: append([]string(nil), cfg.NodeHub.SelectedProfiles...),
+	}
+	for _, ch := range []string{hubproto.ProviderCloudFront, hubproto.ProviderGcore} {
+		if cfg.Channels != nil && cfg.Channels[ch] != nil {
+			out[ch] = append([]string(nil), cfg.Channels[ch].SelectedProfiles...)
+		} else {
+			out[ch] = []string{}
+		}
+	}
+	return out
+}
+
 func (c *Client) cachedProfileCounts(nh config.NodeHubConfig) map[string]int {
+	_ = nh
 	cfg := c.cb.GetConfig()
 	dir := config.HubSourcesDir(cfg)
 	out := make(map[string]int)
-	for _, name := range nh.SelectedProfiles {
+	for _, name := range AllSelectedProfiles(cfg) {
 		data, err := os.ReadFile(filepath.Join(dir, profileSlug(name)+".txt"))
 		if err != nil {
 			continue
@@ -550,6 +593,31 @@ func (c *Client) ClearSyncBaseline() {
 	_ = os.Remove(c.syncStatePath())
 }
 
+// ClearChannelSyncBaseline clears only a single CDN channel's sync baseline and pending offline reports.
+func (c *Client) ClearChannelSyncBaseline(ch string) {
+	p := hubproto.NormalizeProvider(ch)
+	c.mu.Lock()
+	if p == hubproto.ProviderCloudflare {
+		channels := c.syncState.Channels
+		c.syncState = SyncState{Channels: channels}
+	} else if c.syncState.Channels != nil {
+		delete(c.syncState.Channels, p)
+	}
+	if len(c.pendingReps) > 0 {
+		kept := make([]hubproto.ListsReportPayload, 0, len(c.pendingReps))
+		for _, rep := range c.pendingReps {
+			if hubproto.NormalizeProvider(rep.Channel) != p {
+				kept = append(kept, rep)
+			}
+		}
+		c.pendingReps = kept
+		c.savePendingReportsLocked()
+	}
+	toSave := c.syncState
+	c.mu.Unlock()
+	_ = c.saveSyncState(toSave)
+}
+
 func (c *Client) sendEnvelope(msgType string, payload any) bool {
 	data, err := hubproto.Encode(msgType, payload)
 	if err != nil {
@@ -587,10 +655,23 @@ func (c *Client) SendLiveRuntimeMulti(channel string, data json.RawMessage, chan
 
 // SendLiveLogs pushes a batch of real-time log lines without blocking critical hub messages.
 func (c *Client) SendLiveLogs(lines []string, reset bool) bool {
+	return c.SendLiveLogsChannel("", lines, reset)
+}
+
+// SendLiveLogsChannel pushes a channel-tagged batch of real-time log lines.
+func (c *Client) SendLiveLogsChannel(channel string, lines []string, reset bool) bool {
 	if len(lines) == 0 && !reset {
 		return true
 	}
-	return c.sendEnvelope(hubproto.TypeNodeLogPush, hubproto.NodeLogPushPayload{Lines: lines, Reset: reset})
+	ch := ""
+	if strings.TrimSpace(channel) != "" {
+		ch = hubproto.NormalizeLogChannel(channel)
+	}
+	return c.sendEnvelope(hubproto.TypeNodeLogPush, hubproto.NodeLogPushPayload{
+		Channel: ch,
+		Lines:   lines,
+		Reset:   reset,
+	})
 }
 
 // ReportPayload sends a full 3-list report payload, persisting it to disk if offline.
@@ -655,7 +736,7 @@ func (c *Client) NotifyProfileUpdate() {
 		MinMBps:              fullCfg.PostPoolSpeedTest.MinMBps,
 		SpeedMode:            fullCfg.SpeedTest.Mode,
 		SpeedStreams:         fullCfg.SpeedTest.Streams,
-		SubscribedProfiles:   cfg.SelectedProfiles,
+		SubscribedProfiles:   AllSelectedProfiles(fullCfg),
 		LastRegionKey:        st.LastRegionKey,
 		LastBlacklistResetAt: st.BlacklistResetAt,
 		LastForceTestResetAt: st.ForceTestResetAt,
@@ -701,8 +782,8 @@ func (c *Client) SyncNow() {
 			})
 		}
 	}
-	if len(cfg.SelectedProfiles) > 0 {
-		c.RequestIPSources(cfg.SelectedProfiles)
+	if allProfiles := AllSelectedProfiles(c.cb.GetConfig()); len(allProfiles) > 0 {
+		c.RequestIPSources(allProfiles)
 	}
 }
 
@@ -921,7 +1002,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		SpeedMode:            c.cb.GetConfig().SpeedTest.Mode,
 		SpeedStreams:         c.cb.GetConfig().SpeedTest.Streams,
 		AuthHMAC:                hubproto.ComputeAuthHMAC(secret, ch.Nonce, cfg.NodeID),
-		SubscribedProfiles:      cfg.SelectedProfiles,
+		SubscribedProfiles:      AllSelectedProfiles(c.cb.GetConfig()),
 		LastRegionKey:           syncSt.LastRegionKey,
 		LastBlacklistResetAt:    syncSt.BlacklistResetAt,
 		LastForceTestResetAt:    syncSt.ForceTestResetAt,

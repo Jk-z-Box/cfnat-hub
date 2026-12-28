@@ -27,15 +27,28 @@ func (a *App) ensureNodeIdentity() {
 }
 
 func (a *App) saveHubToken(token string) error {
-	a.mu.Lock()
-	cfg := a.cfg
-	cfg.NodeHub.NodeToken = strings.TrimSpace(token)
-	a.cfg = cfg
-	a.mu.Unlock()
-	if a.configPath == "" {
-		return nil
+	root := a.rootApp()
+	root.configFileMu.Lock()
+	defer root.configFileMu.Unlock()
+	root.mu.Lock()
+	cfg := root.cfg
+	cfgPath := root.configPath
+	root.mu.Unlock()
+	if cfgPath != "" {
+		if diskCfg, err := config.Load(cfgPath); err == nil {
+			cfg = diskCfg
+		}
 	}
-	return config.Save(a.configPath, cfg)
+	cfg.NodeHub.NodeToken = strings.TrimSpace(token)
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, cfg); err != nil {
+			return err
+		}
+	}
+	root.mu.Lock()
+	root.cfg = cfg
+	root.mu.Unlock()
+	return nil
 }
 
 func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.RegionListsSyncPayload) error {
@@ -99,7 +112,7 @@ func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.Region
 	}
 	if blChanged || ftChanged || exChanged {
 		if err := root.persistChannelConfigToDisk(ch, cfg); err != nil {
-			target.logger.Warn("写入同步三表名单到配置失败", "channel", ch, "error", err)
+			target.logger.Warn("写入同步三表名单到配置失败", "error", err)
 		}
 	}
 	if blChanged {
@@ -110,7 +123,6 @@ func (a *App) applyHubSyncLists(ctx context.Context, syncPayload hubproto.Region
 	}
 	target.broadcastState()
 	target.logger.Info("已同步管理端地区三表名单",
-		"channel", ch,
 		"region", syncPayload.RegionKey,
 		"version", syncPayload.Version,
 		"blacklist", len(newBL),

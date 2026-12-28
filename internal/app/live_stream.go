@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"os/exec"
@@ -20,15 +19,18 @@ const (
 )
 
 type nodeLiveWatch struct {
-	mu            sync.Mutex
-	watchChannel  string
-	runtimeCancel context.CancelFunc
-	logsCancel    context.CancelFunc
-	leaseTimer    *time.Timer
+	mu              sync.Mutex
+	runtimeChannels map[string]bool
+	logCancels      map[string]context.CancelFunc
+	runtimeCancel   context.CancelFunc
+	leaseTimer      *time.Timer
 }
 
 func newNodeLiveWatch() *nodeLiveWatch {
-	return &nodeLiveWatch{}
+	return &nodeLiveWatch{
+		runtimeChannels: make(map[string]bool),
+		logCancels:      make(map[string]context.CancelFunc),
+	}
 }
 
 func (w *nodeLiveWatch) stopAllLocked() {
@@ -40,9 +42,10 @@ func (w *nodeLiveWatch) stopAllLocked() {
 		w.runtimeCancel()
 		w.runtimeCancel = nil
 	}
-	if w.logsCancel != nil {
-		w.logsCancel()
-		w.logsCancel = nil
+	w.runtimeChannels = make(map[string]bool)
+	for ch, cancel := range w.logCancels {
+		cancel()
+		delete(w.logCancels, ch)
 	}
 }
 
@@ -52,10 +55,10 @@ func (a *App) handleHubWatchControl(ctrl hubproto.NodeWatchControlPayload) {
 	}
 	w := a.liveWatch
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	if !ctrl.Runtime && !ctrl.Logs {
 		w.stopAllLocked()
+		w.mu.Unlock()
 		return
 	}
 
@@ -77,59 +80,119 @@ func (a *App) handleHubWatchControl(ctrl hubproto.NodeWatchControlPayload) {
 		baseCtx = context.Background()
 	}
 
-	if ctrl.Channel != "" {
-		w.watchChannel = hubproto.NormalizeProvider(ctrl.Channel)
-	} else if w.watchChannel == "" {
-		w.watchChannel = hubproto.ProviderCloudflare
+	// Build desired runtime channels set.
+	desiredRT := make(map[string]bool)
+	if ctrl.Runtime {
+		if len(ctrl.Channels) > 0 {
+			for _, ch := range ctrl.Channels {
+				desiredRT[hubproto.NormalizeProvider(ch)] = true
+			}
+		} else {
+			desiredRT[hubproto.NormalizeProvider(ctrl.Channel)] = true
+		}
 	}
 
+	var newlyAddedRT []string
 	if ctrl.Runtime {
+		for ch := range desiredRT {
+			if !w.runtimeChannels[ch] {
+				newlyAddedRT = append(newlyAddedRT, ch)
+			}
+		}
+		w.runtimeChannels = desiredRT
 		if w.runtimeCancel == nil {
 			rctx, cancel := context.WithCancel(baseCtx)
 			w.runtimeCancel = cancel
 			go a.runLiveRuntimeStream(rctx)
 		}
-	} else if w.runtimeCancel != nil {
-		w.runtimeCancel()
-		w.runtimeCancel = nil
+	} else {
+		w.runtimeChannels = make(map[string]bool)
+		if w.runtimeCancel != nil {
+			w.runtimeCancel()
+			w.runtimeCancel = nil
+		}
 	}
 
+	// Build desired log channels set.
+	desiredLogs := make(map[string]bool)
 	if ctrl.Logs {
-		if w.logsCancel == nil {
-			lctx, cancel := context.WithCancel(baseCtx)
-			w.logsCancel = cancel
-			go a.runLiveLogStream(lctx)
+		if len(ctrl.LogChannels) > 0 {
+			for _, ch := range ctrl.LogChannels {
+				desiredLogs[hubproto.NormalizeLogChannel(ch)] = true
+			}
+		} else if strings.TrimSpace(ctrl.LogChannel) != "" {
+			desiredLogs[hubproto.NormalizeLogChannel(ctrl.LogChannel)] = true
+		} else {
+			desiredLogs[hubproto.NormalizeLogChannel(ctrl.Channel)] = true
 		}
-	} else if w.logsCancel != nil {
-		w.logsCancel()
-		w.logsCancel = nil
+	}
+
+	// Stop removed log channel streams.
+	for ch, cancel := range w.logCancels {
+		if !desiredLogs[ch] {
+			cancel()
+			delete(w.logCancels, ch)
+		}
+	}
+	// Start newly added log channel streams.
+	for ch := range desiredLogs {
+		if _, exists := w.logCancels[ch]; exists {
+			continue
+		}
+		lctx, cancel := context.WithCancel(baseCtx)
+		w.logCancels[ch] = cancel
+		go a.runLiveChannelLogStream(lctx, ch)
+	}
+	w.mu.Unlock()
+
+	// Immediately push snapshots for newly subscribed runtime channels so tab switch is instant.
+	for _, ch := range newlyAddedRT {
+		go a.pushLiveRuntimeChannelNow(baseCtx, ch)
 	}
 }
 
-func (a *App) pushLiveRuntimeNow(ctx context.Context) bool {
+func (a *App) pushLiveRuntimeChannelNow(ctx context.Context, ch string) bool {
 	if a.hubClient == nil {
 		return false
 	}
-	ch := hubproto.ProviderCloudflare
-	if a.liveWatch != nil {
-		a.liveWatch.mu.Lock()
-		if a.liveWatch.watchChannel != "" {
-			ch = a.liveWatch.watchChannel
-		}
-		a.liveWatch.mu.Unlock()
-	}
-	target := a.channel(ch)
+	p := hubproto.NormalizeProvider(ch)
+	target := a.channel(p)
 	snap := target.buildRuntimeSnapshot(ctx, false)
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return false
 	}
-	return a.hubClient.SendLiveRuntimeMulti(ch, raw, a.channelsSummaryJSONMap())
+	return a.hubClient.SendLiveRuntimeMulti(p, raw, a.channelsSummaryJSONMap())
+}
+
+func (a *App) pushAllWatchedRuntimes(ctx context.Context) {
+	if a.liveWatch == nil || a.hubClient == nil {
+		return
+	}
+	a.liveWatch.mu.Lock()
+	channels := make([]string, 0, len(a.liveWatch.runtimeChannels))
+	for ch := range a.liveWatch.runtimeChannels {
+		channels = append(channels, ch)
+	}
+	a.liveWatch.mu.Unlock()
+	if len(channels) == 0 {
+		return
+	}
+	summaries := a.channelsSummaryJSONMap()
+	for _, ch := range channels {
+		target := a.channel(ch)
+		snap := target.buildRuntimeSnapshot(ctx, false)
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			continue
+		}
+		a.hubClient.SendLiveRuntimeMulti(ch, raw, summaries)
+	}
 }
 
 func (a *App) runLiveRuntimeStream(ctx context.Context) {
 	seq := a.stateSequence()
-	a.pushLiveRuntimeNow(ctx)
+	a.pushAllWatchedRuntimes(ctx)
 	lastPush := time.Now()
 
 	for ctx.Err() == nil {
@@ -148,78 +211,35 @@ func (a *App) runLiveRuntimeStream(ctx context.Context) {
 			}
 			seq = a.stateSequence()
 		}
-		a.pushLiveRuntimeNow(ctx)
+		a.pushAllWatchedRuntimes(ctx)
 		lastPush = time.Now()
 	}
 }
 
-func (a *App) runLiveLogStream(ctx context.Context) {
+func (a *App) runLiveChannelLogStream(ctx context.Context, ch string) {
 	if a.hubClient == nil {
 		return
 	}
-	var cmd *exec.Cmd
-	filterOpenWrt := false
-	if _, err := exec.LookPath("journalctl"); err == nil {
-		cmd = exec.CommandContext(ctx, "journalctl", "-u", "cfnat", "-n", "100", "-f", "-o", "short-iso", "--no-pager")
-	} else if _, err := exec.LookPath("logread"); err == nil {
-		filterOpenWrt = true
-		if out, err := exec.CommandContext(ctx, "logread").Output(); err == nil {
-			lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-			matched := make([]string, 0, 100)
-			for _, line := range lines {
-				if isCFNatOpenWrtLogLine(line) {
-					matched = append(matched, line)
-					if len(matched) > 100 {
-						matched = matched[1:]
-					}
-				}
-			}
-			a.hubClient.SendLiveLogs(matched, true)
+	norm := hubproto.NormalizeLogChannel(ch)
+	if a.logHub == nil {
+		// Fallback only if constructed without logHub (e.g. legacy tests).
+		if _, err := exec.LookPath("journalctl"); err != nil {
+			a.hubClient.SendLiveLogsChannel(norm, []string{"日志中心未初始化"}, true)
+		} else {
+			a.hubClient.SendLiveLogsChannel(norm, []string{"通道实时日志缓冲未启用"}, true)
 		}
-		cmd = exec.CommandContext(ctx, "logread", "-f")
-	} else {
-		a.hubClient.SendLiveLogs([]string{"未找到 journalctl 或 logread，无法实时读取日志"}, true)
 		<-ctx.Done()
 		return
 	}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		a.hubClient.SendLiveLogs([]string{"读取实时日志失败: " + err.Error()}, true)
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		a.hubClient.SendLiveLogs([]string{"启动实时日志失败: " + err.Error()}, true)
-		return
-	}
-	defer func() {
-		_ = cmd.Wait()
-	}()
+	snap, updates, unsub := a.logHub.Subscribe(norm)
+	defer unsub()
+	a.hubClient.SendLiveLogsChannel(norm, snap, true)
 
-	lineCh := make(chan string, 256)
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			if filterOpenWrt && !isCFNatOpenWrtLogLine(line) {
-				continue
-			}
-			select {
-			case lineCh <- line:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	isReset := !filterOpenWrt
 	batch := make([]string, 0, liveLogMaxBatchLines)
 	var flushTimer *time.Timer
 	var flushC <-chan time.Time
-	lastPush := time.Time{}
+	lastPush := time.Now()
 
 	stopTimer := func() {
 		if flushTimer != nil {
@@ -230,13 +250,12 @@ func (a *App) runLiveLogStream(ctx context.Context) {
 	}
 	flush := func() {
 		stopTimer()
-		if len(batch) == 0 && !isReset {
+		if len(batch) == 0 {
 			return
 		}
 		out := make([]string, len(batch))
 		copy(out, batch)
-		a.hubClient.SendLiveLogs(out, isReset)
-		isReset = false
+		a.hubClient.SendLiveLogsChannel(norm, out, false)
 		batch = batch[:0]
 		lastPush = time.Now()
 	}
@@ -246,20 +265,13 @@ func (a *App) runLiveLogStream(ctx context.Context) {
 		case <-ctx.Done():
 			stopTimer()
 			return
-		case line := <-lineCh:
-			if isReset {
-				batch = append(batch, line)
-				if len(batch) >= 100 {
-					flush()
-				} else if flushTimer == nil {
-					flushTimer = time.NewTimer(liveLogCoalesceWindow)
-					flushC = flushTimer.C
-				}
-				continue
+		case line, ok := <-updates:
+			if !ok {
+				flush()
+				return
 			}
-			// Leading-edge 0ms delivery when idle; 30ms burst-batching under high log volume.
 			if len(batch) == 0 && time.Since(lastPush) >= liveLogCoalesceWindow {
-				a.hubClient.SendLiveLogs([]string{line}, false)
+				a.hubClient.SendLiveLogsChannel(norm, []string{line}, false)
 				lastPush = time.Now()
 				continue
 			}
@@ -276,9 +288,6 @@ func (a *App) runLiveLogStream(ctx context.Context) {
 			}
 		case <-flushC:
 			flush()
-		case <-readDone:
-			flush()
-			return
 		}
 	}
 }

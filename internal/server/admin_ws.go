@@ -28,6 +28,7 @@ type adminWSClient struct {
 	done         chan struct{}
 	once         sync.Once
 	watchNodeID  string
+	watchChannel string
 	watchRuntime bool
 	watchLogs    bool
 }
@@ -156,20 +157,22 @@ func (h *adminWSHub) syncNodeWatch(nodeID string) {
 	if nodeID == "" || h.srv == nil || h.srv.hub == nil {
 		return
 	}
-	var needRuntime, needLogs bool
+	rtSet := make(map[string]bool)
+	logSet := make(map[string]bool)
 	h.mu.Lock()
 	for c := range h.clients {
-		if c.watchNodeID == nodeID {
-			if c.watchRuntime {
-				needRuntime = true
-			}
-			if c.watchLogs {
-				needLogs = true
-			}
+		if c.watchNodeID != nodeID {
+			continue
+		}
+		if c.watchRuntime {
+			rtSet[hubproto.NormalizeProvider(c.watchChannel)] = true
+		}
+		if c.watchLogs {
+			logSet[hubproto.NormalizeLogChannel(c.watchChannel)] = true
 		}
 	}
 	h.mu.Unlock()
-	if !needRuntime && !needLogs {
+	if len(rtSet) == 0 && len(logSet) == 0 {
 		h.srv.hub.sendWatchControl(nodeID, hubproto.NodeWatchControlPayload{})
 		return
 	}
@@ -177,10 +180,32 @@ func (h *adminWSHub) syncNodeWatch(nodeID string) {
 	if !ok || !node.Enabled || !node.HasCapability(hubproto.CapLiveStream) {
 		return
 	}
+	rtChs := make([]string, 0, len(rtSet))
+	for ch := range rtSet {
+		rtChs = append(rtChs, ch)
+	}
+	logChs := make([]string, 0, len(logSet))
+	for ch := range logSet {
+		logChs = append(logChs, ch)
+	}
+	primary := ""
+	if len(rtChs) > 0 {
+		primary = rtChs[0]
+	} else if len(logChs) > 0 {
+		primary = logChs[0]
+	}
+	primaryLog := ""
+	if len(logChs) > 0 {
+		primaryLog = logChs[0]
+	}
 	h.srv.hub.sendWatchControl(nodeID, hubproto.NodeWatchControlPayload{
-		Runtime: needRuntime,
-		Logs:    needLogs,
-		TTLSec:  90,
+		Channel:     primary,
+		Channels:    rtChs,
+		LogChannel:  primaryLog,
+		LogChannels: logChs,
+		Runtime:     len(rtChs) > 0,
+		Logs:        len(logChs) > 0,
+		TTLSec:      90,
 	})
 }
 
@@ -238,28 +263,46 @@ func (h *adminWSHub) OnNodeConnectionChanged(nodeID string, online bool) {
 	}
 }
 
-func (h *adminWSHub) PushNodeRuntime(nodeID string, raw json.RawMessage) {
+func (h *adminWSHub) PushNodeRuntime(nodeID, channel string, raw json.RawMessage, channels map[string]json.RawMessage) {
 	if nodeID == "" || len(raw) == 0 {
 		return
 	}
+	ch := hubproto.NormalizeProvider(channel)
 	msg, err := json.Marshal(map[string]any{
-		"type":    "node_runtime",
-		"node_id": nodeID,
-		"data":    raw,
+		"type":     "node_runtime",
+		"node_id":  nodeID,
+		"channel":  ch,
+		"data":     raw,
+		"channels": channels,
 	})
 	if err != nil {
 		return
 	}
+	summaryMsg, _ := json.Marshal(map[string]any{
+		"type":     "node_channels",
+		"node_id":  nodeID,
+		"channels": channels,
+	})
 	var targets []*adminWSClient
+	var summaryTargets []*adminWSClient
 	h.mu.Lock()
 	for c := range h.clients {
 		if c.watchNodeID == nodeID && c.watchRuntime {
-			targets = append(targets, c)
+			if c.watchChannel == "" || hubproto.NormalizeProvider(c.watchChannel) == ch {
+				targets = append(targets, c)
+			} else if len(channels) > 0 {
+				summaryTargets = append(summaryTargets, c)
+			}
 		}
 	}
 	h.mu.Unlock()
 	for _, c := range targets {
 		c.enqueue(msg)
+	}
+	if len(summaryMsg) > 0 {
+		for _, c := range summaryTargets {
+			c.enqueue(summaryMsg)
+		}
 	}
 }
 
@@ -267,9 +310,14 @@ func (h *adminWSHub) PushNodeLogs(nodeID string, payload hubproto.NodeLogPushPay
 	if nodeID == "" || (len(payload.Lines) == 0 && !payload.Reset) {
 		return
 	}
+	ch := ""
+	if strings.TrimSpace(payload.Channel) != "" {
+		ch = hubproto.NormalizeLogChannel(payload.Channel)
+	}
 	msg, err := json.Marshal(map[string]any{
 		"type":    "node_logs",
 		"node_id": nodeID,
+		"channel": ch,
 		"data":    payload,
 	})
 	if err != nil {
@@ -279,7 +327,9 @@ func (h *adminWSHub) PushNodeLogs(nodeID string, payload hubproto.NodeLogPushPay
 	h.mu.Lock()
 	for c := range h.clients {
 		if c.watchNodeID == nodeID && c.watchLogs {
-			targets = append(targets, c)
+			if ch == "" || hubproto.NormalizeLogChannel(c.watchChannel) == ch {
+				targets = append(targets, c)
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -677,14 +727,22 @@ func (s *Server) handleAdminWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			newNodeID := strings.TrimSpace(req.NodeID)
+			watchCh := ""
+			if req.Logs {
+				watchCh = hubproto.NormalizeLogChannel(req.Channel)
+			} else {
+				watchCh = hubproto.NormalizeProvider(req.Channel)
+			}
 			s.adminWS.mu.Lock()
 			oldNodeID := client.watchNodeID
 			if newNodeID != "" && (req.Runtime || req.Logs) {
 				client.watchNodeID = newNodeID
+				client.watchChannel = watchCh
 				client.watchRuntime = req.Runtime
 				client.watchLogs = req.Logs
 			} else {
 				client.watchNodeID = ""
+				client.watchChannel = ""
 				client.watchRuntime = false
 				client.watchLogs = false
 			}
