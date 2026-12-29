@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
@@ -135,6 +136,70 @@ func (d ProbeDeps) binPath() string {
 	return defaultBinaryPath
 }
 
+func procInterfacesFallback(deps ProbeDeps) ([]NetIfaceSnapshot, error) {
+	byName := make(map[string]*NetIfaceSnapshot)
+	ensure := func(name string) *NetIfaceSnapshot {
+		s, ok := byName[name]
+		if !ok {
+			s = &NetIfaceSnapshot{Name: name, Up: true}
+			if rawFlags, err := deps.readFile("/sys/class/net/" + name + "/flags"); err == nil {
+				val := strings.TrimPrefix(strings.TrimSpace(string(rawFlags)), "0x")
+				if f, perr := strconv.ParseUint(val, 16, 64); perr == nil {
+					s.Up = f&0x1 != 0 // IFF_UP
+				}
+			}
+			byName[name] = s
+		}
+		return s
+	}
+
+	if entries, err := os.ReadDir(deps.path("/sys/class/net")); err == nil {
+		for _, e := range entries {
+			if e.Name() != "" {
+				ensure(e.Name())
+			}
+		}
+	}
+
+	if rawV6, err := deps.readFile("/proc/net/if_inet6"); err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(rawV6))
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 6 {
+				continue
+			}
+			hexAddr, iface := fields[0], fields[5]
+			b, herr := hex.DecodeString(hexAddr)
+			if herr != nil || len(b) != 16 {
+				continue
+			}
+			var arr [16]byte
+			copy(arr[:], b)
+			addr := netip.AddrFrom16(arr).Unmap()
+			s := ensure(iface)
+			s.Addrs = append(s.Addrs, addr)
+		}
+	}
+
+	if len(byName) == 0 {
+		return nil, fmt.Errorf("无法枚举网卡（netlink 与 /proc/net/if_inet6 均不可用）")
+	}
+	out := make([]NetIfaceSnapshot, 0, len(byName))
+	for _, s := range byName {
+		out = append(out, *s)
+	}
+	return out, nil
+}
+
+func (d ProbeDeps) listInterfaces() ([]NetIfaceSnapshot, error) {
+	if d.Interfaces != nil {
+		if ifaces, err := d.Interfaces(); err == nil && len(ifaces) > 0 {
+			return ifaces, nil
+		}
+	}
+	return procInterfacesFallback(d)
+}
+
 // QuickIPv6Ready performs a fast, subprocess-free check indicating whether the host currently
 // has at least one public global unicast IPv6 address AND a ::/0 default route on a non-virtual interface.
 func QuickIPv6Ready() bool {
@@ -143,7 +208,7 @@ func QuickIPv6Ready() bool {
 
 // QuickIPv6ReadyWithDeps is the testable core of QuickIPv6Ready.
 func QuickIPv6ReadyWithDeps(deps ProbeDeps) bool {
-	ifaces, err := deps.Interfaces()
+	ifaces, err := deps.listInterfaces()
 	if err != nil {
 		return false
 	}
@@ -200,7 +265,7 @@ func Probe(deps ProbeDeps, targetIface string) HostIPv6Status {
 		defaultIface = parseDefaultV4Iface(rawRoute)
 	}
 
-	ifaces, _ := deps.Interfaces()
+	ifaces, _ := deps.listInterfaces()
 	for _, ifi := range ifaces {
 		if IsVirtualIface(ifi.Name) {
 			continue

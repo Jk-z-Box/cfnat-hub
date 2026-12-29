@@ -338,3 +338,40 @@ func TestEnableAndRollbackNetplanAndNetworkd(t *testing.T) {
 		t.Fatalf("expected networkd drop-in removed on rollback")
 	}
 }
+
+func TestProcInterfacesFallbackUnderSandbox(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "/run/systemd/system/.keep", "")
+	mustWrite(t, root, "/proc/net/route", defaultRouteV4("ens18"))
+	mustWrite(t, root, "/proc/net/ipv6_route", defaultRouteV6("ens18"))
+	mustWrite(t, root, "/proc/net/if_inet6",
+		"fe80000000000000be2411fffe98fdd4 02 40 20 80    ens18\n"+
+			"24088256e281013f16d30000000005be 02 80 00 00    ens18\n"+
+			"fd7a115ca1e00000000000009a38b518 03 80 00 80 tailscale0\n")
+	mustWrite(t, root, "/sys/class/net/ens18/flags", "0x1003\n")
+	mustWrite(t, root, "/sys/class/net/tailscale0/flags", "0x1091\n")
+
+	deps := ProbeDeps{
+		RootDir: root,
+		LookPath: func(file string) (string, error) {
+			if file == "ifup" || file == "dhcpcd" {
+				return "/usr/sbin/" + file, nil
+			}
+			return "", errors.New("not found")
+		},
+		Interfaces: func() ([]NetIfaceSnapshot, error) {
+			return nil, errors.New("route ip+net: netlinkrib: address family not supported by protocol")
+		},
+		Geteuid: func() int { return 1000 },
+	}
+	if !QuickIPv6ReadyWithDeps(deps) {
+		t.Fatalf("expected QuickIPv6ReadyWithDeps to succeed via /proc/net/if_inet6 fallback")
+	}
+	st := Probe(deps, "")
+	if !st.IPv6Ready || !st.HasGlobalIPv6 || st.DefaultIface != "ens18" {
+		t.Fatalf("expected IPv6Ready=true via fallback, got %+v", st)
+	}
+	if len(st.GlobalAddrs) != 1 || st.GlobalAddrs[0] != "2408:8256:e281:13f:16d3::5be" {
+		t.Fatalf("unexpected GlobalAddrs: %+v", st.GlobalAddrs)
+	}
+}
