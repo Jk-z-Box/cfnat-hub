@@ -26,6 +26,8 @@ WEB_RESTART_SERVICE_FILE="/etc/systemd/system/cfnat-web-restart.service"
 WEB_RESTART_PATH_FILE="/etc/systemd/system/cfnat-web-restart.path"
 HUB_UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-hub-update.service"
 HUB_UPDATE_PATH_FILE="/etc/systemd/system/cfnat-hub-update.path"
+HUB_NET_SERVICE_FILE="/etc/systemd/system/cfnat-hub-net.service"
+HUB_NET_PATH_FILE="/etc/systemd/system/cfnat-hub-net.path"
 
 die() { echo "错误: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
@@ -345,10 +347,31 @@ Unit=cfnat-hub-update.service
 WantedBy=multi-user.target
 EOF
 
+  cat > "${HUB_NET_SERVICE_FILE}" <<EOF
+[Unit]
+Description=Apply cfnat-hub host IPv6 network request safely
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALL_BIN} host-net apply-request
+EOF
+
+  cat > "${HUB_NET_PATH_FILE}" <<EOF
+[Unit]
+Description=Watch cfnat-hub host IPv6 network request
+
+[Path]
+PathExists=${STATE_DIR}/net-action-request
+Unit=cfnat-hub-net.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   systemctl daemon-reload
-  systemctl enable cfnat.service cfnat-web-restart.path cfnat-hub-update.path >/dev/null 2>&1 || true
+  systemctl enable cfnat.service cfnat-web-restart.path cfnat-hub-update.path cfnat-hub-net.path >/dev/null 2>&1 || true
   systemctl restart cfnat.service
-  systemctl restart cfnat-web-restart.path cfnat-hub-update.path >/dev/null 2>&1 || true
+  systemctl restart cfnat-web-restart.path cfnat-hub-update.path cfnat-hub-net.path >/dev/null 2>&1 || true
 else
   cat > "${OPENWRT_SERVICE_FILE}" <<'EOF'
 #!/bin/sh /etc/rc.common

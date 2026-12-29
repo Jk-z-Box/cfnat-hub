@@ -363,6 +363,7 @@ func (s *Server) execNodeRemoteGetConfigChannel(ctx context.Context, nodeID, cha
 		"available_profiles":  availableProfiles,
 		"multi_cdn_capable":     node.HasCapability(hubproto.CapMultiCDN),
 		"cloudfront_v6_capable": node.HasCapability(hubproto.CapCloudFrontV6),
+		"host_ipv6_ready":       node.HostIPv6Ready,
 		"config":                json.RawMessage(resp.Data),
 	}, http.StatusOK, nil
 }

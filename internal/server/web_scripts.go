@@ -1075,7 +1075,14 @@ async function loadRNConfig() {
     _rnStandaloneLists = _rnSchemaVer >= 2 && !isSynced;
 
     document.getElementById('rn-sub').textContent = '地区：' + (d.region_label || '未设置') + ' · ID：' + d.node_id + (_rnManaged.size ? ' · ' + _rnManaged.size + ' 项字段已由地区统一托管' : '');
-    if (_rnManaged.size) showRNBanner('warn', '带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
+    const rnWarns = [];
+    if (reqCh === 'cloudfront_v6' && d.host_ipv6_ready === false) {
+      rnWarns.push('该节点当前未获取公网 IPv6，请在节点本地控制台「系统与全局设置 → 主机 IPv6 网络」或宿主机终端开启 IPv6 后再启用本通道。');
+    }
+    if (_rnManaged.size) {
+      rnWarns.push('带灰色锁定态的字段正由所属地区「统一节点配置」托管，如需单独调整请前往三表名单修改地区策略或关闭该节点的「地区策略」开关。');
+    }
+    if (rnWarns.length) showRNBanner('warn', rnWarns.join(' '));
     else showRNBanner('', '');
 
     _rnChannelEnabled = c.enabled !== false;

@@ -19,6 +19,8 @@ WEB_RESTART_SERVICE_FILE="/etc/systemd/system/cfnat-web-restart.service"
 WEB_RESTART_PATH_FILE="/etc/systemd/system/cfnat-web-restart.path"
 HUB_UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-hub-update.service"
 HUB_UPDATE_PATH_FILE="/etc/systemd/system/cfnat-hub-update.path"
+HUB_NET_SERVICE_FILE="/etc/systemd/system/cfnat-hub-net.service"
+HUB_NET_PATH_FILE="/etc/systemd/system/cfnat-hub-net.path"
 UPDATE_SERVICE_FILE="/etc/systemd/system/cfnat-update.service"
 UPDATE_TIMER_FILE="/etc/systemd/system/cfnat-update.timer"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -648,6 +650,27 @@ Unit=cfnat-hub-update.service
 WantedBy=multi-user.target
 EOF
 
+cat > "${HUB_NET_SERVICE_FILE}" <<'EOF'
+[Unit]
+Description=Apply cfnat-hub host IPv6 network request safely
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cfnat host-net apply-request
+EOF
+
+cat > "${HUB_NET_PATH_FILE}" <<'EOF'
+[Unit]
+Description=Watch cfnat-hub host IPv6 network request
+
+[Path]
+PathExists=/var/lib/cfnat/net-action-request
+Unit=cfnat-hub-net.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat > "${UPDATE_SERVICE_FILE}" <<'EOF'
 [Unit]
 Description=cfnat-linux background updater
@@ -701,6 +724,7 @@ else
   systemctl enable cfnat
   systemctl enable --now cfnat-web-restart.path
   systemctl enable --now cfnat-hub-update.path
+  systemctl enable --now cfnat-hub-net.path
   systemctl enable --now cfnat-update.timer
   systemctl restart cfnat
 fi

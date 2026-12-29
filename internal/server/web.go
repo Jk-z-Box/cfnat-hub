@@ -883,6 +883,13 @@ func (s *Server) writeNodesTab(b *strings.Builder, nodes []*NodeRecord, online m
 		if !n.OTAReady {
 			verBadges += ` <span class="badge">未装更新器</span>`
 		}
+		if n.HasCapability(hubproto.CapCloudFrontV6) && n.HostIPv6Ready != nil {
+			if *n.HostIPv6Ready {
+				verBadges += ` <span class="badge on" title="主机已具备公网 IPv6 与默认路由">IPv6</span>`
+			} else {
+				verBadges += ` <span class="badge" title="主机暂无公网 IPv6">无IPv6</span>`
+			}
+		}
 		now := s.hub.store.now()
 		otaVisible := otaStatusVisible(n, now)
 		otaExpiresAttr := ""

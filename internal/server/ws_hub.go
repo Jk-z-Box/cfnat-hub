@@ -689,6 +689,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 				n.Arch = authReq.Arch
 				n.InitSystem = authReq.InitSystem
 				n.OTAReady = authReq.OTAReady
+				if authReq.HostIPv6Ready != nil {
+					v := *authReq.HostIPv6Ready
+					n.HostIPv6Ready = &v
+				}
 				n.Capabilities = dedupStrings(authReq.Capabilities)
 				if authReq.LastRegionPolicyVersion > 0 {
 					n.RegionPolicyVersion = authReq.LastRegionPolicyVersion
@@ -730,6 +734,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 			n.Arch = authReq.Arch
 			n.InitSystem = authReq.InitSystem
 			n.OTAReady = authReq.OTAReady
+			if authReq.HostIPv6Ready != nil {
+				v := *authReq.HostIPv6Ready
+				n.HostIPv6Ready = &v
+			}
 			n.Capabilities = dedupStrings(authReq.Capabilities)
 			if authReq.LastRegionPolicyVersion > 0 {
 				n.RegionPolicyVersion = authReq.LastRegionPolicyVersion
@@ -898,6 +906,10 @@ func (h *wsHub) handleWS(w http.ResponseWriter, r *http.Request) {
 					n.SpeedStreams = upd.SpeedStreams
 				}
 				mergeNodeChannelMeta(n, upd.Channels)
+				if upd.HostIPv6Ready != nil {
+					v := *upd.HostIPv6Ready
+					n.HostIPv6Ready = &v
+				}
 				n.SubscribedProfiles = dedupStrings(upd.SubscribedProfiles)
 				n.LastSeenAt = h.store.now()
 			})

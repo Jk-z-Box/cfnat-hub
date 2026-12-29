@@ -593,6 +593,7 @@ type AuthPayload struct {
 	Arch                 string                        `json:"arch,omitempty"`
 	InitSystem           string                        `json:"init_system,omitempty"`
 	OTAReady             bool                          `json:"ota_ready,omitempty"`
+	HostIPv6Ready        *bool                         `json:"host_ipv6_ready,omitempty"`
 	MinMBps              float64                       `json:"min_mbps,omitempty"`
 	SpeedMode            string                        `json:"speed_mode,omitempty"`
 	SpeedStreams         int                           `json:"speed_streams,omitempty"`
@@ -621,6 +622,7 @@ type ProfileUpdatePayload struct {
 	LastExemptResetAt       int64    `json:"last_exempt_reset_at,omitempty"`
 	Capabilities            []string `json:"capabilities,omitempty"`
 	LastRegionPolicyVersion int64    `json:"last_region_policy_version,omitempty"`
+	HostIPv6Ready           *bool    `json:"host_ipv6_ready,omitempty"`
 }
 
 type ListsReportPayload struct {

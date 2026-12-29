@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hostnet"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/shodan"
 )
@@ -68,6 +69,7 @@ func (a *App) serveWeb(ctx context.Context, ready chan<- error) error {
 	mux.HandleFunc("/shodan/new", ws.requireAuth(ws.handleShodanNew))
 	mux.HandleFunc("/shodan/delete", ws.requireAuth(ws.handleShodanDelete))
 	ws.registerChannelRoutes(mux)
+	ws.registerHostNetRoutes(mux)
 
 	lc := net.ListenConfig{}
 	listener, err := lc.Listen(ctx, "tcp", a.cfg.Web.Listen)
@@ -879,6 +881,7 @@ func (w *webServer) statusPayload() map[string]any {
 		"summary":         summary,
 		"channels":        channelsSummary,
 		"channels_detail": channelsDetail,
+		"host_ipv6_ready": hostnet.QuickIPv6Ready(),
 		"cfnat": map[string]any{
 			"version":          w.app.version,
 			"update_available": state.Update.UpdateAvailable,
@@ -1234,7 +1237,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
 <section id="system-panel" style="padding:10px 16px">
   <details id="system-panel-details" style="border:0;margin:0;padding:0;background:transparent">
     <summary class="hub-summary">
-      <span class="hub-summary-left"><span style="font-size:17px;font-weight:760">▸ 系统与全局设置</span><span class="hint" style="font-weight:400">进程重启 · Web 控制台凭证 · 原始 config.json</span></span>
+      <span class="hub-summary-left"><span style="font-size:17px;font-weight:760">▸ 系统与全局设置</span><span class="hint" style="font-weight:400">进程重启 · 主机 IPv6 网络 · Web 控制台凭证 · 原始 config.json</span></span>
     </summary>
     <div style="margin-top:12px">
       <div class="sub-box" style="margin-top:0">
@@ -1242,7 +1245,7 @@ const panelHTML = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-
           <div><strong style="font-size:14px">进程运维</strong><div class="hint">重启整个 cfnat 进程（三池全部重新启动并优选）</div></div>
           <form method="post" action="/cfnat/restart-process" onsubmit="return confirm('确认重启整个 cfnat 进程并重新优选？');"><button class="danger">重启 cfnat 进程</button></form>
         </div>
-      </div>
+      </div>` + hostIPv6CardHTML + `
 
       <details class="config-group" style="margin-top:12px">
         <summary>Web 面板与登录凭证</summary>
@@ -1287,6 +1290,10 @@ function applyStatus(d) {
   renderOverviewSwitcher(d.channels_detail || {}, d.channels || []);
   renderOverviewDetail((d.channels_detail || {})[_curOvPool] || null);
   renderPoolConfigSummaries(d.channels_detail || {});
+  const h6Warn = document.getElementById('pc-cloudfront_v6-hostv6-warn');
+  if (h6Warn && typeof d.host_ipv6_ready === 'boolean') {
+    h6Warn.style.display = d.host_ipv6_ready ? 'none' : '';
+  }
   if (d.hub) {
     _latestHubStatus = d.hub;
     renderHubStatus(d.hub);
@@ -1433,11 +1440,13 @@ function renderHubStatus(h) {
   if (idBtn) idBtn.dataset.paired = h.paired ? '1' : '0';
 }
 
+` + hostIPv6ScriptJS + `
 [['hub-panel-details', '节点登记与管理端对接'], ['system-panel-details', '系统与全局设置']].forEach(([id, label]) => {
   const det = document.getElementById(id);
   if (det) det.addEventListener('toggle', () => {
     const t = det.querySelector('.hub-summary-left span');
     if (t) t.textContent = (det.open ? '▾ ' : '▸ ') + label;
+    if (id === 'system-panel-details' && det.open && !_h6Loaded) loadHostIPv6Status();
   });
 });
 

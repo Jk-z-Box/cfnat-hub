@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/hostnet"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/nodeota"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
@@ -807,6 +808,7 @@ func (c *Client) NotifyProfileUpdate() {
 		return
 	}
 	st := c.GetSyncState()
+	v6Ready := hostnet.QuickIPv6Ready()
 	c.sendEnvelope(hubproto.TypeProfileUpdate, hubproto.ProfileUpdatePayload{
 		DeviceName:           cfg.DeviceName,
 		Region:               cfg.Region.Normalize(),
@@ -819,6 +821,7 @@ func (c *Client) NotifyProfileUpdate() {
 		LastBlacklistResetAt: st.BlacklistResetAt,
 		LastForceTestResetAt: st.ForceTestResetAt,
 		LastExemptResetAt:    st.ExemptResetAt,
+		HostIPv6Ready:        &v6Ready,
 	})
 }
 
@@ -1077,6 +1080,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 	}
 	syncSt := c.GetSyncState()
 	rt := c.runtimeInfo()
+	v6Ready := hostnet.QuickIPv6Ready()
 	authMsg, err := hubproto.Encode(hubproto.TypeAuth, hubproto.AuthPayload{
 		Mode:                 mode,
 		NodeID:               cfg.NodeID,
@@ -1087,6 +1091,7 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 		Arch:                 rt.Arch,
 		InitSystem:           rt.InitSystem,
 		OTAReady:             rt.OTAReady,
+		HostIPv6Ready:        &v6Ready,
 		MinMBps:              c.cb.GetConfig().PostPoolSpeedTest.MinMBps,
 		SpeedMode:            c.cb.GetConfig().SpeedTest.Mode,
 		SpeedStreams:         c.cb.GetConfig().SpeedTest.Streams,

@@ -68,6 +68,7 @@ type NodeRecord struct {
 	Arch                 string        `json:"arch,omitempty"`
 	InitSystem           string        `json:"init_system,omitempty"`
 	OTAReady             bool          `json:"ota_ready,omitempty"`
+	HostIPv6Ready        *bool         `json:"host_ipv6_ready,omitempty"`
 	MinMBps              float64                                `json:"min_mbps,omitempty"`
 	SpeedMode            string                                 `json:"speed_mode,omitempty"`
 	SpeedStreams         int                                    `json:"speed_streams,omitempty"`

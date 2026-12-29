@@ -718,6 +718,12 @@ function buildPoolPanelHTML(ch, label) {
     '<pre id="worker-script-box" style="max-height:200px"></pre>' +
     '<div class="actions"><button type="button" class="secondary" onclick="copyWorkerScript(this)">复制 Worker 脚本</button></div></details>'
   ) : '';
+  const hostV6Warn = ch === 'cloudfront_v6' ? (
+    '<div id="pc-cloudfront_v6-hostv6-warn" class="msg warn" style="display:none;margin-bottom:10px;align-items:center;justify-content:space-between;gap:10px">' +
+      '<span>检测到本机暂无公网 IPv6 地址，AWS CloudFront v6 池将无法连接。</span>' +
+      '<button type="button" class="secondary" onclick="jumpToHostIPv6()">前往配置主机 IPv6</button>' +
+    '</div>'
+  ) : '';
   return (
     '<details class="pool-config-panel" id="pool-cfg-det-' + ch + '" data-pool-cfg="' + ch + '" ontoggle="if(this.open&&!_poolConfigs[\'' + ch + '\'])loadPoolConfig(\'' + ch + '\')">' +
       '<summary class="hub-summary">' +
@@ -731,6 +737,7 @@ function buildPoolPanelHTML(ch, label) {
         '<span class="hub-summary-right"><span class="hint" style="font-weight:400">展开独立配置 ▾</span></span>' +
       '</summary>' +
       '<div class="pool-cfg-body">' +
+        hostV6Warn +
         '<div id="' + p + 'msg" class="msg" style="display:none"></div>' +
 
         '<details class="config-group" open><summary>1. 基础与监听端口</summary>' +
