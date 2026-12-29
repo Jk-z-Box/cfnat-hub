@@ -22,6 +22,7 @@ import (
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/netutil"
 )
 
 const (
@@ -141,7 +142,8 @@ func NewManager(stateDir, configPath, currentVersion string) *Manager {
 		configPath:     configPath,
 		currentVersion: currentVersion,
 		httpClient: &http.Client{
-			Timeout: 3 * time.Minute,
+			Timeout:   3 * time.Minute,
+			Transport: netutil.NewPreferIPv4Transport(),
 		},
 		runtimeFn: DetectRuntime,
 	}

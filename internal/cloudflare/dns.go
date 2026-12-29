@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
+	"github.com/Jk-z-Box/cfnat-hub/internal/netutil"
 )
 
 type Client struct {
@@ -41,7 +42,14 @@ type envelope[T any] struct {
 }
 
 func New(cfg config.DNSConfig) *Client {
-	return &Client{cfg: cfg, baseURL: "https://api.cloudflare.com/client/v4", http: &http.Client{Timeout: 20 * time.Second}}
+	return &Client{
+		cfg:     cfg,
+		baseURL: "https://api.cloudflare.com/client/v4",
+		http: &http.Client{
+			Timeout:   20 * time.Second,
+			Transport: netutil.NewPreferIPv4Transport(),
+		},
+	}
 }
 
 func (c *Client) Sync(ctx context.Context, ips []netip.Addr) error {

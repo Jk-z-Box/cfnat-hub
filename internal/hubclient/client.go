@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hostnet"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
+	"github.com/Jk-z-Box/cfnat-hub/internal/netutil"
 	"github.com/Jk-z-Box/cfnat-hub/internal/nodeota"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
 	"github.com/gorilla/websocket"
@@ -1029,7 +1031,9 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 	c.mu.Unlock()
 
 	dialer := websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: 15 * time.Second,
+		NetDialContext:   netutil.DialPreferIPv4,
 	}
 	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
@@ -1299,6 +1303,9 @@ func (c *Client) runOnce(ctx context.Context, cfg config.NodeHubConfig, isPair b
 	for {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
+			if ctx.Err() == nil {
+				c.logger.Warn("管理端 WebSocket 连接已断开，准备重连", "url", wsURL, "error", err)
+			}
 			return nil, false, connectedOK
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(pongWait))

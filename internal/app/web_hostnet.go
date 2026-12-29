@@ -141,7 +141,7 @@ const hostIPv6CardHTML = `
           <div id="h6-conflict" class="hint" style="display:none;margin-top:6px;color:#b91c1c"></div>
         </div>
 
-        <div id="h6-opts" style="margin-top:10px;display:none">
+        <div id="h6-opts" style="margin-top:10px;display:none;flex-direction:column;gap:6px">
           <label class="inline-check"><input type="checkbox" id="h6-opt-dns" checked> 保留原有 IPv4 DNS（不覆写 /etc/resolv.conf，避免挤掉备用 DNS）</label>
           <label class="inline-check"><input type="checkbox" id="h6-opt-watch" checked> 运营商重拨换前缀自动秒切（DHCPv6 钩子，零 Python 依赖）</label>
           <label class="inline-check" id="h6-opt-takeover-wrap" style="display:none"><input type="checkbox" id="h6-opt-takeover"> 接管并备份现有手工 IPv6 配置段</label>
@@ -252,7 +252,13 @@ function renderHostIPv6Status(st) {
   if (confEl) {
     if (st.unmanaged_ipv6_conflict) {
       confEl.style.display = '';
-      confEl.textContent = '检测到冲突：' + (st.conflict_detail || '存在未受管 IPv6 配置段');
+      if (st.ipv6_ready) {
+        confEl.style.color = '#b45309';
+        confEl.textContent = '提示：检测到已有手工 IPv6 配置（' + (st.conflict_detail || '未受管配置段') + '），当前 IPv6 运行正常；如需交由本面板统一接管并支持一键还原，请勾选下方选项后再点「一键开启 / 修复 IPv6」。';
+      } else {
+        confEl.style.color = '#b91c1c';
+        confEl.textContent = '检测到已有手工 IPv6 配置且当前未就绪（' + (st.conflict_detail || '未受管配置段') + '），请勾选下方选项进行修复。';
+      }
       if (toWrap) toWrap.style.display = '';
     } else {
       confEl.style.display = 'none';
@@ -264,7 +270,7 @@ function renderHostIPv6Status(st) {
   const bEn = document.getElementById('h6-btn-enable');
   const bRn = document.getElementById('h6-btn-renew');
   const bRb = document.getElementById('h6-btn-rollback');
-  if (optsEl) optsEl.style.display = st.can_auto_apply ? '' : 'none';
+  if (optsEl) optsEl.style.display = st.can_auto_apply ? 'flex' : 'none';
   if (bEn) bEn.style.display = st.can_auto_apply ? '' : 'none';
   if (bRn) bRn.style.display = st.can_auto_apply ? '' : 'none';
   if (bRb) bRb.style.display = (st.can_auto_apply && (st.has_backup || st.managed_configured)) ? '' : 'none';
