@@ -194,7 +194,43 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	p.CheckURL = parseStrPtr("m_check_url", "check_url")
+	p.AvailabilityCheckEnabled = parseBoolPtr("m_availability_check_enabled", "availability_check_enabled")
+	if p.ExpectedStatus, err = parseIntPtr("m_expected_status", "expected_status"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
 	p.ProbeMode = parseStrPtr("m_probe_mode", "probe_mode")
+	p.ScanProbeMode = parseStrPtr("m_scan_probe_mode", "scan_probe_mode")
+	p.HealthProbeMode = parseStrPtr("m_health_probe_mode", "health_probe_mode")
+	p.RecoveryProbeMode = parseStrPtr("m_recovery_probe_mode", "recovery_probe_mode")
+	// Sync legacy ProbeMode only when all 3 phases are managed and identical (for older v1.13.9 nodes).
+	if p.ScanProbeMode != nil && p.HealthProbeMode != nil && p.RecoveryProbeMode != nil {
+		sm := strings.ToLower(strings.TrimSpace(*p.ScanProbeMode))
+		hm := strings.ToLower(strings.TrimSpace(*p.HealthProbeMode))
+		rm := strings.ToLower(strings.TrimSpace(*p.RecoveryProbeMode))
+		if sm == hm && hm == rm && sm != "" {
+			v := sm
+			p.ProbeMode = &v
+		} else {
+			p.ProbeMode = nil
+		}
+	}
+	parseColoList := func(enKey, valKey string) *[]string {
+		if r.FormValue(enKey) != "1" {
+			return nil
+		}
+		parts := []string{}
+		for _, tok := range strings.FieldsFunc(r.FormValue(valKey), func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\n' || r == '\r' || r == '\t'
+		}) {
+			tok = strings.ToUpper(strings.TrimSpace(tok))
+			if tok != "" {
+				parts = append(parts, tok)
+			}
+		}
+		return &parts
+	}
+	p.Colos = parseColoList("m_colos", "colos")
 
 	p.SpeedTestEnabled = parseBoolPtr("m_speed_test_enabled", "speed_test_enabled")
 	p.SpeedMode = parseStrPtr("m_speed_mode", "speed_mode")
@@ -300,6 +336,112 @@ func (s *Server) handleHubRegionConfigSave(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	p.ExemptStandbyRefreshInterval = parseStrPtr("m_exempt_standby_refresh_interval", "exempt_standby_refresh_interval")
+
+	// Pool sizing, fault-tolerance & scan scheduling (+12)
+	if p.PoolSize, err = parseIntPtr("m_pool_size", "pool_size"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ValidIPCount, err = parseIntPtr("m_valid_ip_count", "valid_ip_count"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.MinHealthyCount, err = parseIntPtr("m_min_healthy_count", "min_healthy_count"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.DialTimeoutMS, err = parseIntPtr("m_dial_timeout_ms", "dial_timeout_ms"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.MaxCandidates, err = parseIntPtr("m_max_candidates", "max_candidates"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.LatencyMonitorIntervalSec, err = parseIntPtr("m_latency_monitor_interval_sec", "latency_monitor_interval_sec"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.ScanIntervalEnabled = parseBoolPtr("m_scan_interval_enabled", "scan_interval_enabled")
+	p.ScanInterval = parseStrPtr("m_scan_interval", "scan_interval")
+	p.HealthInterval = parseStrPtr("m_health_interval", "health_interval")
+	if p.HealthFailures, err = parseIntPtr("m_health_failures", "health_failures"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.RecoveryCooldown = parseStrPtr("m_recovery_cooldown", "recovery_cooldown")
+	if p.RecoverySuccesses, err = parseIntPtr("m_recovery_successes", "recovery_successes"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	// Concurrency controls (+9)
+	if p.Concurrency, err = parseIntPtr("m_concurrency", "concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ScanProbeConcurrency, err = parseIntPtr("m_scan_probe_concurrency", "scan_probe_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.HealthConcurrencyEnabled = parseBoolPtr("m_health_concurrency_enabled", "health_concurrency_enabled")
+	if p.HealthConcurrency, err = parseIntPtr("m_health_concurrency", "health_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	p.RecoveryConcurrencyEnabled = parseBoolPtr("m_recovery_concurrency_enabled", "recovery_concurrency_enabled")
+	if p.RecoveryConcurrency, err = parseIntPtr("m_recovery_concurrency", "recovery_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.SpeedTestConcurrency, err = parseIntPtr("m_speed_test_concurrency", "speed_test_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ExemptLatencyConcurrency, err = parseIntPtr("m_exempt_latency_concurrency", "exempt_latency_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.BlacklistRetestConcurrency, err = parseIntPtr("m_blacklist_retest_concurrency", "blacklist_retest_concurrency"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	// Speed test durations & batch caps (+4)
+	if p.SpeedTestTimeoutSec, err = parseIntPtr("m_speed_test_timeout_sec", "speed_test_timeout_sec"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.SpeedTestMaxCandidates, err = parseIntPtr("m_speed_test_max_candidates", "speed_test_max_candidates"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.PostPoolTimeoutSec, err = parseIntPtr("m_post_pool_timeout_sec", "post_pool_timeout_sec"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.BlacklistRetestTimeoutSec, err = parseIntPtr("m_blacklist_retest_timeout_sec", "blacklist_retest_timeout_sec"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+
+	// Exempt advanced & cooling eviction (+7)
+	p.ExemptDirectPoolEnabled = parseBoolPtr("m_exempt_direct_pool_enabled", "exempt_direct_pool_enabled")
+	p.ExemptLatencyFilterEnabled = parseBoolPtr("m_exempt_latency_filter_enabled", "exempt_latency_filter_enabled")
+	p.ExemptProbeMode = parseStrPtr("m_exempt_probe_mode", "exempt_probe_mode")
+	p.ExemptRecoveryEvictEnabled = parseBoolPtr("m_exempt_recovery_evict_enabled", "exempt_recovery_evict_enabled")
+	if p.ExemptRecoveryWindowHours, err = parseIntPtr("m_exempt_recovery_window_hours", "exempt_recovery_window_hours"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ExemptRecoveryMaxRatio, err = parseFloatPtr("m_exempt_recovery_max_ratio", "exempt_recovery_max_ratio"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
+	if p.ExemptRecoveryMinSamples, err = parseIntPtr("m_exempt_recovery_min_samples", "exempt_recovery_min_samples"); err != nil {
+		s.flashTabRedirect(w, r, err.Error(), "lists", regionKey)
+		return
+	}
 
 	saved, err := s.hub.store.setRegionPolicy(regionKey, p, clearToken)
 	if err != nil {

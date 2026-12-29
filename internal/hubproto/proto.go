@@ -357,6 +357,54 @@ type RegionNodePolicy struct {
 	MaxIPsPerSubnet              *int    `json:"max_ips_per_subnet,omitempty"`
 	ExemptMaxPoolSize            *int    `json:"exempt_max_pool_size,omitempty"`
 	ExemptStandbyRefreshInterval *string `json:"exempt_standby_refresh_interval,omitempty"`
+
+	// Latency, PoP & availability (+6)
+	Colos                    *[]string `json:"colos,omitempty"`
+	ScanProbeMode            *string   `json:"scan_probe_mode,omitempty"`
+	HealthProbeMode          *string   `json:"health_probe_mode,omitempty"`
+	RecoveryProbeMode        *string   `json:"recovery_probe_mode,omitempty"`
+	AvailabilityCheckEnabled *bool     `json:"availability_check_enabled,omitempty"`
+	ExpectedStatus           *int      `json:"expected_status,omitempty"`
+
+	// Pool sizing, fault-tolerance & scan scheduling (+12)
+	PoolSize                  *int    `json:"pool_size,omitempty"`
+	ValidIPCount              *int    `json:"valid_ip_count,omitempty"`
+	MinHealthyCount           *int    `json:"min_healthy_count,omitempty"`
+	DialTimeoutMS             *int    `json:"dial_timeout_ms,omitempty"`
+	MaxCandidates             *int    `json:"max_candidates,omitempty"`
+	LatencyMonitorIntervalSec *int    `json:"latency_monitor_interval_sec,omitempty"`
+	ScanIntervalEnabled       *bool   `json:"scan_interval_enabled,omitempty"`
+	ScanInterval              *string `json:"scan_interval,omitempty"`
+	HealthInterval            *string `json:"health_interval,omitempty"`
+	HealthFailures            *int    `json:"health_failures,omitempty"`
+	RecoveryCooldown          *string `json:"recovery_cooldown,omitempty"`
+	RecoverySuccesses         *int    `json:"recovery_successes,omitempty"`
+
+	// Concurrency controls (+9)
+	Concurrency                *int  `json:"concurrency,omitempty"`
+	ScanProbeConcurrency       *int  `json:"scan_probe_concurrency,omitempty"`
+	HealthConcurrencyEnabled   *bool `json:"health_concurrency_enabled,omitempty"`
+	HealthConcurrency          *int  `json:"health_concurrency,omitempty"`
+	RecoveryConcurrencyEnabled *bool `json:"recovery_concurrency_enabled,omitempty"`
+	RecoveryConcurrency        *int  `json:"recovery_concurrency,omitempty"`
+	SpeedTestConcurrency       *int  `json:"speed_test_concurrency,omitempty"`
+	ExemptLatencyConcurrency   *int  `json:"exempt_latency_concurrency,omitempty"`
+	BlacklistRetestConcurrency *int  `json:"blacklist_retest_concurrency,omitempty"`
+
+	// Speed test durations & batch caps (+4)
+	SpeedTestTimeoutSec       *int `json:"speed_test_timeout_sec,omitempty"`
+	SpeedTestMaxCandidates    *int `json:"speed_test_max_candidates,omitempty"`
+	PostPoolTimeoutSec        *int `json:"post_pool_timeout_sec,omitempty"`
+	BlacklistRetestTimeoutSec *int `json:"blacklist_retest_timeout_sec,omitempty"`
+
+	// Exempt advanced & cooling eviction (+7)
+	ExemptDirectPoolEnabled    *bool    `json:"exempt_direct_pool_enabled,omitempty"`
+	ExemptLatencyFilterEnabled *bool    `json:"exempt_latency_filter_enabled,omitempty"`
+	ExemptProbeMode            *string  `json:"exempt_probe_mode,omitempty"`
+	ExemptRecoveryEvictEnabled *bool    `json:"exempt_recovery_evict_enabled,omitempty"`
+	ExemptRecoveryWindowHours  *int     `json:"exempt_recovery_window_hours,omitempty"`
+	ExemptRecoveryMaxRatio     *float64 `json:"exempt_recovery_max_ratio,omitempty"`
+	ExemptRecoveryMinSamples   *int     `json:"exempt_recovery_min_samples,omitempty"`
 }
 
 // ManagedFieldNames returns the list of JSON keys actively managed by this policy.
@@ -472,6 +520,120 @@ func (p *RegionNodePolicy) ManagedFieldNames() []string {
 	}
 	if p.ExemptStandbyRefreshInterval != nil {
 		out = append(out, "exempt_standby_refresh_interval")
+	}
+	if p.Colos != nil {
+		out = append(out, "colos")
+	}
+	if p.ScanProbeMode != nil {
+		out = append(out, "scan_probe_mode")
+	}
+	if p.HealthProbeMode != nil {
+		out = append(out, "health_probe_mode")
+	}
+	if p.RecoveryProbeMode != nil {
+		out = append(out, "recovery_probe_mode")
+	}
+	if p.AvailabilityCheckEnabled != nil {
+		out = append(out, "availability_check_enabled")
+	}
+	if p.ExpectedStatus != nil {
+		out = append(out, "expected_status")
+	}
+	if p.PoolSize != nil {
+		out = append(out, "pool_size")
+	}
+	if p.ValidIPCount != nil {
+		out = append(out, "valid_ip_count")
+	}
+	if p.MinHealthyCount != nil {
+		out = append(out, "min_healthy_count")
+	}
+	if p.DialTimeoutMS != nil {
+		out = append(out, "dial_timeout_ms")
+	}
+	if p.MaxCandidates != nil {
+		out = append(out, "max_candidates")
+	}
+	if p.LatencyMonitorIntervalSec != nil {
+		out = append(out, "latency_monitor_interval_sec")
+	}
+	if p.ScanIntervalEnabled != nil {
+		out = append(out, "scan_interval_enabled")
+	}
+	if p.ScanInterval != nil {
+		out = append(out, "scan_interval")
+	}
+	if p.HealthInterval != nil {
+		out = append(out, "health_interval")
+	}
+	if p.HealthFailures != nil {
+		out = append(out, "health_failures")
+	}
+	if p.RecoveryCooldown != nil {
+		out = append(out, "recovery_cooldown")
+	}
+	if p.RecoverySuccesses != nil {
+		out = append(out, "recovery_successes")
+	}
+	if p.Concurrency != nil {
+		out = append(out, "concurrency")
+	}
+	if p.ScanProbeConcurrency != nil {
+		out = append(out, "scan_probe_concurrency")
+	}
+	if p.HealthConcurrencyEnabled != nil {
+		out = append(out, "health_concurrency_enabled")
+	}
+	if p.HealthConcurrency != nil {
+		out = append(out, "health_concurrency")
+	}
+	if p.RecoveryConcurrencyEnabled != nil {
+		out = append(out, "recovery_concurrency_enabled")
+	}
+	if p.RecoveryConcurrency != nil {
+		out = append(out, "recovery_concurrency")
+	}
+	if p.SpeedTestConcurrency != nil {
+		out = append(out, "speed_test_concurrency")
+	}
+	if p.ExemptLatencyConcurrency != nil {
+		out = append(out, "exempt_latency_concurrency")
+	}
+	if p.BlacklistRetestConcurrency != nil {
+		out = append(out, "blacklist_retest_concurrency")
+	}
+	if p.SpeedTestTimeoutSec != nil {
+		out = append(out, "speed_test_timeout_sec")
+	}
+	if p.SpeedTestMaxCandidates != nil {
+		out = append(out, "speed_test_max_candidates")
+	}
+	if p.PostPoolTimeoutSec != nil {
+		out = append(out, "post_pool_timeout_sec")
+	}
+	if p.BlacklistRetestTimeoutSec != nil {
+		out = append(out, "blacklist_retest_timeout_sec")
+	}
+	if p.ExemptDirectPoolEnabled != nil {
+		out = append(out, "exempt_direct_pool_enabled")
+	}
+	if p.ExemptLatencyFilterEnabled != nil {
+		out = append(out, "exempt_latency_filter_enabled")
+	}
+	if p.ExemptProbeMode != nil {
+		out = append(out, "exempt_probe_mode")
+	}
+	if p.ExemptRecoveryEvictEnabled != nil {
+		out = append(out, "exempt_recovery_evict_enabled")
+	}
+	if p.ExemptRecoveryWindowHours != nil {
+		out = append(out, "exempt_recovery_window_hours")
+	}
+	if p.ExemptRecoveryMaxRatio != nil {
+		out = append(out, "exempt_recovery_max_ratio")
+	}
+	if p.ExemptRecoveryMinSamples != nil {
+		out = append(out, "exempt_recovery_min_samples")
 	}
 	return out
 }

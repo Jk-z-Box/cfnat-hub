@@ -63,6 +63,10 @@ type RemoteConfigView struct {
 	Concurrency                int    `json:"concurrency"`
 	ScanIntervalEn             bool   `json:"scan_interval_enabled"`
 	ScanInterval               string `json:"scan_interval"`
+	HealthInterval             string `json:"health_interval"`
+	HealthFailures             int    `json:"health_failures"`
+	RecoveryCooldown           string `json:"recovery_cooldown"`
+	RecoverySuccesses          int    `json:"recovery_successes"`
 
 	SpeedTestEnabled bool    `json:"speed_test_enabled"`
 	SpeedMode        string  `json:"speed_mode"`
@@ -172,6 +176,10 @@ type RemoteConfigPatch struct {
 	Concurrency                *int    `json:"concurrency,omitempty"`
 	ScanIntervalEn             *bool   `json:"scan_interval_enabled,omitempty"`
 	ScanInterval               *string `json:"scan_interval,omitempty"`
+	HealthInterval             *string `json:"health_interval,omitempty"`
+	HealthFailures             *int    `json:"health_failures,omitempty"`
+	RecoveryCooldown           *string `json:"recovery_cooldown,omitempty"`
+	RecoverySuccesses          *int    `json:"recovery_successes,omitempty"`
 
 	SpeedTestEnabled *bool    `json:"speed_test_enabled,omitempty"`
 	SpeedMode        *string  `json:"speed_mode,omitempty"`
@@ -302,6 +310,10 @@ func buildRemoteConfigViewOpts(cfg config.Config, includeSyncedLists bool) Remot
 		Concurrency:                cfg.Concurrency,
 		ScanIntervalEn:             cfg.ScanIntervalEnabled,
 		ScanInterval:               cfg.ScanInterval.Value().String(),
+		HealthInterval:             cfg.HealthInterval.Value().String(),
+		HealthFailures:             cfg.HealthFailures,
+		RecoveryCooldown:           cfg.RecoveryCooldown.Value().String(),
+		RecoverySuccesses:          cfg.RecoverySuccesses,
 
 		SpeedTestEnabled: cfg.SpeedTest.Enabled,
 		SpeedMode:        cfg.SpeedTest.Mode,
@@ -420,6 +432,7 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	target.mu.Lock()
 	next := target.cfg
 	oldExemptCap := target.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+	oldPoolSize := target.cfg.PoolSize
 	if p.MaxLatencyMS != nil {
 		next.MaxLatency = config.Duration(time.Duration(*p.MaxLatencyMS) * time.Millisecond)
 	}
@@ -429,12 +442,151 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 	if p.CheckURL != nil && strings.TrimSpace(*p.CheckURL) != "" {
 		next.CheckURL = strings.TrimSpace(*p.CheckURL)
 	}
+	if p.AvailabilityCheckEnabled != nil {
+		next.AvailabilityCheckEnabled = *p.AvailabilityCheckEnabled
+	}
+	if p.ExpectedStatus != nil {
+		next.ExpectedStatus = *p.ExpectedStatus
+	}
+	if p.Colos != nil {
+		next.Colos = dedupTrimList(*p.Colos)
+	}
+	// Apply legacy ProbeMode FIRST, then let per-phase modes override it.
 	if p.ProbeMode != nil && strings.TrimSpace(*p.ProbeMode) != "" {
 		m := strings.ToLower(strings.TrimSpace(*p.ProbeMode))
 		next.ProbeMode = m
 		next.ScanProbeMode = m
 		next.HealthProbeMode = m
 		next.RecoveryProbeMode = m
+	}
+	if p.ScanProbeMode != nil && strings.TrimSpace(*p.ScanProbeMode) != "" {
+		m := strings.ToLower(strings.TrimSpace(*p.ScanProbeMode))
+		next.ScanProbeMode = m
+		next.ProbeMode = m
+	}
+	if p.HealthProbeMode != nil && strings.TrimSpace(*p.HealthProbeMode) != "" {
+		next.HealthProbeMode = strings.ToLower(strings.TrimSpace(*p.HealthProbeMode))
+	}
+	if p.RecoveryProbeMode != nil && strings.TrimSpace(*p.RecoveryProbeMode) != "" {
+		next.RecoveryProbeMode = strings.ToLower(strings.TrimSpace(*p.RecoveryProbeMode))
+	}
+	if p.PoolSize != nil {
+		next.PoolSize = *p.PoolSize
+	}
+	if p.ValidIPCount != nil {
+		next.ValidIPCount = *p.ValidIPCount
+	}
+	if p.MinHealthyCount != nil {
+		next.MinHealthyCount = *p.MinHealthyCount
+	}
+	// Prevent single-sided pool_size / min_healthy_count overrides from failing Validate().
+	if p.PoolSize != nil && p.MinHealthyCount == nil && next.MinHealthyCount > next.PoolSize {
+		next.MinHealthyCount = next.PoolSize
+	}
+	if p.MinHealthyCount != nil && p.PoolSize == nil && next.PoolSize < next.MinHealthyCount {
+		next.PoolSize = next.MinHealthyCount
+	}
+	if p.DialTimeoutMS != nil {
+		next.DialTimeout = config.Duration(time.Duration(*p.DialTimeoutMS) * time.Millisecond)
+	}
+	if p.MaxCandidates != nil {
+		next.MaxCandidates = *p.MaxCandidates
+	}
+	if p.LatencyMonitorIntervalSec != nil {
+		next.LatencyMonitorInterval = config.Duration(time.Duration(*p.LatencyMonitorIntervalSec) * time.Second)
+	}
+	if p.ScanIntervalEnabled != nil {
+		next.ScanIntervalEnabled = *p.ScanIntervalEnabled
+	}
+	if p.ScanInterval != nil && strings.TrimSpace(*p.ScanInterval) != "" {
+		dur, err := time.ParseDuration(strings.TrimSpace(*p.ScanInterval))
+		if err != nil {
+			target.mu.Unlock()
+			return fmt.Errorf("无效的定期扫描间隔: %w", err)
+		}
+		next.ScanInterval = config.Duration(dur)
+	}
+	if p.HealthInterval != nil && strings.TrimSpace(*p.HealthInterval) != "" {
+		dur, err := time.ParseDuration(strings.TrimSpace(*p.HealthInterval))
+		if err != nil {
+			target.mu.Unlock()
+			return fmt.Errorf("无效的健康检查间隔: %w", err)
+		}
+		next.HealthInterval = config.Duration(dur)
+	}
+	if p.HealthFailures != nil {
+		next.HealthFailures = *p.HealthFailures
+	}
+	if p.RecoveryCooldown != nil && strings.TrimSpace(*p.RecoveryCooldown) != "" {
+		dur, err := time.ParseDuration(strings.TrimSpace(*p.RecoveryCooldown))
+		if err != nil {
+			target.mu.Unlock()
+			return fmt.Errorf("无效的冷却时长: %w", err)
+		}
+		next.RecoveryCooldown = config.Duration(dur)
+	}
+	if p.RecoverySuccesses != nil {
+		next.RecoverySuccesses = *p.RecoverySuccesses
+	}
+	if p.Concurrency != nil {
+		next.Concurrency = *p.Concurrency
+	}
+	if p.ScanProbeConcurrency != nil {
+		next.ScanProbeConcurrency = *p.ScanProbeConcurrency
+	}
+	if p.HealthConcurrencyEnabled != nil {
+		next.HealthConcurrencyEnabled = *p.HealthConcurrencyEnabled
+	}
+	if p.HealthConcurrency != nil {
+		next.HealthConcurrency = *p.HealthConcurrency
+	}
+	if p.RecoveryConcurrencyEnabled != nil {
+		next.RecoveryConcurrencyEnabled = *p.RecoveryConcurrencyEnabled
+	}
+	if p.RecoveryConcurrency != nil {
+		next.RecoveryConcurrency = *p.RecoveryConcurrency
+	}
+	if p.SpeedTestConcurrency != nil {
+		next.SpeedTest.Concurrency = *p.SpeedTestConcurrency
+	}
+	if p.SpeedTestTimeoutSec != nil {
+		next.SpeedTest.Timeout = config.Duration(time.Duration(*p.SpeedTestTimeoutSec) * time.Second)
+	}
+	if p.SpeedTestMaxCandidates != nil {
+		next.SpeedTest.MaxCandidates = *p.SpeedTestMaxCandidates
+	}
+	if p.PostPoolTimeoutSec != nil {
+		next.PostPoolSpeedTest.Timeout = config.Duration(time.Duration(*p.PostPoolTimeoutSec) * time.Second)
+	}
+	if p.ExemptDirectPoolEnabled != nil {
+		next.PostPoolSpeedTest.ExemptDirectPoolEnabled = *p.ExemptDirectPoolEnabled
+	}
+	if p.ExemptLatencyFilterEnabled != nil {
+		next.PostPoolSpeedTest.ExemptLatencyFilterEnabled = *p.ExemptLatencyFilterEnabled
+	}
+	if p.ExemptProbeMode != nil && strings.TrimSpace(*p.ExemptProbeMode) != "" {
+		next.PostPoolSpeedTest.ExemptProbeMode = strings.ToLower(strings.TrimSpace(*p.ExemptProbeMode))
+	}
+	if p.ExemptLatencyConcurrency != nil {
+		next.PostPoolSpeedTest.ExemptLatencyConcurrency = *p.ExemptLatencyConcurrency
+	}
+	if p.ExemptRecoveryEvictEnabled != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryEvictEnabled = *p.ExemptRecoveryEvictEnabled
+	}
+	if p.ExemptRecoveryWindowHours != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryWindow = config.Duration(time.Duration(*p.ExemptRecoveryWindowHours) * time.Hour)
+	}
+	if p.ExemptRecoveryMaxRatio != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryMaxRatio = *p.ExemptRecoveryMaxRatio
+	}
+	if p.ExemptRecoveryMinSamples != nil {
+		next.PostPoolSpeedTest.ExemptRecoveryMinSamples = *p.ExemptRecoveryMinSamples
+	}
+	if p.BlacklistRetestConcurrency != nil {
+		next.BlacklistSpeedTest.Concurrency = *p.BlacklistRetestConcurrency
+	}
+	if p.BlacklistRetestTimeoutSec != nil {
+		next.BlacklistSpeedTest.Timeout = config.Duration(time.Duration(*p.BlacklistRetestTimeoutSec) * time.Second)
 	}
 	if p.SpeedTestEnabled != nil {
 		next.SpeedTest.Enabled = *p.SpeedTestEnabled
@@ -562,9 +714,10 @@ func (a *App) applyHubRegionConfig(payload hubproto.RegionConfigSyncPayload) err
 		target.proxy.UpdateOptions(proxyOptionsFromConfig(next))
 	}
 	target.mu.Unlock()
-	if next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap {
-		target.recomposeForwardPool("region_policy_exempt_cap")
+	if next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap || next.PoolSize != oldPoolSize {
+		target.recomposeForwardPool("region_policy_pool_cap")
 	}
+	target.signalMaintainConfigChanged()
 	target.broadcastState()
 	target.logger.Info("已应用管理端地区统一节点配置", "channel", ch, "region", payload.RegionKey, "version", p.Version, "managed", p.ManagedFieldNames())
 	return nil
@@ -578,6 +731,7 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 	a.mu.Lock()
 	next := a.cfg
 	oldExemptCap := a.cfg.PostPoolSpeedTest.ExemptMaxPoolSize
+	oldPoolSize := a.cfg.PoolSize
 	oldBL := append([]string(nil), a.cfg.IPBlacklist...)
 	oldFT := append([]string(nil), a.cfg.PostPoolSpeedTest.ForceTestList...)
 	oldEX := append([]string(nil), a.cfg.PostPoolSpeedTest.ExemptList...)
@@ -701,6 +855,38 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 			return fmt.Errorf("无效的扫描间隔: %w", err)
 		}
 		next.ScanInterval = config.Duration(dur)
+	}
+	if patch.HealthInterval != nil && strings.TrimSpace(*patch.HealthInterval) != "" {
+		dur, err := time.ParseDuration(strings.TrimSpace(*patch.HealthInterval))
+		if err != nil {
+			return fmt.Errorf("无效的健康检查间隔: %w", err)
+		}
+		if dur < 5*time.Second || dur > time.Hour {
+			return fmt.Errorf("健康检查间隔必须在 5s–1h 之间")
+		}
+		next.HealthInterval = config.Duration(dur)
+	}
+	if patch.HealthFailures != nil {
+		if *patch.HealthFailures < 1 || *patch.HealthFailures > 20 {
+			return fmt.Errorf("连续失败进冷却次数必须在 1–20 之间")
+		}
+		next.HealthFailures = *patch.HealthFailures
+	}
+	if patch.RecoveryCooldown != nil && strings.TrimSpace(*patch.RecoveryCooldown) != "" {
+		dur, err := time.ParseDuration(strings.TrimSpace(*patch.RecoveryCooldown))
+		if err != nil {
+			return fmt.Errorf("无效的冷却时长: %w", err)
+		}
+		if dur < 10*time.Second || dur > 24*time.Hour {
+			return fmt.Errorf("冷却时长必须在 10s–24h 之间")
+		}
+		next.RecoveryCooldown = config.Duration(dur)
+	}
+	if patch.RecoverySuccesses != nil {
+		if *patch.RecoverySuccesses < 1 || *patch.RecoverySuccesses > 10 {
+			return fmt.Errorf("恢复连续成功次数必须在 1–10 之间")
+		}
+		next.RecoverySuccesses = *patch.RecoverySuccesses
 	}
 	if patch.SpeedTestEnabled != nil {
 		next.SpeedTest.Enabled = *patch.SpeedTestEnabled
@@ -1037,9 +1223,10 @@ func (a *App) applyChannelConfigPatch(ctx context.Context, patch RemoteConfigPat
 		}
 		a.refreshPinnedPool(ctx, "remote_config")
 		_, _ = a.applyBlacklistNow()
-	} else if next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap && (patch.Enabled == nil || *patch.Enabled) {
-		a.recomposeForwardPool("config_exempt_cap")
+	} else if (next.PostPoolSpeedTest.ExemptMaxPoolSize != oldExemptCap || next.PoolSize != oldPoolSize) && (patch.Enabled == nil || *patch.Enabled) {
+		a.recomposeForwardPool("remote_config_pool_cap")
 	}
+	a.signalMaintainConfigChanged()
 	a.broadcastState()
 	if a.logger != nil {
 		if allowSyncedLists {

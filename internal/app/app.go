@@ -186,6 +186,7 @@ type App struct {
 	roundDynamicIPs        map[netip.Addr]struct{}
 	scanPaused             bool
 	nextBlacklistSpeedTest time.Time
+	maintainWakeCh         chan struct{}
 	state                  RuntimeState
 }
 
@@ -242,6 +243,7 @@ func New(cfg config.Config, logger *slog.Logger, s *scanner.Scanner, version, co
 		pinnedEligible:     make(map[netip.Addr]scanner.Result),
 		pinnedStandbyFails: make(map[netip.Addr]int),
 		roundDynamicIPs:    make(map[netip.Addr]struct{}),
+		maintainWakeCh:     make(chan struct{}, 1),
 		state:              state,
 	}
 	app.proxy.UpdateOptions(proxyOptionsFromConfig(cfg))
@@ -444,40 +446,102 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
+func (a *App) signalMaintainConfigChanged() {
+	if a == nil || a.maintainWakeCh == nil {
+		return
+	}
+	select {
+	case a.maintainWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func stopAndDrainTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
 func (a *App) maintain(ctx context.Context) {
 	a.mu.Lock()
 	scanIntervalEnabled := a.cfg.ScanIntervalEnabled
 	scanInterval := a.cfg.ScanInterval.Value()
 	monitorInterval := a.cfg.LatencyMonitorInterval.Value()
 	healthInterval := a.cfg.HealthInterval.Value()
+	standbyInit := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
 	a.mu.Unlock()
-	var scanC <-chan time.Time
-	if scanIntervalEnabled {
-		scanTicker := time.NewTicker(scanInterval)
-		defer scanTicker.Stop()
-		scanC = scanTicker.C
+	if scanInterval <= 0 {
+		scanInterval = 6 * time.Hour
+	}
+	if healthInterval <= 0 {
+		healthInterval = 60 * time.Second
 	}
 	if monitorInterval < time.Second {
 		monitorInterval = time.Second
 	}
-	monitorTimer := time.NewTimer(monitorInterval)
-	retryTicker := time.NewTicker(healthInterval)
-	blacklistSpeedTicker := time.NewTicker(time.Minute)
-	a.mu.Lock()
-	standbyInit := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
-	a.mu.Unlock()
 	if standbyInit <= 0 {
 		standbyInit = time.Minute
 	}
+
+	scanTimer := time.NewTimer(scanInterval)
+	var scanC <-chan time.Time
+	if scanIntervalEnabled {
+		scanC = scanTimer.C
+	} else {
+		stopAndDrainTimer(scanTimer)
+	}
+	monitorTimer := time.NewTimer(monitorInterval)
+	healthTimer := time.NewTimer(healthInterval)
+	blacklistSpeedTicker := time.NewTicker(time.Minute)
 	standbyTimer := time.NewTimer(standbyInit)
-	defer monitorTimer.Stop()
-	defer retryTicker.Stop()
+	defer stopAndDrainTimer(scanTimer)
+	defer stopAndDrainTimer(monitorTimer)
+	defer stopAndDrainTimer(healthTimer)
 	defer blacklistSpeedTicker.Stop()
-	defer standbyTimer.Stop()
+	defer stopAndDrainTimer(standbyTimer)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.maintainWakeCh:
+			a.mu.Lock()
+			sEn := a.cfg.ScanIntervalEnabled
+			sIv := a.cfg.ScanInterval.Value()
+			hIv := a.cfg.HealthInterval.Value()
+			mIv := a.cfg.LatencyMonitorInterval.Value()
+			stIv := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
+			a.mu.Unlock()
+			if sIv <= 0 {
+				sIv = 6 * time.Hour
+			}
+			stopAndDrainTimer(scanTimer)
+			if sEn {
+				scanTimer.Reset(sIv)
+				scanC = scanTimer.C
+			} else {
+				scanC = nil
+			}
+			if hIv <= 0 {
+				hIv = 60 * time.Second
+			}
+			stopAndDrainTimer(healthTimer)
+			healthTimer.Reset(hIv)
+			if mIv < time.Second {
+				mIv = time.Second
+			}
+			stopAndDrainTimer(monitorTimer)
+			monitorTimer.Reset(mIv)
+			if stIv <= 0 {
+				stIv = time.Minute
+			}
+			stopAndDrainTimer(standbyTimer)
+			standbyTimer.Reset(stIv)
 		case <-standbyTimer.C:
 			a.mu.Lock()
 			siv := a.cfg.PostPoolSpeedTest.ExemptStandbyRefreshInterval.Value()
@@ -489,6 +553,20 @@ func (a *App) maintain(ctx context.Context) {
 				standbyTimer.Reset(time.Minute)
 			}
 		case <-scanC:
+			a.mu.Lock()
+			sEn := a.cfg.ScanIntervalEnabled
+			sIv := a.cfg.ScanInterval.Value()
+			a.mu.Unlock()
+			if sIv <= 0 {
+				sIv = 6 * time.Hour
+			}
+			if sEn {
+				scanTimer.Reset(sIv)
+				scanC = scanTimer.C
+			} else {
+				scanC = nil
+				continue
+			}
 			if a.scansPaused() {
 				continue
 			}
@@ -499,11 +577,16 @@ func (a *App) maintain(ctx context.Context) {
 			}
 		case <-blacklistSpeedTicker.C:
 			a.maybeRunBlacklistSpeedTest(ctx)
-		case <-retryTicker.C:
+		case <-healthTimer.C:
 			a.mu.Lock()
 			empty := len(a.pool) == 0
 			scanning := a.state.Scan.InProgress
+			hIv := a.cfg.HealthInterval.Value()
 			a.mu.Unlock()
+			if hIv <= 0 {
+				hIv = 60 * time.Second
+			}
+			healthTimer.Reset(hIv)
 			if scanning {
 				continue
 			}

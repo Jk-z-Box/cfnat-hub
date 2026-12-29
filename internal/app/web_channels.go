@@ -782,6 +782,10 @@ function buildPoolPanelHTML(ch, label) {
             '<div><label>TCP 总并发数</label><input id="' + p + 'concurrency" type="number" min="1"></div>' +
             '<div><label>拨号超时 ms</label><input id="' + p + 'dial-timeout" type="number" min="200"></div>' +
             '<div><label class="inline-check"><input type="checkbox" id="' + p + 'scan-en"> 启用定期重扫</label><input id="' + p + 'scan-interval" placeholder="6h"></div>' +
+            '<div><label>健康检查间隔（如 60s）</label><input id="' + p + 'health-interval" placeholder="60s"></div>' +
+            '<div><label>连续失败进冷却次数</label><input id="' + p + 'health-failures" type="number" min="1" max="20"></div>' +
+            '<div><label>冷却时长（如 5m）</label><input id="' + p + 'rec-cooldown" placeholder="5m"></div>' +
+            '<div><label>恢复连续成功次数</label><input id="' + p + 'rec-successes" type="number" min="1" max="10"></div>' +
           '</div>' +
           '<h4>网段采样与扫描策略</h4>' +
           '<div class="grid">' +
@@ -1039,6 +1043,10 @@ async function loadPoolConfig(ch) {
     setV('dial-timeout', c.dial_timeout_ms || 3000);
     setC('scan-en', c.scan_interval_enabled);
     setV('scan-interval', c.scan_interval || '6h');
+    setV('health-interval', c.health_interval || '60s');
+    setV('health-failures', c.health_failures || 3);
+    setV('rec-cooldown', c.recovery_cooldown || '5m');
+    setV('rec-successes', c.recovery_successes || 2);
     setV('sample-mode', c.ip_sample_mode || ((ch === 'cloudfront' || ch === 'cloudfront_v6') ? 'per_subnet' : 'prefix_balanced'));
     setV('subnet-bits', c.sample_subnet_bits || (ch === 'cloudfront_v6' ? 48 : 24));
     setV('subnet-cnt', c.subnet_sample_count || 1);
@@ -1150,6 +1158,10 @@ async function savePoolConfig(ch) {
     dial_timeout_ms: parseInt(getV('dial-timeout'), 10) || 3000,
     scan_interval_enabled: getC('scan-en'),
     scan_interval: getV('scan-interval').trim() || '6h',
+    health_interval: getV('health-interval').trim() || '60s',
+    health_failures: parseInt(getV('health-failures'), 10) || 3,
+    recovery_cooldown: getV('rec-cooldown').trim() || '5m',
+    recovery_successes: parseInt(getV('rec-successes'), 10) || 2,
     ip_sample_mode: getV('sample-mode'),
     sample_subnet_bits: parseInt(getV('subnet-bits'), 10) || 24,
     subnet_sample_count: parseInt(getV('subnet-cnt'), 10) || 1,

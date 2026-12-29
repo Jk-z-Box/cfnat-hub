@@ -81,6 +81,74 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	mExMaxPool := p != nil && p.ExemptMaxPoolSize != nil
 	mExStandbyIv := p != nil && p.ExemptStandbyRefreshInterval != nil
 
+	mColos := p != nil && p.Colos != nil
+	colosVal := ""
+	if p != nil && p.Colos != nil {
+		colosVal = strings.Join(*p.Colos, ",")
+	}
+	mAvailEn := p != nil && p.AvailabilityCheckEnabled != nil
+	mExpectedStatus := p != nil && p.ExpectedStatus != nil
+	legacyProbe := strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")
+	mScanProbe := p != nil && (p.ScanProbeMode != nil || p.ProbeMode != nil)
+	mHealthProbe := p != nil && (p.HealthProbeMode != nil || p.ProbeMode != nil)
+	mRecProbe := p != nil && (p.RecoveryProbeMode != nil || p.ProbeMode != nil)
+	scanProbeVal := strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ScanProbeMode }), legacyProbe)
+	healthProbeVal := strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.HealthProbeMode }), legacyProbe)
+	recProbeVal := strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.RecoveryProbeMode }), legacyProbe)
+
+	mPoolSize := p != nil && p.PoolSize != nil
+	mValidCnt := p != nil && p.ValidIPCount != nil
+	mMinHealthy := p != nil && p.MinHealthyCount != nil
+	mDialTimeout := p != nil && p.DialTimeoutMS != nil
+	mMaxCand := p != nil && p.MaxCandidates != nil
+	mLatIv := p != nil && p.LatencyMonitorIntervalSec != nil
+	mScanEn := p != nil && p.ScanIntervalEnabled != nil
+	mScanIv := p != nil && p.ScanInterval != nil
+	mHealthIv := p != nil && p.HealthInterval != nil
+	mHealthFails := p != nil && p.HealthFailures != nil
+	mRecCool := p != nil && p.RecoveryCooldown != nil
+	mRecOK := p != nil && p.RecoverySuccesses != nil
+
+	mConc := p != nil && p.Concurrency != nil
+	mScanConc := p != nil && p.ScanProbeConcurrency != nil
+	mHealthConcEn := p != nil && p.HealthConcurrencyEnabled != nil
+	mHealthConc := p != nil && p.HealthConcurrency != nil
+	mRecConcEn := p != nil && p.RecoveryConcurrencyEnabled != nil
+	mRecConc := p != nil && p.RecoveryConcurrency != nil
+	mSpConc := p != nil && p.SpeedTestConcurrency != nil
+	mExConc := p != nil && p.ExemptLatencyConcurrency != nil
+	mBLRetConc := p != nil && p.BlacklistRetestConcurrency != nil
+
+	mSpTimeout := p != nil && p.SpeedTestTimeoutSec != nil
+	mSpMaxCand := p != nil && p.SpeedTestMaxCandidates != nil
+	mPPTimeout := p != nil && p.PostPoolTimeoutSec != nil
+	mBLRetTimeout := p != nil && p.BlacklistRetestTimeoutSec != nil
+
+	mExDirect := p != nil && p.ExemptDirectPoolEnabled != nil
+	mExLatEn := p != nil && p.ExemptLatencyFilterEnabled != nil
+	mExProbe := p != nil && p.ExemptProbeMode != nil
+	mExEvict := p != nil && p.ExemptRecoveryEvictEnabled != nil
+	mExWin := p != nil && p.ExemptRecoveryWindowHours != nil
+	mExRatio := p != nil && p.ExemptRecoveryMaxRatio != nil
+	mExSamples := p != nil && p.ExemptRecoveryMinSamples != nil
+
+	countBool := func(flags ...bool) int {
+		n := 0
+		for _, f := range flags {
+			if f {
+				n++
+			}
+		}
+		return n
+	}
+	grpBadge := func(n int) string {
+		if n > 0 {
+			return `<span class="badge on">托管 ` + esc(n) + ` 项</span>`
+		}
+		return `<span class="badge">未托管</span>`
+	}
+	_ = mProbe
+
 	_, rpCh := hubproto.SplitRegionProviderKey(regionKey)
 	isCFV6 := hubproto.IsIPv6Provider(rpCh)
 	defSampleMode := "prefix_balanced"
@@ -111,6 +179,15 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
 	if p != nil && p.SpeedMaxBytes != nil {
 		maxBytesVal = *p.SpeedMaxBytes
 	}
+	nGrp1 := countBool(mMaxLat, mHealthMult, mColos, mExclColos, mScanProbe, mHealthProbe, mRecProbe, mAvailEn, mCheckURL, mExpectedStatus)
+	nGrp2 := countBool(mPoolSize, mValidCnt, mMinHealthy, mDialTimeout, mMaxCand, mLatIv, mScanEn, mScanIv, mHealthIv, mHealthFails, mRecCool, mRecOK)
+	nGrp3 := countBool(mSampleMode, mSubnetBits, mSubnetCnt, mUnlimCand, mTCPTimeout, mFullProbe, mMaxPerSub)
+	nGrp4 := countBool(mConc, mScanConc, mHealthConcEn, mHealthConc, mRecConcEn, mRecConc, mSpConc, mExConc, mBLRetConc)
+	nGrp5 := countBool(mSpEn, mSpMode, mSpMin, mSpStr, mSpWarm, mSpEarly, mSpTimeout, mSpMaxCand, mSpURL, mSpMaxBytes, mSpTok,
+		mPPEn, mPPMin, mPPTimeout, mAutoBL, mFailThr, mFailWin,
+		mExEn, mExDirect, mExLatEn, mExLat, mExProbe, mExEvict, mExWin, mExRatio, mExSamples, mExMaxPool, mExStandbyIv,
+		mBLRetEn, mBLRetH, mBLRetTimeout)
+	nGrp6 := countBool(mPxHedgeEn, mPxHedgeDelay, mPxHedgeWidth, mPxJitterW)
 
 	var tokPh string
 	if p != nil && p.SpeedTokenSet {
@@ -125,12 +202,12 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
     <input type="hidden" name="region_key" value="` + esc(regionKey) + `">
     <div class="switch-card">
       <label class="checkline" style="margin:0;"><input type="checkbox" name="policy_enabled" value="1"` + chk(en) + `> 启用本地区统一节点配置（仅对勾选「托管」的字段下发覆盖；未托管字段保留节点本地值）</label>
-      <div class="field-hint">不托管端口、Cloudflare DNS、总并发数和 IP 源，避免每台设备个性化配置冲突。节点可在「节点管理」中单独切换是否接受地区策略。</div>
+      <div class="field-hint">不托管通道开关/端口、IP 源和独立 Cloudflare DNS，避免每台设备个性化配置冲突。节点可在「节点管理」中单独切换是否接受地区策略。</div>
     </div>
 
-    <div class="form-block">
-      <div class="form-block-title">延迟与可用性探测</div>
-      <div class="grid-3">
+    <details class="sub-group" style="margin-top:10px;"` + condStr(nGrp1 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>1. 延迟、PoP 与可用性探测</span>` + grpBadge(nGrp1) + `</summary>
+      <div class="grid-3" style="margin-top:10px;">
         <div class="field">
           <div class="field-top"><label>最大延迟 (ms)</label><label class="mini-check"><input type="checkbox" name="m_max_latency_ms" value="1"` + chk(mMaxLat) + `>托管</label></div>
           <input name="max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxLatencyMS }), 300)) + `">
@@ -142,26 +219,105 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-hint">范围 1.0–3.0（默认 1.5×）</div>
         </div>
         <div class="field">
-          <div class="field-top"><label>探测模式</label><label class="mini-check"><input type="checkbox" name="m_probe_mode" value="1"` + chk(mProbe) + `>托管</label></div>
-          <select name="probe_mode">` + opt("http", "HTTP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")) + opt("tcp", "TCP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")) + opt("icmp", "ICMP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ProbeMode }), "http")) + `</select>
-          <div class="field-hint">影响扫描/健康/恢复探测</div>
-        </div>
-        <div class="field">
-          <div class="field-top"><label>可用性检测 URL</label><label class="mini-check"><input type="checkbox" name="m_check_url" value="1"` + chk(mCheckURL) + `>托管</label></div>
-          <input name="check_url" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.CheckURL }), defCheckURL)) + `" placeholder="` + esc(defCheckURL) + `">
-          <div class="field-hint">建议用官方公共地址</div>
+          <div class="field-top"><label>允许 PoP / 机房码</label><label class="mini-check"><input type="checkbox" name="m_colos" value="1"` + chk(mColos) + `>托管</label></div>
+          <input name="colos" value="` + esc(colosVal) + `" placeholder="留空不限，如 NRT,KIX,SIN">
+          <div class="field-hint">逗号分隔，不能与排除 PoP 重叠</div>
         </div>
         <div class="field">
           <div class="field-top"><label>排除 PoP / 机房码</label><label class="mini-check"><input type="checkbox" name="m_exclude_colos" value="1"` + chk(mExclColos) + `>托管</label></div>
           <input name="exclude_colos" value="` + esc(exclColosVal) + `" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY">
           <div class="field-hint">逗号分隔，CloudFront 建议排除中国区</div>
         </div>
+        <div class="field">
+          <div class="field-top"><label>扫描复筛检测方式</label><label class="mini-check"><input type="checkbox" name="m_scan_probe_mode" value="1"` + chk(mScanProbe) + `>托管</label></div>
+          <select name="scan_probe_mode">` + opt("http", "HTTP/TLS", scanProbeVal) + opt("tcp", "TCPing", scanProbeVal) + opt("icmp", "ICMP", scanProbeVal) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>健康/延迟监控方式</label><label class="mini-check"><input type="checkbox" name="m_health_probe_mode" value="1"` + chk(mHealthProbe) + `>托管</label></div>
+          <select name="health_probe_mode">` + opt("http", "HTTP/TLS", healthProbeVal) + opt("tcp", "TCPing", healthProbeVal) + opt("icmp", "ICMP", healthProbeVal) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>冷却恢复检测方式</label><label class="mini-check"><input type="checkbox" name="m_recovery_probe_mode" value="1"` + chk(mRecProbe) + `>托管</label></div>
+          <select name="recovery_probe_mode">` + opt("http", "HTTP/TLS", recProbeVal) + opt("tcp", "TCPing", recProbeVal) + opt("icmp", "ICMP", recProbeVal) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>启用可用性检测</label><label class="mini-check"><input type="checkbox" name="m_availability_check_enabled" value="1"` + chk(mAvailEn) + `>托管</label></div>
+          <select name="availability_check_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.AvailabilityCheckEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.AvailabilityCheckEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>可用性检测 URL</label><label class="mini-check"><input type="checkbox" name="m_check_url" value="1"` + chk(mCheckURL) + `>托管</label></div>
+          <input name="check_url" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.CheckURL }), defCheckURL)) + `" placeholder="` + esc(defCheckURL) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>预期 HTTP 状态码</label><label class="mini-check"><input type="checkbox" name="m_expected_status" value="1"` + chk(mExpectedStatus) + `>托管</label></div>
+          <input name="expected_status" type="number" min="100" max="599" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExpectedStatus }), 200)) + `">
+        </div>
       </div>
-    </div>
+    </details>
 
-    <div class="form-block">
-      <div class="form-block-title">扫描采样与入池多样性</div>
-      <div class="grid-3">
+    <details class="sub-group" style="margin-top:8px;"` + condStr(nGrp2 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>2. 池规模、健康容错与扫描调度</span>` + grpBadge(nGrp2) + `</summary>
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="field">
+          <div class="field-top"><label>池目标数量 (pool_size)</label><label class="mini-check"><input type="checkbox" name="m_pool_size" value="1"` + chk(mPoolSize) + `>托管</label></div>
+          <input name="pool_size" type="number" min="1" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.PoolSize }), 15)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>有效 IP 目标数</label><label class="mini-check"><input type="checkbox" name="m_valid_ip_count" value="1"` + chk(mValidCnt) + `>托管</label></div>
+          <input name="valid_ip_count" type="number" min="1" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ValidIPCount }), 25)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>最小健康 IP 数</label><label class="mini-check"><input type="checkbox" name="m_min_healthy_count" value="1"` + chk(mMinHealthy) + `>托管</label></div>
+          <input name="min_healthy_count" type="number" min="1" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MinHealthyCount }), 5)) + `">
+          <div class="field-hint">不得大于池目标数量</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>拨号超时 (ms)</label><label class="mini-check"><input type="checkbox" name="m_dial_timeout_ms" value="1"` + chk(mDialTimeout) + `>托管</label></div>
+          <input name="dial_timeout_ms" type="number" min="200" max="30000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.DialTimeoutMS }), 3000)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>TCP 初筛最大值</label><label class="mini-check"><input type="checkbox" name="m_max_candidates" value="1"` + chk(mMaxCand) + `>托管</label></div>
+          <input name="max_candidates" type="number" min="1" max="200000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.MaxCandidates }), 2000)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>延迟监控间隔 (秒)</label><label class="mini-check"><input type="checkbox" name="m_latency_monitor_interval_sec" value="1"` + chk(mLatIv) + `>托管</label></div>
+          <input name="latency_monitor_interval_sec" type="number" min="1" max="300" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.LatencyMonitorIntervalSec }), 2)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>启用定期扫描</label><label class="mini-check"><input type="checkbox" name="m_scan_interval_enabled" value="1"` + chk(mScanEn) + `>托管</label></div>
+          <select name="scan_interval_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanIntervalEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ScanIntervalEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>定期扫描间隔</label><label class="mini-check"><input type="checkbox" name="m_scan_interval" value="1"` + chk(mScanIv) + `>托管</label></div>
+          <input name="scan_interval" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ScanInterval }), "6h")) + `" placeholder="6h">
+          <div class="field-hint">范围 1m–168h（即时热生效）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>健康检查间隔</label><label class="mini-check"><input type="checkbox" name="m_health_interval" value="1"` + chk(mHealthIv) + `>托管</label></div>
+          <input name="health_interval" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.HealthInterval }), "60s")) + `" placeholder="60s">
+          <div class="field-hint">空池重试周期，范围 5s–1h</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>连续失败进冷却次数</label><label class="mini-check"><input type="checkbox" name="m_health_failures" value="1"` + chk(mHealthFails) + `>托管</label></div>
+          <input name="health_failures" type="number" min="1" max="20" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.HealthFailures }), 3)) + `">
+          <div class="field-hint">范围 1–20（默认 3）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>冷却时长</label><label class="mini-check"><input type="checkbox" name="m_recovery_cooldown" value="1"` + chk(mRecCool) + `>托管</label></div>
+          <input name="recovery_cooldown" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.RecoveryCooldown }), "5m")) + `" placeholder="5m">
+          <div class="field-hint">范围 10s–24h（默认 5m）</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>恢复连续成功次数</label><label class="mini-check"><input type="checkbox" name="m_recovery_successes" value="1"` + chk(mRecOK) + `>托管</label></div>
+          <input name="recovery_successes" type="number" min="1" max="10" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.RecoverySuccesses }), 2)) + `">
+          <div class="field-hint">范围 1–10（默认 2）</div>
+        </div>
+      </div>
+    </details>
+
+    <details class="sub-group" style="margin-top:8px;"` + condStr(nGrp3 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>3. 扫描采样与入池多样性</span>` + grpBadge(nGrp3) + `</summary>
+      <div class="grid-3" style="margin-top:10px;">
         <div class="field">
           <div class="field-top"><label>网段采样模式</label><label class="mini-check"><input type="checkbox" name="m_ip_sample_mode" value="1"` + chk(mSampleMode) + `>托管</label></div>
           <select name="ip_sample_mode">` + opt("per_subnet", "按子网分层采样", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + opt("all", "完整展开全部 IP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + opt("prefix_balanced", "按原 CIDR 均分", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.IPSampleMode }), defSampleMode)) + `</select>
@@ -196,10 +352,61 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-hint">0=不限，范围 0–16</div>
         </div>
       </div>
-    </div>
+    </details>
 
-    <div class="form-block">
-      <div class="form-block-title">下载测速引擎</div>
+    <details class="sub-group" style="margin-top:8px;"` + condStr(nGrp4 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>4. 各类并发数（设备性能相关）</span>` + grpBadge(nGrp4) + `</summary>
+      <div class="field-hint" style="margin-top:8px;color:#b45309;">提示：并发数与设备 CPU / 路由器 conntrack 容量相关；若同地区存在低配旁路由，建议谨慎托管或对该节点关闭「地区策略」。</div>
+      <div class="grid-3" style="margin-top:10px;">
+        <div class="field">
+          <div class="field-top"><label>TCP 总并发数</label><label class="mini-check"><input type="checkbox" name="m_concurrency" value="1"` + chk(mConc) + `>托管</label></div>
+          <input name="concurrency" type="number" min="1" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.Concurrency }), 200)) + `">
+          <div class="field-hint">范围 1–1000</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>扫描复筛并发</label><label class="mini-check"><input type="checkbox" name="m_scan_probe_concurrency" value="1"` + chk(mScanConc) + `>托管</label></div>
+          <input name="scan_probe_concurrency" type="number" min="1" max="200" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ScanProbeConcurrency }), 25)) + `">
+          <div class="field-hint">范围 1–200</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>初筛下载测速并发</label><label class="mini-check"><input type="checkbox" name="m_speed_test_concurrency" value="1"` + chk(mSpConc) + `>托管</label></div>
+          <input name="speed_test_concurrency" type="number" min="1" max="16" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SpeedTestConcurrency }), 2)) + `">
+          <div class="field-hint">范围 1–16</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>启用健康检查并发</label><label class="mini-check"><input type="checkbox" name="m_health_concurrency_enabled" value="1"` + chk(mHealthConcEn) + `>托管</label></div>
+          <select name="health_concurrency_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.HealthConcurrencyEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.HealthConcurrencyEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>健康检查并发</label><label class="mini-check"><input type="checkbox" name="m_health_concurrency" value="1"` + chk(mHealthConc) + `>托管</label></div>
+          <input name="health_concurrency" type="number" min="1" max="200" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.HealthConcurrency }), 20)) + `">
+          <div class="field-hint">需开启左侧并发开关</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>免测延迟筛选并发</label><label class="mini-check"><input type="checkbox" name="m_exempt_latency_concurrency" value="1"` + chk(mExConc) + `>托管</label></div>
+          <input name="exempt_latency_concurrency" type="number" min="1" max="200" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptLatencyConcurrency }), 20)) + `">
+          <div class="field-hint">范围 1–200</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>启用冷却恢复并发</label><label class="mini-check"><input type="checkbox" name="m_recovery_concurrency_enabled" value="1"` + chk(mRecConcEn) + `>托管</label></div>
+          <select name="recovery_concurrency_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.RecoveryConcurrencyEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.RecoveryConcurrencyEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>冷却恢复并发</label><label class="mini-check"><input type="checkbox" name="m_recovery_concurrency" value="1"` + chk(mRecConc) + `>托管</label></div>
+          <input name="recovery_concurrency" type="number" min="1" max="200" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.RecoveryConcurrency }), 10)) + `">
+          <div class="field-hint">需开启左侧并发开关</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>黑名单重测并发</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_concurrency" value="1"` + chk(mBLRetConc) + `>托管</label></div>
+          <input name="blacklist_retest_concurrency" type="number" min="1" max="16" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistRetestConcurrency }), 2)) + `">
+          <div class="field-hint">范围 1–16</div>
+        </div>
+      </div>
+    </details>
+
+    <details class="sub-group" style="margin-top:8px;"` + condStr(nGrp5 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>5. 测速、免测与黑名单重测</span>` + grpBadge(nGrp5) + `</summary>
+      <div class="form-block-title" style="margin-top:10px;">下载测速引擎</div>
       <div class="grid-3">
         <div class="field">
           <div class="field-top"><label>启用初筛下载测速</label><label class="mini-check"><input type="checkbox" name="m_speed_test_enabled" value="1"` + chk(mSpEn) + `>托管</label></div>
@@ -225,6 +432,14 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-top"><label>双向早停省流</label><label class="mini-check"><input type="checkbox" name="m_speed_early_stop" value="1"` + chk(mSpEarly) + `>托管</label></div>
           <select name="speed_early_stop">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedEarlyStop }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.SpeedEarlyStop }), true), "1", "0")) + `</select>
         </div>
+        <div class="field">
+          <div class="field-top"><label>初筛单 IP 测速时长 (秒)</label><label class="mini-check"><input type="checkbox" name="m_speed_test_timeout_sec" value="1"` + chk(mSpTimeout) + `>托管</label></div>
+          <input name="speed_test_timeout_sec" type="number" min="1" max="60" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SpeedTestTimeoutSec }), 8)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>初筛每批最大候选数</label><label class="mini-check"><input type="checkbox" name="m_speed_test_max_candidates" value="1"` + chk(mSpMaxCand) + `>托管</label></div>
+          <input name="speed_test_max_candidates" type="number" min="1" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.SpeedTestMaxCandidates }), 30)) + `">
+        </div>
       </div>
       <div class="grid-3" style="margin-top:10px;">
         <div class="field">
@@ -243,10 +458,8 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <label class="mini-check" style="margin-top:4px;"><input type="checkbox" name="clear_speed_token" value="1"> 清空节点端 TOKEN</label>
         </div>
       </div>
-    </div>
 
-    <div class="form-block">
-      <div class="form-block-title">入池后测速、防误杀与免测策略</div>
+      <div class="form-block-title" style="margin-top:14px;">入池后测速、防误杀与免测策略</div>
       <div class="grid-3">
         <div class="field">
           <div class="field-top"><label>入池后测速开关</label><label class="mini-check"><input type="checkbox" name="m_post_pool_enabled" value="1"` + chk(mPPEn) + `>托管</label></div>
@@ -255,6 +468,10 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
         <div class="field">
           <div class="field-top"><label>入池最低速度 (MB/s)</label><label class="mini-check"><input type="checkbox" name="m_post_pool_min_mbps" value="1"` + chk(mPPMin) + `>托管</label></div>
           <input name="post_pool_min_mbps" type="number" step="0.1" min="0" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.PostPoolMinMBps }), 5)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>入池后单 IP 测速时长 (秒)</label><label class="mini-check"><input type="checkbox" name="m_post_pool_timeout_sec" value="1"` + chk(mPPTimeout) + `>托管</label></div>
+          <input name="post_pool_timeout_sec" type="number" min="1" max="60" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.PostPoolTimeoutSec }), 5)) + `">
         </div>
         <div class="field">
           <div class="field-top"><label>低速自动拉黑</label><label class="mini-check"><input type="checkbox" name="m_auto_blacklist" value="1"` + chk(mAutoBL) + `>托管</label></div>
@@ -273,18 +490,46 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <select name="exempt_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptEnabled }), true), "1", "0")) + `</select>
         </div>
         <div class="field">
+          <div class="field-top"><label>精确 IP 直接入池</label><label class="mini-check"><input type="checkbox" name="m_exempt_direct_pool_enabled" value="1"` + chk(mExDirect) + `>托管</label></div>
+          <select name="exempt_direct_pool_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptDirectPoolEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptDirectPoolEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>入池前先做延迟筛选</label><label class="mini-check"><input type="checkbox" name="m_exempt_latency_filter_enabled" value="1"` + chk(mExLatEn) + `>托管</label></div>
+          <select name="exempt_latency_filter_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptLatencyFilterEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptLatencyFilterEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
           <div class="field-top"><label>免测延迟门槛 (ms)</label><label class="mini-check"><input type="checkbox" name="m_exempt_max_latency_ms" value="1"` + chk(mExLat) + `>托管</label></div>
           <input name="exempt_max_latency_ms" type="number" min="20" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptMaxLatencyMS }), 200)) + `">
         </div>
         <div class="field">
+          <div class="field-top"><label>免测延迟检测方式</label><label class="mini-check"><input type="checkbox" name="m_exempt_probe_mode" value="1"` + chk(mExProbe) + `>托管</label></div>
+          <select name="exempt_probe_mode">` + opt("tcp", "TCPing", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ExemptProbeMode }), "tcp")) + opt("http", "HTTP/TLS", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ExemptProbeMode }), "tcp")) + opt("icmp", "ICMP", strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ExemptProbeMode }), "tcp")) + `</select>
+        </div>
+        <div class="field">
           <div class="field-top"><label>免测在池上限</label><label class="mini-check"><input type="checkbox" name="m_exempt_max_pool_size" value="1"` + chk(mExMaxPool) + `>托管</label></div>
           <input name="exempt_max_pool_size" type="number" min="0" max="1000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptMaxPoolSize }), 0)) + `">
-          <div class="field-hint">0=不限；正数时与池目标数量叠加（总上限=免测上限+池目标数量）</div>
+          <div class="field-hint">0=不限；正数时与池目标数量叠加</div>
         </div>
         <div class="field">
           <div class="field-top"><label>免测热备轮巡间隔</label><label class="mini-check"><input type="checkbox" name="m_exempt_standby_refresh_interval" value="1"` + chk(mExStandbyIv) + `>托管</label></div>
           <input name="exempt_standby_refresh_interval" value="` + esc(strVal(optStrPtr(p, func(x *hubproto.RegionNodePolicy) *string { return x.ExemptStandbyRefreshInterval }), "15m")) + `" placeholder="15m">
           <div class="field-hint">如 15m，0s=关闭，范围 1m–24h</div>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>长期冷却自动移出</label><label class="mini-check"><input type="checkbox" name="m_exempt_recovery_evict_enabled" value="1"` + chk(mExEvict) + `>托管</label></div>
+          <select name="exempt_recovery_evict_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptRecoveryEvictEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ExemptRecoveryEvictEnabled }), true), "1", "0")) + `</select>
+        </div>
+        <div class="field">
+          <div class="field-top"><label>冷却统计窗口 (小时)</label><label class="mini-check"><input type="checkbox" name="m_exempt_recovery_window_hours" value="1"` + chk(mExWin) + `>托管</label></div>
+          <input name="exempt_recovery_window_hours" type="number" min="1" max="720" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptRecoveryWindowHours }), 24)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>冷却占比门槛 (0–1)</label><label class="mini-check"><input type="checkbox" name="m_exempt_recovery_max_ratio" value="1"` + chk(mExRatio) + `>托管</label></div>
+          <input name="exempt_recovery_max_ratio" type="number" step="0.05" min="0" max="1" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.ExemptRecoveryMaxRatio }), 0.6)) + `">
+        </div>
+        <div class="field">
+          <div class="field-top"><label>最小观察样本</label><label class="mini-check"><input type="checkbox" name="m_exempt_recovery_min_samples" value="1"` + chk(mExSamples) + `>托管</label></div>
+          <input name="exempt_recovery_min_samples" type="number" min="1" max="10000" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.ExemptRecoveryMinSamples }), 20)) + `">
         </div>
         <div class="field">
           <div class="field-top"><label>黑名单定时重测</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_enabled" value="1"` + chk(mBLRetEn) + `>托管</label></div>
@@ -294,12 +539,16 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <div class="field-top"><label>重测间隔 (小时)</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_interval_hours" value="1"` + chk(mBLRetH) + `>托管</label></div>
           <input name="blacklist_retest_interval_hours" type="number" min="1" max="720" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistRetestIntervalHours }), 6)) + `">
         </div>
+        <div class="field">
+          <div class="field-top"><label>黑名单重测单 IP 时长 (秒)</label><label class="mini-check"><input type="checkbox" name="m_blacklist_retest_timeout_sec" value="1"` + chk(mBLRetTimeout) + `>托管</label></div>
+          <input name="blacklist_retest_timeout_sec" type="number" min="1" max="60" value="` + esc(intVal(optIntPtr(p, func(x *hubproto.RegionNodePolicy) *int { return x.BlacklistRetestTimeoutSec }), 5)) + `">
+        </div>
       </div>
-    </div>
+    </details>
 
-    <div class="form-block">
-      <div class="form-block-title">TCP 转发与防抖评分</div>
-      <div class="grid-4">
+    <details class="sub-group" style="margin-top:8px;"` + condStr(nGrp6 > 0, " open", "") + `>
+      <summary><span><span class="group-caret"></span>6. TCP 转发与防抖评分</span>` + grpBadge(nGrp6) + `</summary>
+      <div class="grid-4" style="margin-top:10px;">
         <div class="field">
           <div class="field-top"><label>并发抢跑建连</label><label class="mini-check"><input type="checkbox" name="m_proxy_hedge_enabled" value="1"` + chk(mPxHedgeEn) + `>托管</label></div>
           <select name="proxy_hedge_enabled">` + opt("1", "开启", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ProxyHedgeEnabled }), true), "1", "0")) + opt("0", "关闭", condStr(boolVal(optBoolPtr(p, func(x *hubproto.RegionNodePolicy) *bool { return x.ProxyHedgeEnabled }), true), "1", "0")) + `</select>
@@ -318,7 +567,7 @@ func writeRegionPolicyPanel(b *strings.Builder, regionKey string, p *hubproto.Re
           <input name="proxy_jitter_penalty_weight" type="number" step="0.1" min="0" max="3" value="` + esc(floatVal(optFloatPtr(p, func(x *hubproto.RegionNodePolicy) *float64 { return x.ProxyJitterPenaltyWeight }), 1.5)) + `">
         </div>
       </div>
-    </div>
+    </details>
 
     <div class="actions">
       <button type="submit">保存并下发本区在线节点</button>
@@ -423,34 +672,38 @@ func writeRemoteNodeModal(b *strings.Builder) {
             <div class="grid-3">
               <div class="field"><label>最大优选延迟 (ms)</label><input id="rn-max-latency" data-rf="max_latency_ms" type="number" min="20"></div>
               <div class="field"><label>健康延迟宽出倍率 (1.0–3.0)</label><input id="rn-health-lat-mult" data-rf="health_latency_multiplier" data-v3="1" type="number" step="0.1" min="1" max="3"></div>
-              <div class="field"><label>允许 PoP / 机房码（逗号分隔）</label><input id="rn-colos" placeholder="留空不限，如 NRT,SIN,HKG"></div>
+              <div class="field"><label>允许 PoP / 机房码（逗号分隔）</label><input id="rn-colos" data-rf="colos" placeholder="留空不限，如 NRT,SIN,HKG"></div>
               <div class="field"><label>排除 PoP / 机房码（逗号分隔）</label><input id="rn-exclude-colos" data-rf="exclude_colos" placeholder="如 BJS,PEK,SHA,PVG,SZX,CAN,ZHY"></div>
-              <div class="field"><label>扫描复筛检测方式</label><select id="rn-scan-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
-              <div class="field"><label>健康/延迟监控方式</label><select id="rn-health-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
-              <div class="field"><label>冷却恢复检测方式</label><select id="rn-rec-probe" data-rf="probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
-              <div class="field"><label>扫描复筛并发</label><input id="rn-scan-conc" data-v2="1" type="number" min="1"></div>
-              <div class="field"><label>最小健康 IP 数</label><input id="rn-min-healthy" type="number" min="1"></div>
-              <div class="field"><label>启用健康检查并发</label><select id="rn-health-conc-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
-              <div class="field"><label>健康检查并发</label><input id="rn-health-conc" data-v2="1" type="number" min="1"></div>
-              <div class="field"><label>启用冷却恢复并发</label><select id="rn-rec-conc-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
-              <div class="field"><label>冷却恢复并发</label><input id="rn-rec-conc" data-v2="1" type="number" min="1"></div>
-              <div class="field"><label>延迟监控间隔 (秒)</label><input id="rn-lat-interval" data-v2="1" type="number" min="1"></div>
-              <div class="field"><label>TCP 初筛最大值</label><input id="rn-max-cand" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>扫描复筛检测方式</label><select id="rn-scan-probe" data-rf="scan_probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>健康/延迟监控方式</label><select id="rn-health-probe" data-rf="health_probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>冷却恢复检测方式</label><select id="rn-rec-probe" data-rf="recovery_probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+              <div class="field"><label>扫描复筛并发</label><input id="rn-scan-conc" data-rf="scan_probe_concurrency" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>最小健康 IP 数</label><input id="rn-min-healthy" data-rf="min_healthy_count" type="number" min="1"></div>
+              <div class="field"><label>启用健康检查并发</label><select id="rn-health-conc-en" data-rf="health_concurrency_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>健康检查并发</label><input id="rn-health-conc" data-rf="health_concurrency" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>启用冷却恢复并发</label><select id="rn-rec-conc-en" data-rf="recovery_concurrency_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>冷却恢复并发</label><input id="rn-rec-conc" data-rf="recovery_concurrency" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>延迟监控间隔 (秒)</label><input id="rn-lat-interval" data-rf="latency_monitor_interval_sec" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>TCP 初筛最大值</label><input id="rn-max-cand" data-rf="max_candidates" data-v2="1" type="number" min="1"></div>
+              <div class="field"><label>健康检查间隔 (如 60s)</label><input id="rn-health-interval" data-rf="health_interval" placeholder="60s"></div>
+              <div class="field"><label>连续失败进冷却次数</label><input id="rn-health-failures" data-rf="health_failures" type="number" min="1" max="20"></div>
+              <div class="field"><label>冷却时长 (如 5m)</label><input id="rn-rec-cooldown" data-rf="recovery_cooldown" placeholder="5m"></div>
+              <div class="field"><label>恢复连续成功次数</label><input id="rn-rec-successes" data-rf="recovery_successes" type="number" min="1" max="10"></div>
             </div>
             <div class="grid-3" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
-              <div class="field"><label>启用可用性检测</label><select id="rn-avail-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+              <div class="field"><label>启用可用性检测</label><select id="rn-avail-en" data-rf="availability_check_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
               <div class="field"><label>可用性检测 URL</label><input id="rn-check-url" data-rf="check_url"></div>
-              <div class="field"><label>预期 HTTP 状态码</label><input id="rn-expected-status" data-v2="1" type="number" min="100" max="599"></div>
+              <div class="field"><label>预期 HTTP 状态码</label><input id="rn-expected-status" data-rf="expected_status" data-v2="1" type="number" min="100" max="599"></div>
             </div>
             <details class="sub-group" style="margin-top:10px;">
               <summary><span><span class="group-caret"></span>高级扫描参数</span></summary>
               <div class="grid-3" style="margin-top:8px;">
-                <div class="field"><label>池目标数量 (pool_size)</label><input id="rn-pool-size" type="number" min="1"></div>
-                <div class="field"><label>有效 IP 目标数</label><input id="rn-valid-cnt" data-v2="1" type="number" min="1"></div>
-                <div class="field"><label>总并发数</label><input id="rn-concurrency" type="number" min="1"></div>
-                <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" type="number" min="200"></div>
-                <div class="field"><label>定期扫描</label><select id="rn-scan-en"><option value="1">开启</option><option value="0">关闭</option></select></div>
-                <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" placeholder="6h"></div>
+                <div class="field"><label>池目标数量 (pool_size)</label><input id="rn-pool-size" data-rf="pool_size" type="number" min="1"></div>
+                <div class="field"><label>有效 IP 目标数</label><input id="rn-valid-cnt" data-rf="valid_ip_count" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>总并发数</label><input id="rn-concurrency" data-rf="concurrency" type="number" min="1"></div>
+                <div class="field"><label>拨号超时 (ms)</label><input id="rn-dial-timeout" data-rf="dial_timeout_ms" type="number" min="200"></div>
+                <div class="field"><label>定期扫描</label><select id="rn-scan-en" data-rf="scan_interval_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>定期扫描间隔</label><input id="rn-scan-interval" data-rf="scan_interval" placeholder="6h"></div>
                 <div class="field"><label>网段采样模式</label><select id="rn-sample-mode" data-rf="ip_sample_mode" data-v2="1" onchange="syncRNSampleUI()"><option value="per_subnet">按子网分层采样</option><option value="all">完整展开全部 IP</option><option value="prefix_balanced">按原 CIDR 均分</option></select></div>
                 <div class="field"><label>子网拆分粒度 (/16–/32)</label><input id="rn-subnet-bits" data-rf="sample_subnet_bits" data-v2="1" type="number" min="16" max="32"></div>
                 <div class="field"><label>每子网抽样 IP 数</label><input id="rn-subnet-cnt" data-rf="subnet_sample_count" data-v2="1" type="number" min="1" max="16"></div>
@@ -473,10 +726,10 @@ func writeRemoteNodeModal(b *strings.Builder) {
                 <div class="field"><label>测速模式</label><select id="rn-sp-mode" data-rf="speed_mode"><option value="http">HTTP 流式下载</option><option value="ws">WebSocket 吞吐</option></select></div>
                 <div class="field"><label>并发流数 (1–4)</label><input id="rn-sp-streams" data-rf="speed_streams" type="number" min="1" max="4"></div>
                 <div class="field"><label>下载测速最低 (MB/s)</label><input id="rn-sp-min" data-rf="speed_min_mbps" type="number" step="0.1" min="0"></div>
-                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-sp-timeout" type="number" min="1" max="60"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-sp-timeout" data-rf="speed_test_timeout_sec" type="number" min="1" max="60"></div>
                 <div class="field"><label>跳过慢启动预热 (秒)</label><input id="rn-sp-warmup" data-rf="speed_warmup_ms" type="number" step="0.5" min="0" max="10"></div>
-                <div class="field"><label>每批最大候选数</label><input id="rn-sp-maxcand" type="number" min="1"></div>
-                <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" type="number" min="1"></div>
+                <div class="field"><label>每批最大候选数</label><input id="rn-sp-maxcand" data-rf="speed_test_max_candidates" type="number" min="1"></div>
+                <div class="field"><label>下载测速并发</label><input id="rn-sp-conc" data-rf="speed_test_concurrency" type="number" min="1"></div>
                 <div class="field"><label>双向早停省流</label><select id="rn-sp-early" data-rf="speed_early_stop"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>单次流量上限 Bytes（0=不限）</label><input id="rn-sp-maxbytes" data-rf="speed_max_bytes" type="number" min="0" value="0"></div>
               </div>
@@ -497,7 +750,7 @@ func writeRemoteNodeModal(b *strings.Builder) {
               <div class="grid-3">
                 <div class="field"><label>启用入池后测速</label><select id="rn-pp-en" data-rf="post_pool_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>入池最低速度 (MB/s)</label><input id="rn-pp-min" data-rf="post_pool_min_mbps" type="number" step="0.1" min="0"></div>
-                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-pp-timeout" data-v2="1" type="number" min="1" max="60"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-pp-timeout" data-rf="post_pool_timeout_sec" data-v2="1" type="number" min="1" max="60"></div>
                 <div class="field"><label>低速自动拉黑</label><select id="rn-auto-bl" data-rf="auto_blacklist"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>连续低速拉黑次数 (1–5)</label><input id="rn-fail-thr" data-rf="blacklist_fail_threshold" type="number" min="1" max="5"></div>
                 <div class="field"><label>低速计数窗口 (小时, 0=不清空)</label><input id="rn-fail-win" data-rf="blacklist_fail_window_hours" type="number" min="0" max="720"></div>
@@ -508,15 +761,15 @@ func writeRemoteNodeModal(b *strings.Builder) {
               <div class="form-block-title">免测高级策略</div>
               <div class="grid-3">
                 <div class="field"><label>免测机制开关</label><select id="rn-ex-en" data-rf="exempt_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
-                <div class="field"><label>精确 IP 直接入池</label><select id="rn-ex-direct" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
-                <div class="field"><label>入池前先做延迟筛选</label><select id="rn-ex-lat-en" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>精确 IP 直接入池</label><select id="rn-ex-direct" data-rf="exempt_direct_pool_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>入池前先做延迟筛选</label><select id="rn-ex-lat-en" data-rf="exempt_latency_filter_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>免测入池最大延迟 (ms)</label><input id="rn-ex-lat" data-rf="exempt_max_latency_ms" type="number" min="20"></div>
-                <div class="field"><label>免测延迟检测方式</label><select id="rn-ex-probe" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
-                <div class="field"><label>免测延迟筛选并发</label><input id="rn-ex-conc" data-v2="1" type="number" min="1"></div>
-                <div class="field"><label>长期冷却自动移出</label><select id="rn-ex-evict" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
-                <div class="field"><label>冷却统计窗口 (小时)</label><input id="rn-ex-win" data-v2="1" type="number" min="1" max="720"></div>
-                <div class="field"><label>冷却占比门槛 (0–1)</label><input id="rn-ex-ratio" data-v2="1" type="number" step="0.05" min="0" max="1"></div>
-                <div class="field"><label>最小观察样本</label><input id="rn-ex-samples" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>免测延迟检测方式</label><select id="rn-ex-probe" data-rf="exempt_probe_mode" data-v2="1"><option value="http">HTTP/TLS 探测</option><option value="tcp">TCPing</option><option value="icmp">ICMP Ping</option></select></div>
+                <div class="field"><label>免测延迟筛选并发</label><input id="rn-ex-conc" data-rf="exempt_latency_concurrency" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>长期冷却自动移出</label><select id="rn-ex-evict" data-rf="exempt_recovery_evict_enabled" data-v2="1"><option value="1">开启</option><option value="0">关闭</option></select></div>
+                <div class="field"><label>冷却统计窗口 (小时)</label><input id="rn-ex-win" data-rf="exempt_recovery_window_hours" data-v2="1" type="number" min="1" max="720"></div>
+                <div class="field"><label>冷却占比门槛 (0–1)</label><input id="rn-ex-ratio" data-rf="exempt_recovery_max_ratio" data-v2="1" type="number" step="0.05" min="0" max="1"></div>
+                <div class="field"><label>最小观察样本</label><input id="rn-ex-samples" data-rf="exempt_recovery_min_samples" data-v2="1" type="number" min="1"></div>
                 <div class="field"><label>免测在池上限 (0=不限, 与池目标数量叠加)</label><input id="rn-ex-max-pool" data-rf="exempt_max_pool_size" data-v2="1" type="number" min="0" max="1000"></div>
                 <div class="field"><label>热备轮巡间隔 (如 15m, 0s=关闭)</label><input id="rn-ex-standby-iv" data-rf="exempt_standby_refresh_interval" data-v2="1" placeholder="15m"></div>
               </div>
@@ -527,8 +780,8 @@ func writeRemoteNodeModal(b *strings.Builder) {
               <div class="grid-4">
                 <div class="field"><label>启用定时重测</label><select id="rn-blr-en" data-rf="blacklist_retest_enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
                 <div class="field"><label>测速周期 (小时)</label><input id="rn-blr-h" data-rf="blacklist_retest_interval_hours" type="number" min="1" max="720"></div>
-                <div class="field"><label>并发测速数量</label><input id="rn-blr-conc" data-v2="1" type="number" min="1"></div>
-                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-blr-timeout" data-v2="1" type="number" min="1" max="60"></div>
+                <div class="field"><label>并发测速数量</label><input id="rn-blr-conc" data-rf="blacklist_retest_concurrency" data-v2="1" type="number" min="1"></div>
+                <div class="field"><label>单 IP 测速时长 (秒)</label><input id="rn-blr-timeout" data-rf="blacklist_retest_timeout_sec" data-v2="1" type="number" min="1" max="60"></div>
               </div>
             </div>
           </div>
@@ -1141,6 +1394,10 @@ async function loadRNConfig() {
     document.getElementById('rn-dial-timeout').value = c.dial_timeout_ms ?? '';
     document.getElementById('rn-scan-en').value = c.scan_interval_enabled ? '1' : '0';
     document.getElementById('rn-scan-interval').value = c.scan_interval || '';
+    document.getElementById('rn-health-interval').value = c.health_interval || '60s';
+    document.getElementById('rn-health-failures').value = c.health_failures ?? 3;
+    document.getElementById('rn-rec-cooldown').value = c.recovery_cooldown || '5m';
+    document.getElementById('rn-rec-successes').value = c.recovery_successes ?? 2;
     const isV6Ch = _rnChannel === 'cloudfront_v6';
     const rnBitsEl = document.getElementById('rn-subnet-bits');
     if (rnBitsEl) {
@@ -1245,7 +1502,9 @@ async function loadRNConfig() {
       const v2Blocked = el.hasAttribute('data-v2') && _rnSchemaVer < 2;
       const v3Blocked = el.hasAttribute('data-v3') && _rnSchemaVer < 3;
       const v4Blocked = el.hasAttribute('data-v4') && _rnSchemaVer < 4;
-      const locked = _rnManaged.has(el.dataset.rf);
+      const rfKey = el.dataset.rf;
+      const legacyProbeLock = (rfKey === 'scan_probe_mode' || rfKey === 'health_probe_mode' || rfKey === 'recovery_probe_mode') && _rnManaged.has('probe_mode');
+      const locked = _rnManaged.has(rfKey) || legacyProbeLock;
       el.disabled = v2Blocked || v3Blocked || v4Blocked || locked;
       el.classList.toggle('region-locked', locked);
       const field = el.closest('.field');
@@ -1288,17 +1547,6 @@ async function saveRNConfig() {
     listen: document.getElementById('rn-listen').value.trim(),
     target_port: Number(document.getElementById('rn-target-port').value) || 443,
     ip_sources: splitLines('rn-ip-sources'),
-    colos: splitCSV('rn-colos'),
-    concurrency: Number(document.getElementById('rn-concurrency').value),
-    pool_size: Number(document.getElementById('rn-pool-size').value),
-    min_healthy_count: Number(document.getElementById('rn-min-healthy').value),
-    scan_interval_enabled: document.getElementById('rn-scan-en').value === '1',
-    scan_interval: document.getElementById('rn-scan-interval').value.trim(),
-    dial_timeout_ms: Number(document.getElementById('rn-dial-timeout').value),
-    speed_concurrency: Number(document.getElementById('rn-sp-conc').value),
-    speed_max_candidates: Number(document.getElementById('rn-sp-maxcand').value),
-    speed_timeout_secs: Number(document.getElementById('rn-sp-timeout').value),
-    speed_timeout_ms: Number(document.getElementById('rn-sp-timeout').value) * 1000,
     dns_enabled: document.getElementById('rn-dns-en').value === '1',
     dns_zone_id: document.getElementById('rn-dns-zone').value.trim(),
     dns_record_name: document.getElementById('rn-dns-name').value.trim(),
@@ -1308,6 +1556,23 @@ async function saveRNConfig() {
     dns_marker: document.getElementById('rn-dns-marker').value.trim(),
   };
   const setIfUnlocked = (key, val) => { if (!_rnManaged.has(key)) patch[key] = val; };
+  setIfUnlocked('colos', splitCSV('rn-colos'));
+  setIfUnlocked('concurrency', Number(document.getElementById('rn-concurrency').value));
+  setIfUnlocked('pool_size', Number(document.getElementById('rn-pool-size').value));
+  setIfUnlocked('min_healthy_count', Number(document.getElementById('rn-min-healthy').value));
+  setIfUnlocked('scan_interval_enabled', document.getElementById('rn-scan-en').value === '1');
+  setIfUnlocked('scan_interval', document.getElementById('rn-scan-interval').value.trim());
+  setIfUnlocked('health_interval', document.getElementById('rn-health-interval').value.trim());
+  setIfUnlocked('health_failures', Number(document.getElementById('rn-health-failures').value));
+  setIfUnlocked('recovery_cooldown', document.getElementById('rn-rec-cooldown').value.trim());
+  setIfUnlocked('recovery_successes', Number(document.getElementById('rn-rec-successes').value));
+  setIfUnlocked('dial_timeout_ms', Number(document.getElementById('rn-dial-timeout').value));
+  setIfUnlocked('speed_concurrency', Number(document.getElementById('rn-sp-conc').value));
+  setIfUnlocked('speed_max_candidates', Number(document.getElementById('rn-sp-maxcand').value));
+  if (!_rnManaged.has('speed_test_timeout_sec')) {
+    patch.speed_timeout_secs = Number(document.getElementById('rn-sp-timeout').value);
+    patch.speed_timeout_ms = Number(document.getElementById('rn-sp-timeout').value) * 1000;
+  }
   setIfUnlocked('exclude_colos', splitCSV('rn-exclude-colos'));
   setIfUnlocked('speed_max_bytes', Number(document.getElementById('rn-sp-maxbytes').value) || 0);
   setIfUnlocked('max_latency_ms', Number(document.getElementById('rn-max-latency').value));
@@ -1343,17 +1608,19 @@ async function saveRNConfig() {
   if (_rnSchemaVer >= 2) {
     patch.selected_profiles = Array.from(document.querySelectorAll('.rn-prof-cb:checked')).map(cb => cb.value);
     if (!_rnManaged.has('probe_mode')) {
-      patch.scan_probe_mode = document.getElementById('rn-scan-probe').value;
-      patch.health_probe_mode = document.getElementById('rn-health-probe').value;
-      patch.recovery_probe_mode = document.getElementById('rn-rec-probe').value;
+      setIfUnlocked('scan_probe_mode', document.getElementById('rn-scan-probe').value);
+      setIfUnlocked('health_probe_mode', document.getElementById('rn-health-probe').value);
+      setIfUnlocked('recovery_probe_mode', document.getElementById('rn-rec-probe').value);
     }
-    patch.scan_probe_concurrency = Number(document.getElementById('rn-scan-conc').value);
-    patch.health_concurrency_enabled = document.getElementById('rn-health-conc-en').value === '1';
-    patch.health_concurrency = Number(document.getElementById('rn-health-conc').value);
-    patch.recovery_concurrency_enabled = document.getElementById('rn-rec-conc-en').value === '1';
-    patch.recovery_concurrency = Number(document.getElementById('rn-rec-conc').value);
-    patch.latency_monitor_interval_secs = Number(document.getElementById('rn-lat-interval').value);
-    patch.max_candidates = Number(document.getElementById('rn-max-cand').value);
+    setIfUnlocked('scan_probe_concurrency', Number(document.getElementById('rn-scan-conc').value));
+    setIfUnlocked('health_concurrency_enabled', document.getElementById('rn-health-conc-en').value === '1');
+    setIfUnlocked('health_concurrency', Number(document.getElementById('rn-health-conc').value));
+    setIfUnlocked('recovery_concurrency_enabled', document.getElementById('rn-rec-conc-en').value === '1');
+    setIfUnlocked('recovery_concurrency', Number(document.getElementById('rn-rec-conc').value));
+    if (!_rnManaged.has('latency_monitor_interval_sec')) {
+      patch.latency_monitor_interval_secs = Number(document.getElementById('rn-lat-interval').value);
+    }
+    setIfUnlocked('max_candidates', Number(document.getElementById('rn-max-cand').value));
     setIfUnlocked('ip_sample_mode', document.getElementById('rn-sample-mode').value);
     setIfUnlocked('sample_subnet_bits', Number(document.getElementById('rn-subnet-bits').value) || 24);
     setIfUnlocked('subnet_sample_count', Number(document.getElementById('rn-subnet-cnt').value) || 1);
@@ -1361,22 +1628,26 @@ async function saveRNConfig() {
     setIfUnlocked('scan_tcp_timeout_ms', Number(document.getElementById('rn-tcp-timeout').value) || 0);
     setIfUnlocked('scan_full_probe', document.getElementById('rn-full-probe').value === '1');
     setIfUnlocked('max_ips_per_subnet', Number(document.getElementById('rn-max-per-sub').value) || 0);
-    patch.availability_check_enabled = document.getElementById('rn-avail-en').value === '1';
-    patch.expected_status = Number(document.getElementById('rn-expected-status').value);
-    patch.valid_ip_count = Number(document.getElementById('rn-valid-cnt').value);
-    patch.post_pool_timeout_secs = Number(document.getElementById('rn-pp-timeout').value);
-    patch.exempt_direct_pool_enabled = document.getElementById('rn-ex-direct').value === '1';
-    patch.exempt_latency_filter_enabled = document.getElementById('rn-ex-lat-en').value === '1';
-    patch.exempt_probe_mode = document.getElementById('rn-ex-probe').value;
-    patch.exempt_latency_concurrency = Number(document.getElementById('rn-ex-conc').value);
-    patch.exempt_recovery_evict_enabled = document.getElementById('rn-ex-evict').value === '1';
-    patch.exempt_recovery_window_hours = Number(document.getElementById('rn-ex-win').value);
-    patch.exempt_recovery_max_ratio = Number(document.getElementById('rn-ex-ratio').value);
-    patch.exempt_recovery_min_samples = Number(document.getElementById('rn-ex-samples').value);
+    setIfUnlocked('availability_check_enabled', document.getElementById('rn-avail-en').value === '1');
+    setIfUnlocked('expected_status', Number(document.getElementById('rn-expected-status').value));
+    setIfUnlocked('valid_ip_count', Number(document.getElementById('rn-valid-cnt').value));
+    if (!_rnManaged.has('post_pool_timeout_sec')) {
+      patch.post_pool_timeout_secs = Number(document.getElementById('rn-pp-timeout').value);
+    }
+    setIfUnlocked('exempt_direct_pool_enabled', document.getElementById('rn-ex-direct').value === '1');
+    setIfUnlocked('exempt_latency_filter_enabled', document.getElementById('rn-ex-lat-en').value === '1');
+    setIfUnlocked('exempt_probe_mode', document.getElementById('rn-ex-probe').value);
+    setIfUnlocked('exempt_latency_concurrency', Number(document.getElementById('rn-ex-conc').value));
+    setIfUnlocked('exempt_recovery_evict_enabled', document.getElementById('rn-ex-evict').value === '1');
+    setIfUnlocked('exempt_recovery_window_hours', Number(document.getElementById('rn-ex-win').value));
+    setIfUnlocked('exempt_recovery_max_ratio', Number(document.getElementById('rn-ex-ratio').value));
+    setIfUnlocked('exempt_recovery_min_samples', Number(document.getElementById('rn-ex-samples').value));
     setIfUnlocked('exempt_max_pool_size', Number(document.getElementById('rn-ex-max-pool').value) || 0);
     setIfUnlocked('exempt_standby_refresh_interval', (document.getElementById('rn-ex-standby-iv').value || '').trim() || '0s');
-    patch.blacklist_retest_concurrency = Number(document.getElementById('rn-blr-conc').value);
-    patch.blacklist_retest_timeout_secs = Number(document.getElementById('rn-blr-timeout').value);
+    setIfUnlocked('blacklist_retest_concurrency', Number(document.getElementById('rn-blr-conc').value));
+    if (!_rnManaged.has('blacklist_retest_timeout_sec')) {
+      patch.blacklist_retest_timeout_secs = Number(document.getElementById('rn-blr-timeout').value);
+    }
     if (_rnStandaloneLists) {
       patch.ip_blacklist = splitLines('rn-list-bl');
       patch.exempt_list = splitLines('rn-list-ex');

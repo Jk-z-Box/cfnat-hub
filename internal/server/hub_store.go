@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Jk-z-Box/cfnat-hub/internal/config"
 	"github.com/Jk-z-Box/cfnat-hub/internal/hubproto"
 	"github.com/Jk-z-Box/cfnat-hub/internal/region"
 )
@@ -1530,6 +1531,175 @@ func validateRegionNodePolicy(ch string, p *hubproto.RegionNodePolicy) error {
 			norm := dur.String()
 			p.ExemptStandbyRefreshInterval = &norm
 		}
+	}
+
+	// Latency, PoP & availability (+6)
+	validateColoList := func(fieldName string, ptr *[]string) error {
+		if ptr == nil {
+			return nil
+		}
+		seen := make(map[string]struct{}, len(*ptr))
+		out := make([]string, 0, len(*ptr))
+		for _, raw := range *ptr {
+			code := strings.ToUpper(strings.TrimSpace(raw))
+			if code == "" {
+				continue
+			}
+			if !config.IsValidColoForProvider(ch, code) {
+				return errors.New(fieldName + " 包含无效机房码: " + code)
+			}
+			if _, ok := seen[code]; !ok {
+				seen[code] = struct{}{}
+				out = append(out, code)
+			}
+		}
+		*ptr = out
+		return nil
+	}
+	if err := validateColoList("允许 PoP", p.Colos); err != nil {
+		return err
+	}
+	if err := validateColoList("排除 PoP", p.ExcludeColos); err != nil {
+		return err
+	}
+	if p.Colos != nil && p.ExcludeColos != nil && len(*p.Colos) > 0 && len(*p.ExcludeColos) > 0 {
+		exSet := make(map[string]struct{}, len(*p.ExcludeColos))
+		for _, c := range *p.ExcludeColos {
+			exSet[c] = struct{}{}
+		}
+		for _, c := range *p.Colos {
+			if _, dup := exSet[c]; dup {
+				return errors.New("允许 PoP 与排除 PoP 存在冲突机房码: " + c)
+			}
+		}
+	}
+	validatePhaseProbe := func(name string, ptr **string) error {
+		if *ptr == nil {
+			return nil
+		}
+		m := strings.ToLower(strings.TrimSpace(**ptr))
+		if m != "tcp" && m != "http" && m != "icmp" {
+			return errors.New(name + " 仅支持 tcp、http 或 icmp。")
+		}
+		*ptr = &m
+		return nil
+	}
+	if err := validatePhaseProbe("扫描复筛检测方式", &p.ScanProbeMode); err != nil {
+		return err
+	}
+	if err := validatePhaseProbe("健康监控检测方式", &p.HealthProbeMode); err != nil {
+		return err
+	}
+	if err := validatePhaseProbe("冷却恢复检测方式", &p.RecoveryProbeMode); err != nil {
+		return err
+	}
+	if err := validatePhaseProbe("免测延迟检测方式", &p.ExemptProbeMode); err != nil {
+		return err
+	}
+	if p.ExpectedStatus != nil && (*p.ExpectedStatus < 100 || *p.ExpectedStatus > 599) {
+		return errors.New("预期 HTTP 状态码必须在 100–599 之间。")
+	}
+
+	// Pool sizing, fault-tolerance & scan scheduling (+12)
+	if p.PoolSize != nil && (*p.PoolSize < 1 || *p.PoolSize > 1000) {
+		return errors.New("池目标数量必须在 1–1000 之间。")
+	}
+	if p.ValidIPCount != nil && (*p.ValidIPCount < 1 || *p.ValidIPCount > 1000) {
+		return errors.New("有效 IP 目标数必须在 1–1000 之间。")
+	}
+	if p.MinHealthyCount != nil && (*p.MinHealthyCount < 1 || *p.MinHealthyCount > 1000) {
+		return errors.New("最小健康 IP 数必须在 1–1000 之间。")
+	}
+	if p.PoolSize != nil && p.MinHealthyCount != nil && *p.MinHealthyCount > *p.PoolSize {
+		return errors.New("最小健康 IP 数不能大于池目标数量。")
+	}
+	if p.DialTimeoutMS != nil && (*p.DialTimeoutMS < 200 || *p.DialTimeoutMS > 30000) {
+		return errors.New("拨号超时必须在 200–30000 ms 之间。")
+	}
+	if p.MaxCandidates != nil && (*p.MaxCandidates < 1 || *p.MaxCandidates > 200000) {
+		return errors.New("TCP 初筛最大值必须在 1–200000 之间。")
+	}
+	if p.LatencyMonitorIntervalSec != nil && (*p.LatencyMonitorIntervalSec < 1 || *p.LatencyMonitorIntervalSec > 300) {
+		return errors.New("延迟监控间隔必须在 1–300 秒之间。")
+	}
+	validateDurRange := func(name string, ptr **string, minD, maxD time.Duration) error {
+		if *ptr == nil {
+			return nil
+		}
+		raw := strings.TrimSpace(**ptr)
+		dur, err := time.ParseDuration(raw)
+		if err != nil {
+			return errors.New(name + " 格式无效，请使用 Go 时长格式（如 60s、5m、6h）。")
+		}
+		if dur < minD || dur > maxD {
+			return errors.New(name + " 必须在 " + minD.String() + "–" + maxD.String() + " 之间。")
+		}
+		norm := dur.String()
+		*ptr = &norm
+		return nil
+	}
+	if err := validateDurRange("定期扫描间隔", &p.ScanInterval, time.Minute, 168*time.Hour); err != nil {
+		return err
+	}
+	if err := validateDurRange("健康检查间隔", &p.HealthInterval, 5*time.Second, time.Hour); err != nil {
+		return err
+	}
+	if p.HealthFailures != nil && (*p.HealthFailures < 1 || *p.HealthFailures > 20) {
+		return errors.New("连续失败进冷却次数必须在 1–20 之间。")
+	}
+	if err := validateDurRange("冷却时长", &p.RecoveryCooldown, 10*time.Second, 24*time.Hour); err != nil {
+		return err
+	}
+	if p.RecoverySuccesses != nil && (*p.RecoverySuccesses < 1 || *p.RecoverySuccesses > 10) {
+		return errors.New("恢复连续成功次数必须在 1–10 之间。")
+	}
+
+	// Concurrency controls (+9)
+	if p.Concurrency != nil && (*p.Concurrency < 1 || *p.Concurrency > 1000) {
+		return errors.New("TCP 总并发数必须在 1–1000 之间。")
+	}
+	if p.ScanProbeConcurrency != nil && (*p.ScanProbeConcurrency < 1 || *p.ScanProbeConcurrency > 200) {
+		return errors.New("扫描复筛并发必须在 1–200 之间。")
+	}
+	if p.HealthConcurrency != nil && (*p.HealthConcurrency < 1 || *p.HealthConcurrency > 200) {
+		return errors.New("健康检查并发必须在 1–200 之间。")
+	}
+	if p.RecoveryConcurrency != nil && (*p.RecoveryConcurrency < 1 || *p.RecoveryConcurrency > 200) {
+		return errors.New("冷却恢复并发必须在 1–200 之间。")
+	}
+	if p.ExemptLatencyConcurrency != nil && (*p.ExemptLatencyConcurrency < 1 || *p.ExemptLatencyConcurrency > 200) {
+		return errors.New("免测延迟筛选并发必须在 1–200 之间。")
+	}
+	if p.SpeedTestConcurrency != nil && (*p.SpeedTestConcurrency < 1 || *p.SpeedTestConcurrency > 16) {
+		return errors.New("初筛下载测速并发必须在 1–16 之间。")
+	}
+	if p.BlacklistRetestConcurrency != nil && (*p.BlacklistRetestConcurrency < 1 || *p.BlacklistRetestConcurrency > 16) {
+		return errors.New("黑名单重测并发必须在 1–16 之间。")
+	}
+
+	// Speed test durations & batch caps (+4)
+	if p.SpeedTestTimeoutSec != nil && (*p.SpeedTestTimeoutSec < 1 || *p.SpeedTestTimeoutSec > 60) {
+		return errors.New("初筛单 IP 测速时长必须在 1–60 秒之间。")
+	}
+	if p.SpeedTestMaxCandidates != nil && (*p.SpeedTestMaxCandidates < 1 || *p.SpeedTestMaxCandidates > 1000) {
+		return errors.New("初筛每批最大候选数必须在 1–1000 之间。")
+	}
+	if p.PostPoolTimeoutSec != nil && (*p.PostPoolTimeoutSec < 1 || *p.PostPoolTimeoutSec > 60) {
+		return errors.New("入池后单 IP 测速时长必须在 1–60 秒之间。")
+	}
+	if p.BlacklistRetestTimeoutSec != nil && (*p.BlacklistRetestTimeoutSec < 1 || *p.BlacklistRetestTimeoutSec > 60) {
+		return errors.New("黑名单重测单 IP 测速时长必须在 1–60 秒之间。")
+	}
+
+	// Exempt advanced & cooling eviction (+7)
+	if p.ExemptRecoveryWindowHours != nil && (*p.ExemptRecoveryWindowHours < 1 || *p.ExemptRecoveryWindowHours > 720) {
+		return errors.New("免测冷却统计窗口必须在 1–720 小时之间。")
+	}
+	if p.ExemptRecoveryMaxRatio != nil && (*p.ExemptRecoveryMaxRatio < 0 || *p.ExemptRecoveryMaxRatio > 1.0) {
+		return errors.New("免测冷却占比门槛必须在 0.0–1.0 之间。")
+	}
+	if p.ExemptRecoveryMinSamples != nil && (*p.ExemptRecoveryMinSamples < 1 || *p.ExemptRecoveryMinSamples > 10000) {
+		return errors.New("免测冷却最小观察样本必须在 1–10000 之间。")
 	}
 	return nil
 }
